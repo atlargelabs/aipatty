@@ -119,7 +119,9 @@ message to fork at that entry. The selected branch has a Cyan left edge when idl
 running. Running branch names are Phosphor whether selected or not. Archiving the selected branch returns the page to
 Main. In the message box, Enter sends on desktop and inserts a newline when the primary pointer is coarse and
 cannot hover (touch-first).
-Shift+Enter inserts a newline in either case. Use the Send button or ⌘/Ctrl+Enter (without Shift or Alt) to send.
+Shift+Enter inserts a newline in either case. Use the cyan play button (**Send**) or ⌘/Ctrl+Enter (without Shift
+or Alt) to send. The dusty rose square (**Abort**) stops an active run. The violet corner arrows
+(**Expand/Collapse message box**) resize the draft box without changing its text.
 
 The transcript shows a card for each message, and for an assistant message one for each run of text and each
 tool call, in the order they were written. Labels and accents distinguish user, assistant, tool call and result

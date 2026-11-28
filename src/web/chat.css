@@ -43,6 +43,7 @@ body > .masthead {
 #branches .branch-item[aria-current]:hover { background: #395444; }
 main {
   --chat-gutter: max(16px, (100% - 56rem) / 2);
+  --dusty-rose: #e3a5b8;
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -72,7 +73,7 @@ main {
 .entry.prose.user { --accent: var(--cyan); --fill: #e8f5f6; }
 .entry.prose.assistant, .entry.liveText { --accent: var(--phosphor); --fill: #ecf5e5; }
 .entry.toolCall, .entry.liveTool { --accent: var(--violet); --fill: #f3eef9; }
-.entry.toolResult { --accent: #e3a5b8; --fill: #faedf1; }
+.entry.toolResult { --accent: var(--dusty-rose); --fill: #faedf1; }
 .entry:is(.toolCall, .toolResult, .liveTool) { font-size: .8125rem; max-height: 12rem; overflow: auto; }
 .entry:is(.system, .notice) { --fill: var(--quiet); }
 .entry:is(.runFailure, .tool-error) { --accent: var(--danger); --fill: var(--danger-fill); }
@@ -112,11 +113,40 @@ main {
 .math-display > .katex-display { width: max-content; min-width: 100%; margin: 0; }
 #card-header:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px 16px; border-bottom: 1px solid var(--line); }
 #composer { display: flex; gap: 8px; border-top: 1px solid var(--line); }
-#composer textarea { flex: 1; min-width: 0; padding: 8px; font-size: 1rem; resize: vertical; }
-#actions { display: flex; flex-direction: column; gap: 4px; }
-#actions button { min-height: 36px; }
-#send { background: var(--cyan); }
-#send:enabled:hover { background: color-mix(in srgb, var(--cyan) 92%, var(--pine)); }
+#composer textarea { flex: 1; min-width: 0; padding: 8px; font-size: 1rem; resize: none; }
+/* Grow from the compact height using space left after the toolbar and any app header. */
+#composer:has(#expand[aria-expanded="true"]) {
+  flex: .75 0 auto;
+  min-height: min-content;
+  max-height: min(40dvh, 20rem);
+}
+#actions { align-self: end; display: grid; grid-template-columns: repeat(2, 45px); row-gap: 4px; }
+#actions button {
+  width: 100%;
+  height: 44px;
+  padding: 0;
+  border-color: var(--pine);
+  background: var(--action-fill);
+  color: var(--pine);
+}
+#actions button:focus-visible { outline-offset: -4px; }
+#actions button:disabled {
+  opacity: 1;
+  background: color-mix(in srgb, var(--action-fill) 45%, var(--paper));
+  color: var(--muted);
+}
+@media (hover: hover) {
+  #actions button:enabled:hover { background: color-mix(in srgb, var(--action-fill) 85%, var(--pine)); }
+}
+#actions svg { width: 22px; height: 22px; }
+#send { --action-fill: var(--cyan); grid-column: span 2; }
+#abort { --action-fill: var(--dusty-rose); border-start-end-radius: 0; border-end-end-radius: 0; }
+#expand {
+  --action-fill: var(--violet);
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  border-inline-start: 0;
+}
 #pi-run:not([hidden]) { display: flex; }
 #pi-run { flex: 0 0 clamp(18rem, 36vw, 35rem); min-width: 0; flex-direction: column; border-left: 1px solid var(--line); background: var(--paper); }
 .run-controls { display: flex; align-items: center; gap: 8px; padding: 8px 12px; }
@@ -151,10 +181,17 @@ main {
   .card-head .icon-button { width: 44px; height: 44px; }
 }
 @media (max-height: 450px) {
-  /* Save vertical space without shrinking touch targets. */
   #composer { padding-block: 4px; }
-  #composer textarea { height: 44px; resize: none; }
-  #actions { flex-direction: row; align-items: center; }
+  main:has(#expand[aria-expanded="true"]) #transcript { padding-block: 4px; }
+}
+@media (orientation: landscape) and (max-height: 450px) {
+  /* Save vertical space without shrinking touch targets. */
+  #actions { grid-template-columns: repeat(3, 45px); }
+  #send { grid-column: auto; }
+  #abort, #expand { border-radius: 0; }
+  #abort { border-inline-start: 0; }
+  #send { border-start-end-radius: 0; border-end-end-radius: 0; }
+  #expand { border-start-end-radius: 6px; border-end-end-radius: 6px; }
 }
 @media (min-width: 500px) and (max-width: 700px) and (max-height: 450px) {
   body > .masthead { grid-template-columns: 44px max-content minmax(0, 1fr) auto auto; padding-block: 4px; min-height: 0; }
@@ -167,6 +204,6 @@ main {
   #controls :is(select, button) { padding-inline: 6px; }
 }
 @media (pointer: coarse) {
-  #controls :is(select, button), #actions button { min-height: 44px; }
+  #controls :is(select, button) { min-height: 44px; }
   .card-head .icon-button { width: 44px; height: 44px; }
 }
