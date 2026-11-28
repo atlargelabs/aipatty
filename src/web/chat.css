@@ -114,9 +114,12 @@ main {
 #card-header:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px 16px; border-bottom: 1px solid var(--line); }
 #composer { display: flex; gap: 8px; border-top: 1px solid var(--line); }
 #composer textarea { flex: 1; min-width: 0; padding: 8px; font-size: 1rem; resize: none; }
-/* Actions set the compact height. On short screens the expanded form and transcript share the remaining space. */
-#composer:has(#expand[aria-expanded="true"]) { height: min(40dvh, 20rem); }
-main:has(#expand[aria-expanded="true"]) #transcript { flex-basis: min(6rem, 25dvh); }
+/* Grow from the compact height using space left after the toolbar and any app header. */
+#composer:has(#expand[aria-expanded="true"]) {
+  flex: .75 0 auto;
+  min-height: min-content;
+  max-height: min(40dvh, 20rem);
+}
 #actions { align-self: end; display: grid; grid-template-columns: repeat(2, 45px); row-gap: 4px; }
 #actions button {
   width: 100%;
@@ -177,9 +180,12 @@ main:has(#expand[aria-expanded="true"]) #transcript { flex-basis: min(6rem, 25dv
   #controls #model { flex: 1; }
   .card-head .icon-button { width: 44px; height: 44px; }
 }
+@media (max-height: 450px) {
+  #composer { padding-block: 4px; }
+  main:has(#expand[aria-expanded="true"]) #transcript { padding-block: 4px; }
+}
 @media (orientation: landscape) and (max-height: 450px) {
   /* Save vertical space without shrinking touch targets. */
-  #composer { padding-block: 4px; }
   #actions { grid-template-columns: repeat(3, 45px); }
   #send { grid-column: auto; }
   #abort, #expand { border-radius: 0; }

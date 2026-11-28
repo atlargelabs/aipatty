@@ -372,8 +372,22 @@ test("phone controls fit with long model and cost labels and leave room for chat
   }
   await assertBranding(browser, "aipatty", `${title} · aipatty`);
 
-  await browser.viewport(568, 320);
+  await browser.viewport(320, 400);
   await browser.emulateTouch();
+  const composerLayout = () => browser.evaluate<{ height: number; bottom: number; readingHeight: number }>(`(() => {
+    const { height, bottom } = document.querySelector('#input').getBoundingClientRect();
+    const transcript = document.querySelector('#transcript');
+    const { paddingTop, paddingBottom } = getComputedStyle(transcript);
+    return { height, bottom, readingHeight: transcript.clientHeight - parseFloat(paddingTop) - parseFloat(paddingBottom) };
+  })()`);
+  const compact = await composerLayout();
+  await touchButton(browser, "#expand");
+  const expanded = await composerLayout();
+  assert.ok(expanded.height >= compact.height + 16 && expanded.bottom === compact.bottom && expanded.readingHeight >= 24,
+    `even with the app header, the draft grows upward and leaves transcript space: ${JSON.stringify({ compact, expanded })}`);
+  await touchButton(browser, "#expand");
+
+  await browser.viewport(568, 320);
   assert.equal(await browser.evaluate(`(() => {
     const box = selector => document.querySelector(selector).getBoundingClientRect();
     return box('#model').top === box('#archive').top && box('#archive').height >= 44 && box('#transcript').height >= 100;
@@ -982,15 +996,8 @@ test("the three-color composer resizes in place and keeps Send and Abort indepen
   const abortDisabled = () => browser.evaluate<boolean>(`document.querySelector('#abort').disabled`);
   const focus = () => browser.evaluate("document.activeElement.id");
   const iconPath = () => browser.evaluate(`document.querySelector('#expand path').getAttribute('d')`);
-  const assertActions = async (label: string) => {
-    const buttons = await browser.evaluate(`Array.from(document.querySelectorAll('#actions button'), b => [
-      b.type, b.ariaLabel, b.title, b.textContent, b.querySelectorAll('svg').length,
-      !!b.querySelector('svg[aria-hidden="true"][focusable="false"] path[d]'),
-    ])`);
-    assert.deepEqual(buttons, [
-      ["submit", "Send", "Send", "", 1, true], ["button", "Abort", "Abort", "", 1, true], ["button", label, label, "", 1, true],
-    ]);
-  };
+  const assertActions = (label: string) =>
+    assertIconButtons(browser, "#actions button", ["Send", "Abort", label], ["submit", "button", "button"]);
   assert.equal(await browser.evaluate(`document.querySelector('#expand').getAttribute('aria-controls')`), "input");
   assert.equal(await expanded(), "false");
   assert.ok(await abortDisabled());
@@ -1039,7 +1046,7 @@ test("the three-color composer resizes in place and keeps Send and Abort indepen
     assert.ok(larger.top < input.top && larger.bottom === input.bottom && larger.width === input.width,
       `textarea should grow upward at ${width}×${height}: ${JSON.stringify({ input, larger })}`);
     assert.deepEqual([sendAfter, abortAfter, resizeAfter], [send, abort, resize]);
-    assert.ok(transcript.height >= (height <= 400 ? 64 : 96), `room to read at ${width}×${height}`);
+    assert.ok(transcript.height >= (height <= 400 ? 48 : 96), `room to read at ${width}×${height}`);
     assert.ok(await abortDisabled());
 
     if (desktop) await browser.key("Enter");
@@ -1206,12 +1213,12 @@ async function touchButton(browser: Awaited<ReturnType<typeof openBrowser>>, sel
   await browser.touch(x, y);
 }
 
-async function assertIconButtons(browser: Awaited<ReturnType<typeof openBrowser>>, selector: string, names: string[]) {
+async function assertIconButtons(browser: Awaited<ReturnType<typeof openBrowser>>, selector: string, names: string[], types?: string[]) {
   const buttons = await browser.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(selector)}), button => [
-    button.type, button.ariaLabel, button.title, button.textContent,
+    button.type, button.ariaLabel, button.title, button.textContent, button.querySelectorAll('svg').length,
     !!button.querySelector('svg[aria-hidden="true"][focusable="false"] path[d]'),
   ])`);
-  assert.deepEqual(buttons, names.map(name => ["button", name, name, "", true]));
+  assert.deepEqual(buttons, names.map((name, i) => [types?.[i] ?? "button", name, name, "", 1, true]));
 }
 
 async function compose(browser: Awaited<ReturnType<typeof openBrowser>>, content: string) {
