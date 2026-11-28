@@ -84,10 +84,11 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
       <div id="live"></div>
     </section>
     <form id="composer">
-      <textarea id="input" rows="3" placeholder="Message" aria-label="Message" required></textarea>
+      <textarea id="input" rows="1" placeholder="Message" aria-label="Message" required></textarea>
       <div id="actions">
-        <button id="send" class="primary" type="submit">Send</button>
-        <button id="abort" type="button">Abort</button>
+        <button id="send" type="submit"></button>
+        <button id="abort" type="button" disabled></button>
+        <button id="expand" type="button" aria-expanded="false" aria-controls="input"></button>
       </div>
     </form>
   </main>
@@ -186,7 +187,7 @@ function syncPane() {
   for (const element of document.querySelectorAll("header, #branches, main")) element.inert = inert;
 }
 
-// Keep the first visible entry at the same offset when the desktop pane reflows the chat.
+// Stay at the bottom, or keep the first visible entry at the same offset when the chat reflows.
 function keepChatPlace(change) {
   const box = $("transcript");
   const top = box.getBoundingClientRect().top;
@@ -815,6 +816,20 @@ async function loadModels() {
 $("skip-to-chat").addEventListener("click", event => {
   event.preventDefault(); // The fragment names the selected branch.
   $("input").focus();
+});
+
+const expand = $("expand");
+drawButtonIcon($("send"), "play", "Send");
+drawButtonIcon($("abort"), "stop", "Abort");
+drawButtonIcon(expand, "expand", "Expand message box");
+expand.addEventListener("pointerdown", event => {
+  // A tap during editing keeps the input focused; don't focus it when the keyboard is closed.
+  if (document.activeElement === $("input")) event.preventDefault();
+});
+expand.addEventListener("click", () => {
+  const expanded = expand.ariaExpanded !== "true";
+  keepChatPlace(() => { expand.ariaExpanded = String(expanded); });
+  drawButtonIcon(expand, expanded ? "collapse" : "expand", expanded ? "Collapse message box" : "Expand message box");
 });
 
 let draftRevision = 0;

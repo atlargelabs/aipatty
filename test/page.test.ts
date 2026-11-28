@@ -949,6 +949,135 @@ test("composer Enter starts a new line on touch-first input and sends on desktop
   assert.deepEqual(browser.errors, []);
 });
 
+test("the three-color composer resizes in place and keeps Send and Abort independent", { skip: !chrome, timeout: 60_000 }, async t => {
+  const faux = fauxProvider();
+  const release = Promise.withResolvers<void>();
+  faux.setResponses([fauxAssistantMessage("Draft received"), async (_context, options) => {
+    const signal = options?.signal;
+    if (signal && !signal.aborted) await Promise.race([release.promise, new Promise<void>(resolve => {
+      signal.addEventListener("abort", () => resolve(), { once: true });
+    })]);
+    return fauxAssistantMessage("This reply should be aborted");
+  }]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { release.resolve(); await api.close(); await host.close(); });
+  const browser = await openBrowser(t);
+  await browser.navigate(`http://127.0.0.1:${api.port}/`);
+  await waitFor(browser, "the main branch", state => state.current === "Main");
+
+  const draft = "First line\nSecond line";
+  await browser.evaluate(`
+    window.draftBox = document.querySelector('#input');
+    draftBox.value = ${JSON.stringify(draft)};
+    draftBox.setSelectionRange(2, 7, 'backward');
+    draftBox.focus();
+    window.submitEvents = 0;
+    draftBox.form.addEventListener('submit', () => { window.submitEvents++; });
+  `);
+  const toggle = "#expand";
+  const expanded = () => browser.evaluate(`document.querySelector('#expand').ariaExpanded`);
+  const abortDisabled = () => browser.evaluate<boolean>(`document.querySelector('#abort').disabled`);
+  const focus = () => browser.evaluate("document.activeElement.id");
+  const iconPath = () => browser.evaluate(`document.querySelector('#expand path').getAttribute('d')`);
+  const assertActions = async (label: string) => {
+    const buttons = await browser.evaluate(`Array.from(document.querySelectorAll('#actions button'), b => [
+      b.type, b.ariaLabel, b.title, b.textContent, b.querySelectorAll('svg').length,
+      !!b.querySelector('svg[aria-hidden="true"][focusable="false"] path[d]'),
+    ])`);
+    assert.deepEqual(buttons, [
+      ["submit", "Send", "Send", "", 1, true], ["button", "Abort", "Abort", "", 1, true], ["button", label, label, "", 1, true],
+    ]);
+  };
+  assert.equal(await browser.evaluate(`document.querySelector('#expand').getAttribute('aria-controls')`), "input");
+  assert.equal(await expanded(), "false");
+  assert.ok(await abortDisabled());
+  await assertActions("Expand message box");
+  const expandPath = await iconPath();
+
+  type Box = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  const layout = () => browser.evaluate<[Box, Box, Box, Box, Box]>(`['#input', '#send', '#abort', '#expand', '#transcript']
+    .map(selector => document.querySelector(selector).getBoundingClientRect().toJSON())`);
+  for (const [width, height] of [[1280, 720], [390, 780], [320, 540], [320, 400], [568, 320]]) {
+    const desktop = width === 1280;
+    const landscapeFallback = width === 568;
+    await browser.viewport(width, height);
+    if (!desktop) await browser.emulateTouch();
+    const [input, send, abort, resize] = await layout();
+    for (const target of [send, abort, resize]) {
+      assert.ok(target.width >= 44 && target.height >= 44, `touch target at ${width}×${height}`);
+      assert.ok(target.left >= 0 && target.right <= width && target.top >= 0 && target.bottom <= height);
+    }
+    assert.equal(abort.top, resize.top);
+    assert.equal(abort.right, resize.left);
+    assert.equal(input.bottom, resize.bottom);
+    if (landscapeFallback) assert.equal(send.top, abort.top);
+    else {
+      assert.ok(send.bottom < abort.top);
+      assert.equal(send.width, abort.width + resize.width);
+    }
+
+    if (desktop) {
+      // Native Tab order skips disabled Abort; keyboard activation keeps focus on the toggle.
+      await browser.key("Tab");
+      assert.equal(await focus(), "send");
+      await browser.key("Tab");
+      assert.equal(await focus(), "expand");
+      assert.equal(await browser.evaluate(`document.querySelector('#expand').matches(':focus-visible')`), true);
+      await browser.key("Enter");
+    } else {
+      await browser.evaluate("draftBox.focus()");
+      await touchButton(browser, toggle);
+    }
+    assert.equal(await focus(), desktop ? "expand" : "input");
+    assert.equal(await expanded(), "true");
+    assert.notEqual(await iconPath(), expandPath);
+    await assertActions("Collapse message box");
+    const [larger, sendAfter, abortAfter, resizeAfter, transcript] = await layout();
+    assert.ok(larger.top < input.top && larger.bottom === input.bottom && larger.width === input.width,
+      `textarea should grow upward at ${width}×${height}: ${JSON.stringify({ input, larger })}`);
+    assert.deepEqual([sendAfter, abortAfter, resizeAfter], [send, abort, resize]);
+    assert.ok(transcript.height >= (height <= 400 ? 64 : 96), `room to read at ${width}×${height}`);
+    assert.ok(await abortDisabled());
+
+    if (desktop) await browser.key("Enter");
+    else {
+      await browser.evaluate("draftBox.blur()");
+      await touchButton(browser, toggle);
+      assert.notEqual(await focus(), "input", "toggling with an idle textarea does not focus it");
+    }
+    assert.equal(await expanded(), "false");
+    assert.equal(await iconPath(), expandPath);
+    assert.deepEqual((await layout())[0], input);
+    assert.deepEqual(await browser.evaluate(`[
+      draftBox === document.querySelector('#input'), draftBox.value, draftBox.selectionStart, draftBox.selectionEnd,
+      draftBox.selectionDirection, window.submitEvents,
+    ]`), [true, draft, 2, 7, "backward", 0]);
+  }
+  await assertActions("Expand message box");
+
+  await browser.viewport(390, 780);
+  await touchButton(browser, "#send");
+  const sent = await waitFor(browser, "one sent draft and its Faux reply", state => state.messages.length === 2);
+  assert.deepEqual(sent.messages, [draft, "Draft received"]);
+  assert.equal(faux.state.callCount, 1);
+  assert.equal(await browser.evaluate("window.submitEvents"), 1);
+
+  const run = await host.submit((await host.conversation("root"))!, { type: "input", content: "Stop this run" });
+  await until(() => faux.state.callCount === 2);
+  await until(async () => !(await abortDisabled()));
+  await touchButton(browser, toggle);
+  assert.equal(await expanded(), "true");
+  assert.equal(await abortDisabled(), false);
+  await touchButton(browser, "#abort");
+  await until(abortDisabled);
+  assert.equal((await run.wait(ctx)).status, "unanswered");
+  assert.equal(await expanded(), "true");
+  assert.deepEqual(browser.errors, []);
+});
+
 test("Send by the name localhost admits once, preserves a new draft, and shows a failed run", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(realConfig(await fixture(t)));
   await host.setModel({ provider: "openai", modelId: "gpt-6.1-sol" }); // available model, no login in this fixture
