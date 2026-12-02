@@ -725,6 +725,7 @@ function connect(id) {
 
 let branchListRequest = 0;
 let branchListApplied = 0;
+let pendingBranchLink = null;
 async function refreshBranches() {
   const request = ++branchListRequest;
   const { branches, totalCost } = await api("/api/branches");
@@ -733,11 +734,20 @@ async function refreshBranches() {
   branchListApplied = request;
   app.branches = branches;
   app.totalCost = totalCost;
+  if (pendingBranchLink !== null) {
+    const { id, afterRequest } = pendingBranchLink;
+    if (request > afterRequest) {
+      pendingBranchLink = null;
+      if (branches.some(branch => branch.id === id)) return selectBranch(id);
+      notice("Branch #" + id + " is not available.");
+    }
+  }
   if (app.branch !== null && !current()) await leaveArchivedBranch();
   else renderBranches();
 }
 
 async function selectBranch(id) {
+  pendingBranchLink = null;
   notice("");
   // Reset even if the next branch has the same app list: its stream supplies the authoritative selection.
   appKey = null;
@@ -912,20 +922,30 @@ document.addEventListener("keydown", event => {
   menu.focus();
 });
 
-function branchFromHash() {
-  const wanted = Number(location.hash.slice(1));
-  return app.branches.some(branch => branch.id === wanted) ? wanted : rootId;
-}
+window.addEventListener("hashchange", guard(() => {
+  if (app.branch === null) return; // Startup reads the fragment after it has the list.
+  const id = Number(location.hash.slice(1));
+  if (!app.branches.some(branch => branch.id === id)) {
+    // A fork from another client might not be listed yet. Keep the URL on the branch shown and
+    // let the next regular refresh resolve the link, rather than fetching a second list.
+    history.replaceState(null, "", "#" + app.branch);
+    if (Number.isSafeInteger(id) && id > 0) {
+      pendingBranchLink = { id, afterRequest: branchListRequest };
+      notice("Waiting for the sidebar to find branch #" + id + ". Still on branch #" + app.branch + ".");
+    }
+    return;
+  }
+  if (id !== app.branch) return selectBranch(id);
+  if (pendingBranchLink !== null) notice("");
+  pendingBranchLink = null;
+  renderBranches(true);
+}));
 
 guard(async () => {
   await loadModels();
   await refreshBranches();
-  await selectBranch(branchFromHash());
-  window.addEventListener("hashchange", guard(() => {
-    const id = branchFromHash();
-    if (id === app.branch) renderBranches(true);
-    else return selectBranch(id);
-  }));
+  const id = Number(location.hash.slice(1));
+  await selectBranch(app.branches.some(branch => branch.id === id) ? id : rootId);
   setInterval(() => { refreshBranches().catch(() => {}); }, 10000);
 })();
 `;

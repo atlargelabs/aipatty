@@ -322,6 +322,15 @@ test("the fork diagram follows ancestry, keeps folds, and works in the phone dra
     return leaf.offsetHeight > 44 && leaf.scrollWidth <= leaf.clientWidth
       && nav.scrollWidth <= nav.clientWidth && document.documentElement.scrollWidth === innerWidth;
   })()`), true, "the phone drawer wraps long nested labels without horizontal scrolling at normal depths");
+  await browser.key("Escape");
+
+  // A same-tab link should not point at an archived branch while showing a different chat.
+  await browser.evaluate(`location.hash = '#${archived}'`);
+  await until(() => browser.evaluate(`location.hash === '#${selected}' && document.querySelector('#notice').textContent.includes('#${archived}')`));
+  const newest = await fork(orphan, "Creek shelter");
+  await browser.evaluate(`location.hash = '#${newest}'`);
+  // The usual sidebar refresh discovers a fork made elsewhere; linking to it does not start another poll.
+  await until(() => browser.evaluate(`location.hash === '#${newest}' && document.querySelector('${item(newest)}').ariaCurrent === 'page'`), Boolean, 15_000);
   assert.deepEqual(browser.errors, []);
 });
 
@@ -404,7 +413,10 @@ test("toolbar New starts blank, Fork here keeps history, and Archive works while
   const fresh = await waitFor(browser, "a blank branch", state => state.current === "Fresh" && state.messages.length === 0);
   const mutedRing = await browser.evaluate(`getComputedStyle(document.querySelector('li[data-branch="1"] .branch-ring')).borderTopColor`);
   assert.deepEqual(await row(), { ...running, current: null, ring: mutedRing });
-  assert.equal(await browser.evaluate(`getComputedStyle(document.querySelector('#branch-list [aria-current] .branch-ring')).borderTopColor`), cyan);
+  assert.deepEqual(await browser.evaluate(`(() => {
+    const ring = document.querySelector('#branch-list [aria-current] .branch-ring');
+    return [getComputedStyle(ring).borderTopColor, getComputedStyle(ring, '::after').content];
+  })()`), [cyan, '""']);
   await until(() => browser.evaluate(`${lineage}.getAttribute('d') === ''`));
   await browser.evaluate(`${item}.click()`);
   await until(() => browser.evaluate(`!document.querySelector('#abort').disabled && location.hash === '#${id}'`));

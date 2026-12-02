@@ -63,6 +63,8 @@ body > .masthead {
   overflow-wrap: anywhere;
 }
 .branch-ring {
+  display: grid;
+  place-items: center;
   flex: none;
   width: 9px;
   height: 9px;
@@ -84,8 +86,16 @@ body > .masthead {
 #branches :is(.branch-item, .branch-toggle):hover { background: #293e32; }
 #branches .branch-item[aria-current] { background: #304538; }
 #branches .branch-item[aria-current]:hover { background: #395444; }
-.branch-item[aria-current] .branch-ring { border-color: var(--cyan); }
-.branch-item.is-busy[aria-current] .branch-ring { border-color: var(--phosphor); }
+.branch-item[aria-current] .branch-ring { color: var(--cyan); border-color: currentColor; }
+/* A current root has no incoming edge; mark its ring even when colors are hard to distinguish. */
+#branch-list > li > .branch-row .branch-item[aria-current] .branch-ring::after {
+  content: "";
+  width: 0;
+  height: 0;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+.branch-item.is-busy[aria-current] .branch-ring { color: var(--phosphor); }
 main {
   --chat-gutter: max(16px, (100% - 56rem) / 2);
   --dusty-rose: #e3a5b8;
