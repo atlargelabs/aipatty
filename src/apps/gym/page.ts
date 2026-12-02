@@ -32,22 +32,34 @@ export const phonePage = `<!doctype html>
       <h2 id="workout-heading">Workouts</h2>
       <fieldset id="workout-editor" aria-labelledby="workout-heading" disabled>
         <label>Workout date <input id="workout-date" type="date" required></label>
-        <label>Exercise <select id="exercise"></select></label>
+        <div class="gym-exercise-picker">
+          <label>Filter exercises <input id="exercise-filter" type="search" autocomplete="off" aria-controls="exercise"></label>
+          <div class="gym-exercise-choice">
+            <label>Exercise <select id="exercise"></select></label>
+            <button id="add-exercise" type="button" aria-label="Add new exercise">Add new</button>
+          </div>
+          <p id="exercise-matches" role="status"></p>
+        </div>
         <div id="last-session" aria-live="polite" hidden></div>
-        <form id="set-form" data-max-sets="${maxSets}">
+        <form id="set-form" data-max-sets="${maxSets}" novalidate>
           <div class="gym-set-inputs">
-            <label>Duration <input id="duration" type="number" inputmode="numeric" min="1" max="${maxReps}" data-max-count="${maxReps}" data-max-measurement="${maxAmount}" required></label>
+            <label>Duration <input id="duration" type="number" inputmode="numeric" min="1" max="${maxReps}" data-max-count="${maxReps}" data-max-measurement="${maxAmount}" aria-describedby="measurement-replacement" required></label>
             <label>Duration unit <select id="duration-unit">${options(durationUnits)}</select></label>
-            <label>Weight (optional) <input id="load" type="number" inputmode="decimal" min="0" max="${maxAmount}" step="any"></label>
+            <label>Weight (optional) <input id="load" type="number" inputmode="decimal" min="0" max="${maxAmount}" step="any" aria-describedby="measurement-replacement"></label>
             <label>Weight unit <select id="load-unit">${options(loadUnits)}</select></label>
           </div>
+          <p id="measurement-replacement" class="gym-sr-only" role="status"></p>
           <div id="historical-reps" hidden>
             <label>Additional recorded reps <input id="extra-reps" type="number" inputmode="numeric" min="1" max="${maxReps}"></label>
           </div>
-          <div class="gym-actions"><button id="add-set" class="primary" type="submit">Add set</button><button id="clear-set" type="button">Clear fields</button></div>
+          <div class="gym-set-actions">
+            <button id="add-set" class="primary" type="submit">Add set</button>
+            <button id="cancel-set-edit" type="button" hidden>Cancel set edit</button>
+            <button id="save-workout" class="primary" type="button">Save workout</button>
+          </div>
         </form>
         <ol id="draft-sets" class="gym-set-list" role="list" aria-label="Workout sets"></ol>
-        <div class="gym-actions"><button id="save-workout" class="primary" type="button">Save workout</button><button id="reset-workout" type="button" hidden>Discard draft</button></div>
+        <div class="gym-actions"><button id="reset-workout" type="button" hidden>Discard draft</button></div>
       </fieldset>
       <p id="status" role="status"></p>
       <p id="draft-warning" class="banner" role="status" hidden></p>

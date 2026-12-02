@@ -3,11 +3,15 @@ import { drawButtonIcon } from "/web/icons.ts";
 const $ = id => document.getElementById(id);
 const form = $("set-form");
 const date = $("workout-date");
+const exerciseFilter = $("exercise-filter");
 const exercise = $("exercise");
+const addExercise = $("add-exercise");
+const cancelSetEdit = $("cancel-set-edit");
 const duration = $("duration");
 const durationUnit = $("duration-unit");
 const load = $("load");
 const loadUnit = $("load-unit");
+const measurementHint = $("measurement-replacement");
 const extraReps = $("extra-reps");
 const newExercise = $("new-exercise");
 const newName = $("new-exercise-name");
@@ -25,9 +29,11 @@ if (/^[1-9]\d*$/.test(branch ?? "") && Number.isSafeInteger(Number(branch))) {
 let id, sets, editing, position, setDirty, valuesDirty, dateDirty, unreadableDraft;
 let selectedExercise, addedExercises, editingExtraReps;
 let suggestion = null, knownExercises = [], busy = false, lookup = 0, lookedUp, overviewRevision = 0;
-// Match the store's SQLite NOCASE, not Unicode case folding.
+let skipLastPrefill = false, checkingSet = false;
+let tappedMeasurement, keyboardReplacement;
+const draftMeasurement = field => keyboardReplacement?.field === field ? keyboardReplacement.value : field.value;
+// Match the store's SQLite NOCASE for name reuse and grouping, not for search.
 const foldName = name => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
-const addNew = "add-new";
 const optionValue = name => name ? "name:" + name : "";
 
 function exerciseChoices() {
@@ -42,10 +48,18 @@ function renderExercisePicker() {
   const choices = exerciseChoices();
   // Keep the selected spelling when editing a historical set, without showing a second option.
   if (selectedExercise) choices.set(foldName(selectedExercise), selectedExercise);
-  const placeholder = new Option("Choose an exercise", "");
+  const query = exerciseFilter.value.trim().toLowerCase();
+  const matches = [...choices.values()].filter(name => name.toLowerCase().includes(query));
+  const currentOutsideResults = selectedExercise && !matches.includes(selectedExercise);
+  // Keep showing the current choice even when it isn't one of the selectable matches.
+  const placeholder = currentOutsideResults ? new Option("Current: " + selectedExercise, optionValue(selectedExercise))
+    : new Option("Choose an exercise", "");
   placeholder.disabled = true;
-  exercise.replaceChildren(placeholder, ...[...choices.values()].map(name => new Option(name, optionValue(name))), new Option("Add new", addNew));
+  exercise.replaceChildren(placeholder, ...matches.map(name => new Option(name, optionValue(name))));
   exercise.value = optionValue(selectedExercise);
+  const matchStatus = query ? (matches.length === 0 ? "No matching exercises."
+    : matches.length === 1 ? "1 matching exercise." : matches.length + " matching exercises.") : "";
+  if ($("exercise-matches").textContent !== matchStatus) $("exercise-matches").textContent = matchStatus;
 }
 
 function today() {
@@ -139,8 +153,8 @@ function remember() {
     if (!dirty) localStorage.removeItem(draftKey);
     else localStorage.setItem(draftKey, JSON.stringify({
       id, date: date.value, dateDirty, sets, editing, addedExercises,
-      fields: { exercise: selectedExercise, duration: duration.value, durationUnit: durationUnit.value,
-        load: load.value, loadUnit: loadUnit.value, extraReps: editingExtraReps ? extraReps.value : null, position, setDirty, valuesDirty },
+      fields: { exercise: selectedExercise, duration: draftMeasurement(duration), durationUnit: durationUnit.value,
+        load: draftMeasurement(load), loadUnit: loadUnit.value, extraReps: editingExtraReps ? extraReps.value : null, position, setDirty, valuesDirty },
     }));
     warning("draft-warning");
   } catch {
@@ -198,9 +212,10 @@ function syncFields() {
   duration.inputMode = count ? "numeric" : "decimal";
   $("historical-reps").hidden = extraReps.disabled = count || !editingExtraReps;
   $("add-set").textContent = position === null ? "Add set" : "Update set";
-  $("clear-set").textContent = position === null ? "Clear fields" : "Cancel set edit";
+  cancelSetEdit.hidden = position === null;
 }
 function fillFields(set, defaultLoadUnit = "kg") {
+  clearKeyboardReplacement();
   duration.value = set.duration ?? "";
   durationUnit.value = set.durationUnit ?? "reps";
   load.value = set.load ?? "";
@@ -212,10 +227,12 @@ function fillFields(set, defaultLoadUnit = "kg") {
 function hideLast() {
   lookup++;
   lookedUp = undefined;
+  skipLastPrefill = false;
   last.hidden = true;
 }
 function loadFields(fields) {
   hideLast();
+  exerciseFilter.value = "";
   selectedExercise = fields?.exercise?.trim() ?? "";
   position = fields?.position ?? null;
   setDirty = !!fields?.setDirty;
@@ -239,11 +256,6 @@ function begin(draft) {
 function mayDiscardDraft() {
   return !hasDraft() || confirm("Discard your unsaved workout changes?");
 }
-function pendingSet() {
-  if (!setDirty && position === null) return false;
-  say(position === null ? "Tap Add set to include these fields, or Clear fields to discard them." : "Tap Update set or Cancel set edit first.");
-  return true;
-}
 function renderDraft() {
   renderExercisePicker();
   // Reverse the display only; row controls still target the original array indexes.
@@ -255,8 +267,9 @@ function renderDraft() {
     actions.className = "gym-actions";
     const label = " set " + (i + 1) + ": " + setLine(set);
     const edit = iconButton("edit", "Edit" + label, "edit-set", () => {
-      if (pendingSet()) return;
+      if (position !== null) { say("Tap Update set or Cancel set edit first."); return; }
       loadFields({ ...set, position: i });
+      say("");
       remember();
       exercise.focus();
       void previewLast();
@@ -285,7 +298,8 @@ async function previewLast() {
       last.textContent = "No previous sets for " + name + ".";
     } else {
       last.replaceChildren(node("h3", "Last time · " + session.date), setList(session.sets));
-      if (position === null && !valuesDirty && duration.value === "" && load.value === "") {
+      if (position === null && !valuesDirty && !skipLastPrefill && duration.value === "" && load.value === ""
+        && document.activeElement !== duration && document.activeElement !== load) {
         fillFields(session.sets[0], loadUnit.value);
         remember();
       }
@@ -307,16 +321,23 @@ function selectExercise(name, isNew = false) {
     if (position === null && !valuesDirty) fillFields({}, loadUnit.value);
     void previewLast();
   }
+  exerciseFilter.value = "";
   renderExercisePicker();
   remember();
 }
+exerciseFilter.addEventListener("input", renderExercisePicker);
+exerciseFilter.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || event.isComposing || !exerciseFilter.value) return;
+  event.preventDefault();
+  exerciseFilter.value = "";
+  renderExercisePicker();
+});
 exercise.addEventListener("change", () => {
-  if (exercise.value !== addNew) {
-    selectExercise(exercise.value.slice("name:".length));
-    return;
-  }
-  // Opening or cancelling the dialog doesn't change the selection or the draft.
-  exercise.value = optionValue(selectedExercise);
+  if (exercise.value) selectExercise(exercise.value.slice("name:".length));
+});
+addExercise.addEventListener("click", () => {
+  // Restore focus here on cancel, even on browsers that don't focus a tapped button.
+  addExercise.focus();
   newName.value = "";
   newName.setCustomValidity("");
   newExercise.showModal();
@@ -336,18 +357,71 @@ $("new-exercise-form").addEventListener("submit", event => {
   newExercise.close();
   selectExercise(existing ?? name, !existing);
 });
-form.addEventListener("input", () => {
+function measurementChanged() {
   updateDefaultDate();
   setDirty = valuesDirty = true;
   syncFields();
   remember();
+}
+form.addEventListener("input", measurementChanged);
+function clearKeyboardReplacement() {
+  if (!keyboardReplacement) return;
+  keyboardReplacement.field.removeAttribute("placeholder");
+  keyboardReplacement = undefined;
+  measurementHint.textContent = "";
+}
+function restoreKeyboardReplacement() {
+  if (!keyboardReplacement) return;
+  const { field, value } = keyboardReplacement;
+  field.value = value;
+  clearKeyboardReplacement();
+}
+// A direct tap opts into clearing; tabbing through without editing must not drop a value.
+document.addEventListener("pointerdown", event => {
+  tappedMeasurement = event.target.closest("label")?.control ?? event.target;
 });
+document.addEventListener("pointercancel", () => { tappedMeasurement = undefined; });
+document.addEventListener("keydown", () => { tappedMeasurement = undefined; }, true);
+for (const field of [duration, load]) {
+  field.addEventListener("focus", () => {
+    const tapped = tappedMeasurement === field;
+    tappedMeasurement = undefined;
+    if (checkingSet) return;
+    // A pending Last time request may still show its results, but must not fill the editor now.
+    skipLastPrefill = true;
+    if (field.value === "" && !field.validity.badInput) return;
+    if (!tapped && field.value !== "") {
+      keyboardReplacement = { field, value: field.value };
+      field.placeholder = "Keep " + field.value;
+      const isWeight = field === load;
+      measurementHint.textContent = "Current " + (isWeight ? "weight" : "duration") + ": " + field.value + " "
+        + (isWeight ? loadUnit.value : durationUnit.value) + ". Type a replacement or leave unchanged to keep it."
+        + (isWeight ? " Press Backspace or Delete to remove the weight." : "");
+    }
+    field.value = "";
+    if (!keyboardReplacement) measurementChanged();
+  });
+  field.addEventListener("blur", restoreKeyboardReplacement);
+  field.addEventListener("input", () => { if (keyboardReplacement?.field === field) clearKeyboardReplacement(); });
+  field.addEventListener("keydown", event => {
+    // Deleting in an already empty keyboard replacement does not fire input.
+    if (keyboardReplacement?.field !== field || (event.key !== "Backspace" && event.key !== "Delete")) return;
+    clearKeyboardReplacement();
+    measurementChanged();
+  });
+}
 date.addEventListener("input", () => { dateDirty = true; remember(); });
-$("clear-set").addEventListener("click", () => { loadFields(); remember(); say(""); });
+cancelSetEdit.addEventListener("click", () => { loadFields(); remember(); say(""); exercise.focus(); });
 form.addEventListener("submit", event => {
   event.preventDefault();
-  if (!selectedExercise) { say("Choose or add an exercise."); exercise.focus(); return; }
-  if (duration.valueAsNumber <= 0) { say("Enter a duration greater than zero."); duration.focus(); return; }
+  restoreKeyboardReplacement();
+  // Focus moved by validity reporting is not a request to replace a measurement.
+  checkingSet = true;
+  try {
+    if (!form.reportValidity()) return;
+    if (!selectedExercise) { say("Choose or add an exercise."); exercise.focus(); return; }
+    if (duration.valueAsNumber <= 0) { say("Enter a duration greater than zero."); duration.focus(); return; }
+  } finally { checkingSet = false; }
   if (position === null && sets.length === maxSets) { say("A workout can have up to " + maxSets + " sets."); return; }
   const set = { exercise: selectedExercise, duration: duration.valueAsNumber, durationUnit: durationUnit.value,
     load: load.value === "" ? null : load.valueAsNumber, loadUnit: load.value === "" ? null : loadUnit.value,
@@ -452,7 +526,7 @@ startSuggestion.addEventListener("click", () => {
   say("Suggestion loaded. Adjust the sets, then save after your workout.");
 });
 $("save-workout").addEventListener("click", () => {
-  if (!date.reportValidity() || pendingSet()) return;
+  if (!date.reportValidity()) return;
   if (!sets.length) { say("Add at least one set before saving."); exercise.focus(); return; }
   void run(async () => {
     await api("workouts/" + id, "PUT", { date: date.value, sets });
