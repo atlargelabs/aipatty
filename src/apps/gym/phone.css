@@ -26,10 +26,15 @@ p { margin: 0 0 12px; }
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 form { margin: 12px 0; }
 label { display: grid; gap: 4px; min-width: 0; font-size: .875rem; color: var(--muted); }
-fieldset > label + label { margin-top: 8px; }
 input, select, button { min-height: 44px; }
 input, select { min-width: 0; width: 100%; color: var(--pine); font-size: 1rem; }
+.gym-exercise-picker { margin-top: 8px; }
+.gym-exercise-choice { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; margin-top: 8px; }
+#exercise-matches { margin: 0; font-size: .875rem; color: var(--muted); }
+#exercise-matches:not(:empty) { margin-top: 4px; }
 .gym-set-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 8px 0 12px; }
+.gym-set-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+#cancel-set-edit:not([hidden]) + #save-workout { grid-column: 1 / -1; }
 #historical-reps { margin-bottom: 12px; }
 #new-exercise { width: min(26rem, calc(100% - 32px)); padding: 16px; border: 1px solid var(--control-line); border-radius: 8px; background: var(--paper); color: var(--pine); }
 #new-exercise::backdrop { background: #16251d80; }

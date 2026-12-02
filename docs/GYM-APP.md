@@ -48,12 +48,15 @@ visible numbers and leave a small gap when the exercise changes.
 
 - **Workouts:** choose the date (today by default), pick an exercise, and add sets one at a time. Duration starts in
   `reps`; change the unit for distance or time. Enter a weight in `kg` or `lb` if useful (e.g. 15 sec at 60 kg).
-  **Save workout** writes the whole workout.
-- **Exercise picker:** names come from the log, current workout and suggestion. **Add new** lets you use a
-  name in this draft, reusing a matching name without regard to case. Cancel leaves your selection unchanged.
+  **Save workout** saves only the sets already added or updated, without prompting about unfinished fields.
+- **Exercise picker:** type any part of a name into **Filter exercises**, then choose a match from **Exercise**.
+  Names come from the log, current workout and suggestion. **Add new** lets you use a name in this draft,
+  reusing a matching name without regard to case. Cancel leaves your selection unchanged.
   New names become available to later workouts once logged.
 - **Last time:** picking a known exercise shows the most recent matching sets in entry order and pre-fills the
   first set when the measurement fields are untouched. After adding a set, its fields stay filled for one-tap repeats.
+  Focus Duration or Weight to clear just that field and enter a replacement. Tabbing through without typing
+  keeps the old value; press Backspace or Delete in the focused field to explicitly leave Weight blank.
 - **Suggestion:** when there is one, the page shows its note and sets, and **Start from this** loads the sets
   as the draft to correct and save.
 - **Draft:** the latest set appears closest to the form. Use the pencil to edit a set or the trash can to remove

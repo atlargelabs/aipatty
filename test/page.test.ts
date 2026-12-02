@@ -120,6 +120,7 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
       await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     },
+    type: (text: string) => send("Input.insertText", { text }),
     async key(key: "Enter" | "Escape" | "Tab", modifiers = 0) {
       const params = { key, code: key, windowsVirtualKeyCode: { Enter: 13, Escape: 27, Tab: 9 }[key], modifiers };
       await send("Input.dispatchKeyEvent", { type: "keyDown", ...params, ...(key === "Enter" && { text: "\r" }) });
@@ -1457,9 +1458,9 @@ test("Gym phone logging and a Faux coaching turn share the same actual workouts"
     field.dispatchEvent(new Event(id === 'exercise' ? 'change' : 'input', { bubbles: true }));
   }`);
   const values = (...ids: string[]) => browser.evaluate<string[]>(`${JSON.stringify(ids)}.map(id => document.getElementById(id).value)`);
-  const names = () => browser.evaluate<string[]>("[...document.querySelectorAll('#exercise option')].map(option => option.textContent)");
+  const names = () => browser.evaluate<string[]>("[...document.querySelectorAll('#exercise option:enabled')].map(option => option.textContent)");
   const newExercise = async (name: string) => {
-    await set({ exercise: "add-new" });
+    await tap("#add-exercise");
     await set({ "new-exercise-name": name });
     await tap("#confirm-exercise");
     await wait("!document.querySelector('#new-exercise').open");
@@ -1531,21 +1532,20 @@ test("Gym phone logging and a Faux coaching turn share the same actual workouts"
   assert.equal(await browser.evaluate("document.querySelector('#chat-link').getAttribute('href')"), `/#${side.id}`);
   assert.equal(await browser.evaluate(`document.querySelector('#workout-date').value === new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10)`), true);
   await assertNoHorizontalScroll("phone does not scroll horizontally");
-  assert.deepEqual(await names(), ["Choose an exercise", "Add new"]);
+  assert.deepEqual(await names(), []);
   assert.deepEqual(await browser.evaluate("[...document.querySelectorAll('#duration-unit option')].map(option => option.value)"), ["reps", "m", "sec", "min"]);
-  await set({ exercise: "add-new" });
+  await tap("#add-exercise");
   await set({ "new-exercise-name": "   " });
   await tap("#confirm-exercise");
   assert.equal(await browser.evaluate("document.querySelector('#new-exercise').open"), true, "blank names are rejected");
   await set({ "new-exercise-name": "Cancelled" });
   await tap("#cancel-exercise");
-  assert.deepEqual(await names(), ["Choose an exercise", "Add new"]);
+  assert.deepEqual(await names(), []);
   assert.equal(await browser.evaluate("localStorage.getItem('gym-draft')"), null);
 
   await newExercise("  Squat  ");
-  await tap("#clear-set");
-  assert.ok((await names()).includes("Squat"), "a confirmed name stays selectable before any set is logged");
-  await set({ exercise: "name:Squat", duration: "5.5", load: "60" });
+  assert.deepEqual(await names(), ["Squat"], "a confirmed name is selectable before any set is logged");
+  await set({ duration: "5.5", load: "60" });
   assert.deepEqual(await values("duration-unit", "load-unit"), ["reps", "kg"]);
   await tap("#add-set");
   assert.equal(await browser.evaluate("document.querySelectorAll('#draft-sets li').length"), 0);
@@ -1608,17 +1608,17 @@ test("Gym phone logging and a Faux coaching turn share the same actual workouts"
   await assertNoHorizontalScroll("recent sets also fit on narrow phones");
   await browser.viewport(390, 780);
 
-  assert.deepEqual(await names(), ["Choose an exercise", plank, "Squat", "Add new"]);
+  assert.deepEqual(await names(), [plank, "Squat"]);
   await newExercise("sQuAt");
   await wait("document.querySelectorAll('#last-session li').length === 2");
   await checkSetList("#last-session ol", [0]);
   assert.deepEqual(await groupedRows("#last-session ol"), [["Squat", firstSquat], [null, secondSquat]]);
   assert.deepEqual(await values("exercise", "duration", "duration-unit", "load", "load-unit"), ["name:Squat", "6", "reps", "60", "kg"]);
-  assert.deepEqual(await names(), ["Choose an exercise", plank, "Squat", "Add new"]);
+  assert.deepEqual(await names(), [plank, "Squat"]);
   await set({ exercise: "name:" + plank });
   await wait("document.querySelectorAll('#last-session li').length === 1");
   assert.deepEqual(await values("duration", "duration-unit", "load", "load-unit"), ["15.5", "sec", "60", "kg"]);
-  await set({ exercise: "add-new" });
+  await tap("#add-exercise");
   await set({ "new-exercise-name": "Never added" });
   await tap("#cancel-exercise");
   assert.deepEqual(await values("exercise", "duration", "load"), ["name:" + plank, "15.5", "60"]);
@@ -1633,7 +1633,7 @@ test("Gym phone logging and a Faux coaching turn share the same actual workouts"
     fields: { ...legacySet, reps: "3", amount: "1.5", position: 0, setDirty: true, valuesDirty: true } };
   await browser.evaluate(`localStorage.setItem('gym-draft', JSON.stringify(${JSON.stringify(legacyDraft)})); ${fromHistory}`);
   assert.deepEqual(await values("exercise", "duration", "duration-unit", "load", "extra-reps"), ["name:SQUAT", "1.5", "min", "", "3"]);
-  assert.deepEqual(await names(), ["Choose an exercise", plank, "SQUAT", "Add new"]);
+  assert.deepEqual(await names(), [plank, "SQUAT"]);
   await set({ "extra-reps": "" });
   await browser.evaluate(fromHistory);
   assert.equal(await browser.evaluate("document.querySelector('#historical-reps').hidden"), false, "an empty extra rep field stays editable");
@@ -1786,6 +1786,194 @@ test("Gym phone logging and a Faux coaching turn share the same actual workouts"
   await tap(`[data-branch='${root.id}'] button`);
   await waitFor(browser, "Main", value => value.title === "Main");
   assert.deepEqual(await browser.evaluate("[document.querySelector('#card-header').hidden, document.querySelectorAll('.toolResult table').length, document.body.className]"), [true, 0, ""]);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("Gym phone filters without choosing, replaces focused measurements, and saves only recorded sets", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const page = `http://127.0.0.1:${api.port}/apps/gym/`;
+  const workouts = page + "api/workouts/";
+  const seeded = await fetch(workouts + "seed", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ date: "2025-09-10", sets: [
+      { exercise: "Front squat", duration: 15, durationUnit: "sec", load: 60, loadUnit: "lb", extraReps: 3 },
+      { exercise: "Seated row", duration: 6, durationUnit: "reps", load: 40, loadUnit: "kg" },
+    ] }),
+  });
+  assert.equal(seeded.status, 200);
+  const browser = await openBrowser(t);
+  await browser.viewport(320, 650);
+  await browser.emulateTouch();
+  await browser.onNewDocument(`
+    window.lastRequests = [];
+    window.saves = [];
+    window.prompts = [];
+    for (const name of ['alert', 'confirm', 'prompt']) window[name] = () => { window.prompts.push(name); return false; };
+    const gymFetch = window.fetch;
+    window.fetch = async (url, init) => {
+      if (url.startsWith('/apps/gym/api/last?')) {
+        const name = new URL(url, location.origin).searchParams.get('exercise');
+        window.lastRequests.push(name);
+        if (name === 'Seated row') await new Promise(resolve => { window.releaseLast = resolve; });
+      }
+      if (init?.method === 'PUT') window.saves.push(url.split('/').at(-1));
+      return gymFetch(url, init);
+    };
+  `);
+  await browser.navigate(page);
+  const evalPage = browser.evaluate;
+  const wait = (expression: string) => until(() => evalPage<boolean>(expression));
+  const touch = (selector: string) => touchButton(browser, selector);
+  const choose = (name: string) => evalPage(`{
+    const exercise = document.querySelector('#exercise');
+    exercise.value = ${JSON.stringify("name:" + name)};
+    exercise.dispatchEvent(new Event('change'));
+  }`);
+  const input = (id: string, value: string) => evalPage(`{
+    const field = document.getElementById(${JSON.stringify(id)});
+    field.value = ${JSON.stringify(value)};
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }`);
+  const options = () => evalPage<string[]>("[...document.querySelectorAll('#exercise option:enabled')].map(option => option.textContent)");
+  const values = (...ids: string[]) => evalPage<string[]>(`${JSON.stringify(ids)}.map(id => document.getElementById(id).value)`);
+  const draft = () => evalPage<string | null>("localStorage.getItem('gym-draft')");
+  const active = () => evalPage<string>("document.activeElement.id");
+  const status = (text: string) => wait(`document.querySelector('#status').textContent.startsWith(${JSON.stringify(text)})`);
+  const rows = async (count: number) => assert.equal(await evalPage("document.querySelectorAll('#draft-sets > li').length"), count);
+  const sameRow = (left: string, right: string) => evalPage<boolean>(`(() => {
+    const [a, b] = ${JSON.stringify([left, right])}.map(id => document.getElementById(id).getBoundingClientRect());
+    return a.width >= 44 && b.width >= 44 && a.height >= 44 && b.height >= 44 && a.right <= b.left && a.top === b.top;
+  })()`);
+  await wait("!!document.querySelector('[data-workout-id=seed]')");
+  assert.equal(await sameRow("add-set", "save-workout"), true);
+  assert.equal(await evalPage("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+  assert.equal(await evalPage("document.querySelector('#cancel-set-edit').hidden && !document.body.textContent.includes('Clear fields')"), true);
+  await touch("#save-workout");
+  await status("Add at least one set");
+  assert.deepEqual(await evalPage("window.saves"), []);
+
+  await touch("#exercise-filter");
+  await browser.type("ONT Sq");
+  await browser.key("Enter");
+  assert.deepEqual(await options(), ["Front squat"]);
+  assert.deepEqual(await values("exercise", "duration", "load"), ["", "", ""]);
+  assert.deepEqual(await evalPage("window.lastRequests"), []);
+  assert.equal(await draft(), null);
+  await browser.key("Tab");
+  assert.equal(await active(), "exercise");
+  // DevTools input can tab to the native select but cannot drive its platform popup on macOS.
+  await choose("Front squat");
+  await wait("document.querySelector('#duration').value === '15'");
+  assert.deepEqual(await values("exercise-filter", "exercise", "duration", "load"), ["", "name:Front squat", "15", "60"]);
+  const prefilled = await draft();
+  await touch("#exercise-filter");
+  await browser.type("no such lift");
+  assert.deepEqual(await options(), []);
+  assert.equal(await evalPage("document.querySelector('#exercise').selectedOptions[0].textContent"), "Current: Front squat");
+  assert.equal(await evalPage("document.querySelector('#exercise-matches').textContent"), "No matching exercises.");
+  await touch("#add-exercise");
+  assert.equal(await active(), "new-exercise-name");
+  await browser.type("Never added");
+  await browser.key("Escape");
+  await wait("!document.querySelector('#new-exercise').open");
+  assert.equal(await active(), "add-exercise");
+  assert.deepEqual(await values("exercise-filter", "exercise", "duration", "load"), ["no such lift", "name:Front squat", "15", "60"]);
+  assert.equal(await draft(), prefilled);
+  assert.deepEqual(await evalPage("window.lastRequests"), ["Front squat"]);
+  await touch("#exercise-filter");
+  await browser.key("Escape");
+  assert.equal((await options()).length, 2);
+
+  await touch("#duration");
+  assert.deepEqual(await values("duration", "load", "duration-unit", "load-unit", "extra-reps"), ["", "60", "sec", "lb", "3"]);
+  assert.equal(JSON.parse((await draft())!).fields.duration, "", "focus clearing is autosaved");
+  await browser.type("0");
+  await touch("#duration");
+  assert.equal((await values("duration"))[0], "0", "tapping an input already focused does not clear it");
+  await activate(browser, "#add-set");
+  await status("Enter a duration greater than zero");
+  assert.equal(await active(), "duration");
+  assert.equal((await values("duration"))[0], "0", "custom validation focus keeps the typed value");
+  await input("duration", "8.5");
+  await touch("#load");
+  assert.deepEqual(await values("duration", "load", "extra-reps"), ["8.5", "", "3"]);
+  await browser.type("-5");
+  await activate(browser, "#add-set");
+  assert.equal(await active(), "load");
+  assert.deepEqual(await values("duration", "load"), ["8.5", "-5"], "native validation focus keeps the typed value");
+  await rows(0);
+  await input("load", "25");
+  await browser.key("Enter");
+  await status("Set added (1)");
+  await touch("#add-set");
+  await status("Set added (2)");
+  assert.deepEqual(await values("duration", "load"), ["8.5", "25"], "untouched measurements are available for repeats");
+  assert.deepEqual(await evalPage("window.saves"), [], "Enter in the set form adds rather than saving");
+
+  await choose("Seated row");
+  await wait("typeof window.releaseLast === 'function'");
+  await touch("#duration");
+  await touch("#exercise-filter");
+  await evalPage("window.releaseLast()");
+  await wait("!document.querySelector('#last-session').hidden");
+  assert.deepEqual(await values("duration", "load"), ["", ""], "a late Last time response cannot refill after focus clearing");
+  await input("load", "-1"); // Partial, and invalid independently of the missing required duration.
+  await input("workout-date", "");
+  await touch("#save-workout");
+  assert.deepEqual(await evalPage("window.saves"), [], "workout date is still required");
+  await input("workout-date", "2025-09-11");
+  await touch("#save-workout");
+  await status("Workout saved");
+  const [id] = await evalPage<string[]>("window.saves");
+  const recordedSet = { exercise: "Front squat", duration: 8.5, durationUnit: "sec", load: 25, loadUnit: "lb", extraReps: 3 };
+  const recorded = { id, date: "2025-09-11", sets: [recordedSet, recordedSet] };
+  const readWorkout = async () => (await fetch(workouts + id)).json();
+  assert.deepEqual(await readWorkout(), recorded);
+  assert.equal(await draft(), null);
+
+  const editWorkout = `[data-workout-id="${id}"] [data-action="edit-workout"]`;
+  await wait(`!!document.querySelector(${JSON.stringify(editWorkout)})`);
+  await touch(editWorkout);
+  await wait("document.querySelector('#workout-heading').textContent === 'Edit workout' && !document.querySelector('#workout-editor').disabled");
+  await input("load", "99"); // An unfinished new set does not prevent opening an existing set for edit.
+  const editSet = '#draft-sets li:first-child [data-action="edit-set"]';
+  await touch(editSet);
+  await wait("!document.querySelector('#cancel-set-edit').hidden && !document.querySelector('#last-session').hidden");
+  assert.equal(await sameRow("add-set", "cancel-set-edit"), true);
+  assert.equal(await evalPage("document.querySelector('#add-set').textContent"), "Update set");
+  assert.deepEqual(await values("duration", "load"), ["8.5", "25"]);
+  await browser.key("Tab"); // Add new
+  await browser.key("Tab"); // Duration
+  assert.equal(await active(), "duration");
+  await browser.type("9.5");
+  await browser.key("Tab"); // Duration unit
+  await browser.key("Tab"); // Weight
+  assert.equal(await active(), "load");
+  assert.deepEqual(await values("duration", "load"), ["9.5", ""], "keyboard focus is also ready for a replacement");
+  assert.equal(JSON.parse((await draft())!).fields.load, "25", "tabbing into Weight doesn't erase the draft value");
+  await browser.key("Tab"); // Weight unit
+  assert.deepEqual(await values("duration", "load"), ["9.5", "25"], "tabbing past Weight without editing restores it");
+  await activate(browser, "#add-set");
+  await status("Set updated");
+  const updated = { ...recorded, sets: [recordedSet, { ...recordedSet, duration: 9.5 }] };
+  assert.deepEqual(JSON.parse((await draft())!).sets, updated.sets, "a keyboard update preserves the untouched weight and set order");
+  await touch(editSet);
+  await wait("!document.querySelector('#cancel-set-edit').hidden && !document.querySelector('#last-session').hidden");
+  await touch("#load");
+  await browser.type("99");
+  await touch("#cancel-set-edit");
+  assert.equal(await evalPage("document.querySelector('#cancel-set-edit').hidden"), true);
+  assert.deepEqual(JSON.parse((await draft())!).sets, updated.sets, "cancel doesn't change recorded sets");
+  await touch(editSet);
+  await wait("!document.querySelector('#cancel-set-edit').hidden && !document.querySelector('#last-session').hidden");
+  await touch("#duration"); // Leave the required field empty and attempt Save while still editing this set.
+  assert.deepEqual(await values("duration", "load"), ["", "25"]);
+  await touch("#save-workout");
+  await status("Workout saved");
+  assert.deepEqual(await readWorkout(), updated, "Save keeps the recorded version of an uncommitted edit");
+  assert.deepEqual(await evalPage("[window.saves, window.prompts]"), [[id, id], []]);
+  assert.equal(await draft(), null);
   assert.deepEqual(browser.errors, []);
 });
 
