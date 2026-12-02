@@ -11,6 +11,7 @@ const duration = $("duration");
 const durationUnit = $("duration-unit");
 const load = $("load");
 const loadUnit = $("load-unit");
+const measurementHint = $("measurement-replacement");
 const extraReps = $("extra-reps");
 const newExercise = $("new-exercise");
 const newName = $("new-exercise-name");
@@ -214,7 +215,7 @@ function syncFields() {
   cancelSetEdit.hidden = position === null;
 }
 function fillFields(set, defaultLoadUnit = "kg") {
-  keyboardReplacement = undefined;
+  clearKeyboardReplacement();
   duration.value = set.duration ?? "";
   durationUnit.value = set.durationUnit ?? "reps";
   load.value = set.load ?? "";
@@ -363,11 +364,17 @@ function measurementChanged() {
   remember();
 }
 form.addEventListener("input", measurementChanged);
+function clearKeyboardReplacement() {
+  if (!keyboardReplacement) return;
+  keyboardReplacement.field.removeAttribute("placeholder");
+  keyboardReplacement = undefined;
+  measurementHint.textContent = "";
+}
 function restoreKeyboardReplacement() {
   if (!keyboardReplacement) return;
   const { field, value } = keyboardReplacement;
-  keyboardReplacement = undefined;
   field.value = value;
+  clearKeyboardReplacement();
 }
 // A direct tap opts into clearing; tabbing through without editing must not drop a value.
 document.addEventListener("pointerdown", event => {
@@ -383,16 +390,23 @@ for (const field of [duration, load]) {
     // A pending Last time request may still show its results, but must not fill the editor now.
     skipLastPrefill = true;
     if (field.value === "" && !field.validity.badInput) return;
-    if (!tapped && field.value !== "") keyboardReplacement = { field, value: field.value };
+    if (!tapped && field.value !== "") {
+      keyboardReplacement = { field, value: field.value };
+      field.placeholder = "Keep " + field.value;
+      const isWeight = field === load;
+      measurementHint.textContent = "Current " + (isWeight ? "weight" : "duration") + ": " + field.value + " "
+        + (isWeight ? loadUnit.value : durationUnit.value) + ". Type a replacement or leave unchanged to keep it."
+        + (isWeight ? " Press Backspace or Delete to remove the weight." : "");
+    }
     field.value = "";
     if (!keyboardReplacement) measurementChanged();
   });
   field.addEventListener("blur", restoreKeyboardReplacement);
-  field.addEventListener("input", () => { if (keyboardReplacement?.field === field) keyboardReplacement = undefined; });
+  field.addEventListener("input", () => { if (keyboardReplacement?.field === field) clearKeyboardReplacement(); });
   field.addEventListener("keydown", event => {
     // Deleting in an already empty keyboard replacement does not fire input.
     if (keyboardReplacement?.field !== field || (event.key !== "Backspace" && event.key !== "Delete")) return;
-    keyboardReplacement = undefined;
+    clearKeyboardReplacement();
     measurementChanged();
   });
 }

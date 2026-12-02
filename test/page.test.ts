@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startApi } from "../src/api.ts";
+import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishPageTool } from "../src/pages/shared.ts";
 import { piRunApiPath, upgradeEntryKind, type PiRunSnapshot } from "../src/protocol.ts";
@@ -121,8 +122,8 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     },
     type: (text: string) => send("Input.insertText", { text }),
-    async key(key: "Enter" | "Escape" | "Tab", modifiers = 0) {
-      const params = { key, code: key, windowsVirtualKeyCode: { Enter: 13, Escape: 27, Tab: 9 }[key], modifiers };
+    async key(key: "Backspace" | "Enter" | "Escape" | "Tab", modifiers = 0) {
+      const params = { key, code: key, windowsVirtualKeyCode: { Backspace: 8, Enter: 13, Escape: 27, Tab: 9 }[key], modifiers };
       await send("Input.dispatchKeyEvent", { type: "keyDown", ...params, ...(key === "Enter" && { text: "\r" }) });
       await send("Input.dispatchKeyEvent", { type: "keyUp", ...params });
     },
@@ -1926,7 +1927,7 @@ test("Gym phone filters without choosing, replaces focused measurements, and sav
   await touch("#save-workout");
   await status("Workout saved");
   const [id] = await evalPage<string[]>("window.saves");
-  const recordedSet = { exercise: "Front squat", duration: 8.5, durationUnit: "sec", load: 25, loadUnit: "lb", extraReps: 3 };
+  const recordedSet: GymSet = { exercise: "Front squat", duration: 8.5, durationUnit: "sec", load: 25, loadUnit: "lb", extraReps: 3 };
   const recorded = { id, date: "2025-09-11", sets: [recordedSet, recordedSet] };
   const readWorkout = async () => (await fetch(workouts + id)).json();
   assert.deepEqual(await readWorkout(), recorded);
@@ -1952,9 +1953,15 @@ test("Gym phone filters without choosing, replaces focused measurements, and sav
   assert.equal(await active(), "load");
   assert.deepEqual(await values("duration", "load"), ["9.5", ""], "keyboard focus is also ready for a replacement");
   assert.equal(JSON.parse((await draft())!).fields.load, "25", "tabbing into Weight doesn't erase the draft value");
+  assert.deepEqual(await evalPage(`(() => {
+    const load = document.querySelector('#load');
+    return [load.placeholder, document.getElementById(load.getAttribute('aria-describedby')).textContent];
+  })()`), ["Keep 25", "Current weight: 25 lb. Type a replacement or leave unchanged to keep it. Press Backspace or Delete to remove the weight."]);
   await browser.key("Tab"); // Weight unit
   assert.deepEqual(await values("duration", "load"), ["9.5", "25"], "tabbing past Weight without editing restores it");
-  await activate(browser, "#add-set");
+  await browser.key("Tab", 8); // Shift+Tab back into Weight.
+  assert.equal(await active(), "load");
+  await browser.key("Enter"); // Updating directly from an untouched replacement keeps the original too.
   await status("Set updated");
   const updated = { ...recorded, sets: [recordedSet, { ...recordedSet, duration: 9.5 }] };
   assert.deepEqual(JSON.parse((await draft())!).sets, updated.sets, "a keyboard update preserves the untouched weight and set order");
@@ -1965,6 +1972,14 @@ test("Gym phone filters without choosing, replaces focused measurements, and sav
   await touch("#cancel-set-edit");
   assert.equal(await evalPage("document.querySelector('#cancel-set-edit').hidden"), true);
   assert.deepEqual(JSON.parse((await draft())!).sets, updated.sets, "cancel doesn't change recorded sets");
+  await touch('#draft-sets li:last-child [data-action="edit-set"]');
+  await wait("!document.querySelector('#cancel-set-edit').hidden && !document.querySelector('#last-session').hidden");
+  await evalPage("document.querySelector('#load').focus()");
+  await browser.key("Backspace");
+  await browser.key("Enter");
+  await status("Set updated");
+  updated.sets[0] = { ...recordedSet, load: null, loadUnit: null };
+  assert.deepEqual(JSON.parse((await draft())!).sets, updated.sets, "explicit keyboard deletion removes optional weight");
   await touch(editSet);
   await wait("!document.querySelector('#cancel-set-edit').hidden && !document.querySelector('#last-session').hidden");
   await touch("#duration"); // Leave the required field empty and attempt Save while still editing this set.

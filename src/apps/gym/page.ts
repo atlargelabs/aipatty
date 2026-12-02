@@ -43,11 +43,12 @@ export const phonePage = `<!doctype html>
         <div id="last-session" aria-live="polite" hidden></div>
         <form id="set-form" data-max-sets="${maxSets}" novalidate>
           <div class="gym-set-inputs">
-            <label>Duration <input id="duration" type="number" inputmode="numeric" min="1" max="${maxReps}" data-max-count="${maxReps}" data-max-measurement="${maxAmount}" required></label>
+            <label>Duration <input id="duration" type="number" inputmode="numeric" min="1" max="${maxReps}" data-max-count="${maxReps}" data-max-measurement="${maxAmount}" aria-describedby="measurement-replacement" required></label>
             <label>Duration unit <select id="duration-unit">${options(durationUnits)}</select></label>
-            <label>Weight (optional) <input id="load" type="number" inputmode="decimal" min="0" max="${maxAmount}" step="any"></label>
+            <label>Weight (optional) <input id="load" type="number" inputmode="decimal" min="0" max="${maxAmount}" step="any" aria-describedby="measurement-replacement"></label>
             <label>Weight unit <select id="load-unit">${options(loadUnits)}</select></label>
           </div>
+          <p id="measurement-replacement" class="gym-sr-only" role="status"></p>
           <div id="historical-reps" hidden>
             <label>Additional recorded reps <input id="extra-reps" type="number" inputmode="numeric" min="1" max="${maxReps}"></label>
           </div>
