@@ -172,14 +172,14 @@ test("clicking a branch in the page's list switches to it, and back", { skip: ch
   assert.deepEqual(main, { title: "Main", current: "Main", hash: "#1", messages: ["on main", "Faux reply: on main"] });
   const heading = `document.querySelector('header h1').innerText`;
   assert.equal(await browser.evaluate(heading), "#1 · Main");
-  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('#branch-list button')].map(b => b.innerText).sort()`),
+  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('#branch-list .branch-item')].map(b => b.innerText).sort()`),
     ["Main", "Side"]);
   await browser.key("Tab");
   assert.equal(await browser.evaluate("document.activeElement.id"), "skip-to-chat");
   await browser.key("Enter");
   assert.deepEqual(await browser.evaluate("[document.activeElement.id, location.hash]"), ["input", "#1"]);
 
-  const clickBranch = (title: string) => browser.evaluate(`[...document.querySelectorAll("#branch-list button")]
+  const clickBranch = (title: string) => browser.evaluate(`[...document.querySelectorAll("#branch-list .branch-item")]
     .find(button => button.querySelector(".branch-name").textContent === ${JSON.stringify(title)}).click()`);
   await clickBranch("Side");
   const onSide = await waitFor(browser, "the side branch after clicking it", value => value.messages.length === 4);
@@ -207,6 +207,121 @@ test("clicking a branch in the page's list switches to it, and back", { skip: ch
   await waitFor(browser, "the renamed side branch", value => value.title === renamed && value.current === renamed);
   assert.deepEqual(await browser.evaluate(`[${heading}, document.title, location.hash]`),
     [`#${side.id} · ${renamed}`, `${renamed} · aipatty`, `#${side.id}`]);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("the fork diagram follows ancestry, keeps folds, and works in the phone drawer", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const root = (await host.conversation("root"))!;
+  await say(host, "root", "Compare two walks for Saturday.");
+  const fork = async (id: number, title: string) => (await host.fork((await host.conversation(String(id)))!, { title })).id;
+  const parent = await fork(root.id, "Riverside route");
+  const selected = await fork(parent, "Trail notes");
+  const longTitle = "AnUnbrokenBranchTitleForAVeryDetailedSetOfNotesAboutPathsAndWalkingRoutes";
+  const tip = await fork(selected, longTitle);
+  const sibling = await fork(root.id, "Trail notes"); // Duplicate titles must not merge or determine parentage.
+  const fresh = (await host.newBranch("Packing list")).id;
+  const archived = await fork(root.id, "Archived plan");
+  const orphan = await fork(archived, "Rain plan");
+  const orphanChild = await fork(orphan, "Covered route");
+  await host.archive((await host.conversation(String(archived)))!);
+
+  // In this listing some children precede their parents, and both root and sibling order differ from creation order.
+  const order = [fresh, sibling, selected, root.id, orphanChild, parent, tip, orphan];
+  const api = await startApi({ ...host, async branches(options) {
+    const { branches, totalCost } = await host.branches(options);
+    return { totalCost, branches: branches.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id)) };
+  } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const browser = await openBrowser(t);
+  await browser.viewport(1000, 680);
+  await browser.navigate(`http://127.0.0.1:${api.port}/#${selected}`);
+  const chat = await waitFor(browser, "the nested branch from the URL", state => state.hash === `#${selected}` && state.messages.length === 2);
+  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('#branch-list li')].map(li => [
+    Number(li.dataset.branch), Number(li.parentElement.closest('li')?.dataset.branch ?? 0),
+  ])`), [[fresh, 0], [root.id, 0], [sibling, root.id], [parent, root.id], [selected, parent], [tip, selected], [orphan, 0], [orphanChild, orphan]]);
+
+  const item = (id: number, control = "item") => `li[data-branch="${id}"] > .branch-row .branch-${control}`;
+  const foldParent = item(parent, "toggle");
+  const foldSelected = item(selected, "toggle");
+  const visible = (id: number) => browser.evaluate<boolean>(`!!document.querySelector('${item(id)}').getClientRects().length`);
+  const focusIs = (selector: string) => browser.evaluate<boolean>(`document.activeElement.matches(${JSON.stringify(selector)})`);
+  // Hit-test just before each ring. This checks actual geometry, not only which paths are marked as selected.
+  const pathTo = (ids: number[]) => until(() => browser.evaluate<boolean>(`(() => {
+    const path = document.querySelector('.branch-lineage');
+    const { left, top } = path.ownerSVGElement.getBoundingClientRect();
+    const ends = [...document.querySelectorAll('#branch-list li')].filter(li => {
+      const ring = li.querySelector(':scope > .branch-row .branch-ring').getBoundingClientRect();
+      return ring.width && path.isPointInStroke(new DOMPoint(ring.left - left - 0.5, ring.top - top + ring.height / 2));
+    }).map(li => Number(li.dataset.branch));
+    return JSON.stringify(ends) === '${JSON.stringify(ids)}';
+  })()`));
+  await pathTo([parent, selected]);
+  assert.deepEqual(await browser.evaluate(`(() => {
+    const toggle = document.querySelector('${foldParent}');
+    const group = document.getElementById(toggle.getAttribute('aria-controls'));
+    const rect = toggle.getBoundingClientRect();
+    return [toggle.ariaExpanded, toggle.ariaLabel, group.matches('li[data-branch="${parent}"] > ul'), rect.width, rect.height];
+  })()`), ["true", "Collapse forks of Riverside route", true, 44, 44]);
+  await browser.evaluate(click(foldSelected));
+  assert.equal(await visible(tip), false);
+  await browser.evaluate(`document.querySelector('${item(parent)}').focus()`);
+  await browser.key("Tab");
+  assert.equal(await focusIs(foldParent + ":focus-visible"), true);
+  await browser.key("Enter");
+  assert.equal(await visible(selected), false);
+  assert.deepEqual(await browser.evaluate(shown), chat); // Keep current, URL and transcript, even when the current name is hidden.
+  await pathTo([parent]);
+
+  const parentGroup = await browser.evaluate(`document.querySelector('${foldParent}').getAttribute('aria-controls')`);
+  await browser.viewport(1000, 325);
+  const scrollTop = await browser.evaluate<number>(`(() => {
+    const sidebar = document.getElementById('branches');
+    sidebar.scrollTop = 30;
+    return sidebar.scrollTop;
+  })()`);
+  assert.ok(scrollTop > 0);
+  await host.rename((await host.conversation(String(fresh)))!, "Weekend packing list");
+  await until(() => browser.evaluate(`document.querySelector('${item(fresh)}').innerText === 'Weekend packing list'`), Boolean, 15_000);
+  assert.equal(await focusIs(foldParent), true, "metadata refresh keeps the focused control");
+  assert.equal(await browser.evaluate(`document.getElementById('branches').scrollTop`), scrollTop);
+  assert.equal(await visible(selected), false, "metadata refresh does not reopen a collapsed subtree");
+  assert.equal(await browser.evaluate(`document.querySelector('${foldParent}').getAttribute('aria-controls')`), parentGroup);
+  await browser.key("Enter");
+  await pathTo([parent, selected]);
+  assert.equal(await visible(tip), false, "opening an ancestor keeps the descendant's own fold");
+
+  await browser.viewport(320, 600);
+  await browser.emulateTouch();
+  assert.equal(await visible(root.id), false);
+  await touchButton(browser, "#menu");
+  assert.equal(await focusIs(item(selected)), true);
+  await pathTo([parent, selected]);
+  await touchButton(browser, foldParent);
+  await pathTo([parent]);
+  assert.equal(await browser.evaluate(`document.querySelector('#menu').ariaExpanded`), "true");
+  assert.deepEqual(await browser.evaluate(shown), chat);
+  await browser.key("Escape");
+  assert.equal(await focusIs('#menu[aria-expanded="false"]'), true);
+  await touchButton(browser, "#menu");
+  assert.equal(await focusIs(item(parent)), true, "drawer focuses the nearest visible ancestor");
+
+  await touchButton(browser, item(fresh));
+  await waitFor(browser, "the unrelated root", state => state.current === "Weekend packing list" && state.messages.length === 0);
+  assert.equal(await focusIs('#menu[aria-expanded="false"]'), true);
+  await browser.evaluate(`location.hash = '#${selected}'`);
+  await waitFor(browser, "the revealed branch from a new fragment", state => state.hash === `#${selected}` && state.messages.length === 2);
+  await touchButton(browser, "#menu");
+  assert.equal(await focusIs(item(selected)), true);
+  assert.equal(await visible(tip), false);
+  await touchButton(browser, foldSelected);
+  await pathTo([parent, selected]);
+  assert.equal(await browser.evaluate(`(() => {
+    const nav = document.getElementById('branches');
+    const leaf = document.querySelector('${item(tip)}');
+    return leaf.offsetHeight > 44 && leaf.scrollWidth <= leaf.clientWidth
+      && nav.scrollWidth <= nav.clientWidth && document.documentElement.scrollWidth === innerWidth;
+  })()`), true, "the phone drawer wraps long nested labels without horizontal scrolling at normal depths");
   assert.deepEqual(browser.errors, []);
 });
 
@@ -255,29 +370,42 @@ test("toolbar New starts blank, Fork here keeps history, and Archive works while
   const id = side.hash.slice(1);
   const branch = (await host.conversation(id))!;
   const item = `document.querySelector('li[data-branch="${id}"] button')`;
-  const row = () => browser.evaluate(`(() => {
+  const row = () => browser.evaluate<{
+    text: string; tooltip: string; label: string | null; current: string | null; nameColor: string;
+    buttonColor: string; edge: string; evenBorder: boolean; ring: string;
+  }>(`(() => {
     const button = ${item};
     const style = getComputedStyle(button);
     return { text: button.innerText, tooltip: button.title, label: button.ariaLabel, current: button.ariaCurrent,
       nameColor: getComputedStyle(button.querySelector('.branch-name')).color, buttonColor: style.color,
-      edge: style.borderInlineStartColor };
+      edge: style.borderInlineStartColor, evenBorder: style.borderInlineStartWidth === style.borderInlineEndWidth,
+      ring: getComputedStyle(button.querySelector('.branch-ring')).borderTopColor };
   })()`);
   const chalk = "rgb(242, 246, 241)";
   const cyan = "rgb(115, 216, 232)";
   const phosphor = "rgb(184, 237, 138)";
-  const idle = { text: "Main", tooltip: "", label: null, current: "page", nameColor: chalk, buttonColor: chalk, edge: cyan };
+  const transparent = "rgba(0, 0, 0, 0)";
+  const lineage = `document.querySelector('.branch-lineage')`;
+  const idle = { text: "Main", tooltip: "", label: null, current: "page", nameColor: chalk, buttonColor: chalk,
+    edge: transparent, evenBorder: true, ring: cyan };
   assert.deepEqual(await row(), idle);
+  await until(() => browser.evaluate(`${lineage}.getAttribute('d')?.startsWith('M ')`));
+  const path = await browser.evaluate(`${lineage}.getAttribute('d')`);
+  assert.equal(await browser.evaluate(`getComputedStyle(${lineage}).stroke`), cyan);
   assert.equal(await browser.evaluate(`getComputedStyle(document.querySelector('#send')).backgroundColor`), cyan);
 
   const first = await host.submit(branch, { type: "input", content: "start working" });
   await until(() => browser.evaluate(`!document.querySelector('#abort').disabled`));
-  const running = { ...idle, label: "Main, busy", nameColor: phosphor, edge: phosphor };
+  const running = { ...idle, label: "Main, busy", nameColor: phosphor, ring: phosphor };
   assert.deepEqual(await row(), running);
+  assert.deepEqual(await browser.evaluate(`[${lineage}.getAttribute('d'), getComputedStyle(${lineage}).stroke]`), [path, cyan]);
 
   await browser.evaluate(`window.prompt = () => 'Fresh'; document.querySelector('#new').click()`);
   const fresh = await waitFor(browser, "a blank branch", state => state.current === "Fresh" && state.messages.length === 0);
-  assert.deepEqual(await row(), { ...running, current: null, edge: "rgba(0, 0, 0, 0)" });
-  assert.equal(await browser.evaluate(`getComputedStyle(document.querySelector('#branch-list [aria-current]')).borderInlineStartColor`), cyan);
+  const mutedRing = await browser.evaluate(`getComputedStyle(document.querySelector('li[data-branch="1"] .branch-ring')).borderTopColor`);
+  assert.deepEqual(await row(), { ...running, current: null, ring: mutedRing });
+  assert.equal(await browser.evaluate(`getComputedStyle(document.querySelector('#branch-list [aria-current] .branch-ring')).borderTopColor`), cyan);
+  await until(() => browser.evaluate(`${lineage}.getAttribute('d') === ''`));
   await browser.evaluate(`${item}.click()`);
   await until(() => browser.evaluate(`!document.querySelector('#abort').disabled && location.hash === '#${id}'`));
 
@@ -1177,14 +1305,20 @@ test("a click on another branch lands while the current branch is streaming", { 
   // Press on the other branch, let stream frames arrive, then release: a person's click spans several frames.
   const point = await browser.evaluate<{ x: number; y: number }>(`(() => {
     window.kept = document.querySelector("#entries .entry");
-    const box = [...document.querySelectorAll("#branch-list button")]
-      .find(button => button.querySelector(".branch-name").textContent === "Side").getBoundingClientRect();
+    window.sideButton = [...document.querySelectorAll("#branch-list .branch-item")]
+      .find(button => button.querySelector(".branch-name").textContent === "Side");
+    window.branchMutations = 0;
+    new MutationObserver(records => { window.branchMutations += records.length; })
+      .observe(document.querySelector('.branch-forest'), { subtree: true, childList: true, attributes: true, characterData: true });
+    const box = window.sideButton.getBoundingClientRect();
     return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   })()`);
   await browser.mouse("mousePressed", point.x, point.y);
   const pressedAt = await streamed();
   await until(streamed, length => length > pressedAt + 30);
   assert.equal(await browser.evaluate("window.kept.isConnected"), true, "a stream frame does not rebuild the transcript");
+  assert.deepEqual(await browser.evaluate("[window.sideButton.isConnected, window.branchMutations]"), [true, 0],
+    "streaming frames leave the sidebar DOM and its diagram alone");
   await browser.mouse("mouseReleased", point.x, point.y);
   const onSide = await waitFor(browser, "the side branch after a click during streaming", value => value.title === "Side");
   assert.equal(onSide.current, "Side");
