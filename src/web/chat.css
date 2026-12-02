@@ -17,30 +17,85 @@ body > .masthead {
 #layout { flex: 1; display: flex; min-height: 0; position: relative; }
 #branches {
   --focus: var(--phosphor);
+  --branch-indent: 15px;
   flex: 0 0 var(--sidebar-width);
+  min-inline-size: 0;
   padding: 16px 8px;
   background: var(--pine);
   color: var(--chalk);
-  overflow-y: auto;
+  overflow: auto;
 }
 .nav-heading { margin: 0 8px 8px; color: var(--sage); font-size: .75rem; letter-spacing: .08em; text-transform: uppercase; }
-#branches ul { list-style: none; margin: 0; padding: 0; }
-#branches li + li { margin-block-start: 4px; }
-.branch-item {
-  display: block;
+.branch-forest {
+  position: relative;
+  isolation: isolate;
+  /* Long names wrap. Unusually deep forks scroll inside the sidebar instead of crushing the names. */
+  min-inline-size: calc(10rem + var(--branch-depth, 0) * var(--branch-indent));
+}
+.branch-edges {
+  position: absolute;
+  inset: 0;
   width: 100%;
-  padding: 8px 10px;
+  height: 100%;
+  z-index: 1;
+  pointer-events: none;
+  fill: none;
+  stroke: color-mix(in srgb, var(--sage) 56%, var(--pine));
+  stroke-width: 1.25;
+  stroke-linecap: round;
+}
+.branch-lineage { stroke: var(--cyan); stroke-width: 1.5; }
+#branches ul { list-style: none; margin: 0; padding: 0; }
+#branch-list > li + li { margin-block-start: 12px; }
+#branches .branch-forks { padding-inline-start: var(--branch-indent); }
+.branch-forks > li { margin-block-start: 2px; }
+.branch-row { display: flex; align-items: center; }
+.branch-item, .branch-toggle { background: transparent; border: 1px solid transparent; }
+.branch-item {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 8px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 7px;
   text-align: start;
   overflow-wrap: anywhere;
-  background: transparent;
-  border: 1px solid transparent;
-  border-inline-start-width: 4px;
 }
+.branch-ring {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid color-mix(in srgb, var(--sage) 75%, var(--pine));
+  border-radius: 50%;
+}
+.branch-toggle:not([hidden]) { display: grid; place-items: center; }
+.branch-toggle { flex: none; width: 44px; height: 44px; padding: 0; color: var(--sage); }
+.branch-toggle::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.branch-toggle[aria-expanded="false"]::before { transform: translateX(-2px) rotate(-45deg); }
 .branch-item.is-busy .branch-name { color: var(--phosphor); }
-.branch-item:not([aria-current]):hover { background: #293e32; }
-#branches .branch-item[aria-current] { background: #304538; border-inline-start-color: var(--cyan); }
-#branches .branch-item.is-busy[aria-current] { border-inline-start-color: var(--phosphor); }
+#branches :is(.branch-item, .branch-toggle):hover { background: #293e32; }
+#branches .branch-item[aria-current] { background: #304538; }
 #branches .branch-item[aria-current]:hover { background: #395444; }
+.branch-item[aria-current] .branch-ring { color: var(--cyan); border-color: currentColor; }
+/* A current root has no incoming edge; mark its ring even when colors are hard to distinguish. */
+#branch-list > li > .branch-row .branch-item[aria-current] .branch-ring::after {
+  content: "";
+  width: 0;
+  height: 0;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+.branch-item.is-busy[aria-current] .branch-ring { color: var(--phosphor); }
 main {
   --chat-gutter: max(16px, (100% - 56rem) / 2);
   --dusty-rose: #e3a5b8;
@@ -204,6 +259,6 @@ main {
   #controls :is(select, button) { padding-inline: 6px; }
 }
 @media (pointer: coarse) {
-  #controls :is(select, button) { min-height: 44px; }
+  #controls :is(select, button), .branch-item { min-height: 44px; }
   .card-head .icon-button { width: 44px; height: 44px; }
 }

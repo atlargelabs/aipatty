@@ -30,7 +30,7 @@ export const pageAssets: ReadonlyMap<string, PageAsset> = new Map<string, PageAs
 
 /** Browser modules by URL: our own with types removed, plus pinned standalone ESM bundles. */
 export const pageModules: Readonly<Record<string, string>> = {
-  ...Object.fromEntries(["cards", "icons", "math", "shared", "steps"].map(name => [
+  ...Object.fromEntries(["branch-tree", "cards", "icons", "math", "shared", "steps"].map(name => [
     `/web/${name}.ts`, stripTypeScriptTypes(readFileSync(new URL(`./web/${name}.ts`, import.meta.url), "utf8")),
   ])),
   [markdownScriptPath]: readFileSync(new URL(import.meta.resolve("markdown-it/browser")), "utf8"),
@@ -60,7 +60,7 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
 <div id="layout">
   <nav id="branches" aria-label="Branches">
     <h2 class="nav-heading">Branches</h2>
-    <ul id="branch-list"></ul>
+    <div class="branch-forest"><ul id="branch-list"></ul></div>
   </nav>
   <main>
     <div id="controls">
@@ -111,6 +111,7 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
 
 export const pageJs = (appHostnames: readonly string[], pagesAvailable: boolean) => `import markdownit from ${JSON.stringify(markdownScriptPath)};
 import katex from ${JSON.stringify(katexScriptPath)};
+import { createBranchTree } from "/web/branch-tree.ts";
 import { derive, scopeAppStep } from "/web/cards.ts";
 import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
@@ -401,44 +402,12 @@ function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
-const branchNodes = new Map();
-
-/** The list item of a branch, made once and then kept. */
-function branchNode(id) {
-  let node = branchNodes.get(id);
-  if (!node) {
-    const li = document.createElement("li");
-    li.dataset.branch = id;
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "branch-item";
-    const title = document.createElement("span");
-    title.className = "branch-name";
-    button.append(title);
-    li.append(button);
-    node = { li, button, title };
-    branchNodes.set(id, node);
-  }
-  return node;
+function renderBranches(reveal = false) {
+  branchTree.render(app.branches, app.branch, reveal);
+  renderBranchControls();
 }
 
-function renderBranches() {
-  const list = $("branch-list");
-  for (const [id, node] of branchNodes) {
-    if (app.branches.some(branch => branch.id === id)) continue;
-    node.li.remove();
-    branchNodes.delete(id);
-  }
-  app.branches.forEach((branch, index) => {
-    const node = branchNode(branch.id);
-    const selected = branch.id === app.branch;
-    node.button.ariaCurrent = selected ? "page" : null;
-    setText(node.title, branch.title);
-    node.button.classList.toggle("is-busy", branch.busy);
-    const label = branch.busy ? branch.title + ", busy" : null;
-    if (node.button.ariaLabel !== label) node.button.ariaLabel = label;
-    if (list.children[index] !== node.li) list.insertBefore(node.li, list.children[index] || null);
-  });
+function renderBranchControls() {
   const branch = current();
   $("archive").hidden = !branch || branch.id === rootId;
   if (!branch) return;
@@ -743,10 +712,11 @@ function connect(id) {
       const wasBusy = branch.busy;
       branch.busy = frame.busy;
       branch.cost = frame.usage.cost;
+      if (wasBusy !== frame.busy) branchTree.render(app.branches, app.branch);
       if (wasBusy && !frame.busy) refreshBranches();
     }
     render();
-    renderBranches();
+    renderBranchControls();
   });
   socket.addEventListener("close", () => {
     if (app.socket === socket) setTimeout(() => { if (app.socket === socket) connect(id); }, 2000);
@@ -755,6 +725,7 @@ function connect(id) {
 
 let branchListRequest = 0;
 let branchListApplied = 0;
+let pendingBranchLink = null;
 async function refreshBranches() {
   const request = ++branchListRequest;
   const { branches, totalCost } = await api("/api/branches");
@@ -763,11 +734,20 @@ async function refreshBranches() {
   branchListApplied = request;
   app.branches = branches;
   app.totalCost = totalCost;
+  if (pendingBranchLink !== null) {
+    const { id, afterRequest } = pendingBranchLink;
+    if (request > afterRequest) {
+      pendingBranchLink = null;
+      if (branches.some(branch => branch.id === id)) return selectBranch(id);
+      notice("Branch #" + id + " is not available.");
+    }
+  }
   if (app.branch !== null && !current()) await leaveArchivedBranch();
   else renderBranches();
 }
 
 async function selectBranch(id) {
+  pendingBranchLink = null;
   notice("");
   // Reset even if the next branch has the same app list: its stream supplies the authoritative selection.
   appKey = null;
@@ -780,7 +760,7 @@ async function selectBranch(id) {
   history.replaceState(null, "", "#" + id);
   newTranscript();
   render();
-  renderBranches();
+  renderBranches(true);
   connect(id);
 }
 
@@ -923,20 +903,18 @@ function showBranches(open) {
   branches.classList.toggle("open", open);
   menu.ariaExpanded = String(open);
 }
+const branchTree = createBranchTree($("branch-list"), id => {
+  selectBranch(id);
+  showBranches(false);
+  if (menu.getClientRects().length) menu.focus();
+});
 menu.addEventListener("click", () => {
   const open = menu.ariaExpanded !== "true";
   showBranches(open);
-  if (open) (branches.querySelector("[aria-current]") ?? branches.querySelector("button"))?.focus();
+  if (open) branchTree.focus();
 });
 document.addEventListener("focusin", event => {
   if (menu.ariaExpanded === "true" && event.target !== menu && !branches.contains(event.target)) showBranches(false);
-});
-$("branch-list").addEventListener("click", event => {
-  const item = event.target.closest(".branch-item");
-  if (!item) return;
-  selectBranch(Number(item.closest("li").dataset.branch));
-  showBranches(false);
-  if (menu.getClientRects().length) menu.focus();
 });
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length || openedRun) return;
@@ -944,11 +922,35 @@ document.addEventListener("keydown", event => {
   menu.focus();
 });
 
+window.addEventListener("popstate", () => {
+  // Back can leave a pending link's entry without changing the canonical fragment.
+  if (pendingBranchLink === null) return;
+  pendingBranchLink = null;
+  notice("");
+});
+window.addEventListener("hashchange", guard(() => {
+  if (app.branch === null) return; // Startup reads the fragment after it has the list.
+  const id = Number(location.hash.slice(1));
+  if (!app.branches.some(branch => branch.id === id)) {
+    // A fork from another client might not be listed yet. Keep the URL on the branch shown and
+    // let the next regular refresh resolve the link, rather than fetching a second list.
+    history.replaceState(null, "", "#" + app.branch);
+    if (Number.isSafeInteger(id) && id > 0) {
+      pendingBranchLink = { id, afterRequest: branchListRequest };
+      notice("Waiting for the sidebar to find branch #" + id + ". Still on branch #" + app.branch + ".");
+    }
+    return;
+  }
+  if (id !== app.branch) return selectBranch(id);
+  pendingBranchLink = null;
+  renderBranches(true);
+}));
+
 guard(async () => {
   await loadModels();
   await refreshBranches();
-  const wanted = Number(location.hash.slice(1));
-  await selectBranch(app.branches.some(branch => branch.id === wanted) ? wanted : rootId);
+  const id = Number(location.hash.slice(1));
+  await selectBranch(app.branches.some(branch => branch.id === id) ? id : rootId);
   setInterval(() => { refreshBranches().catch(() => {}); }, 10000);
 })();
 `;
