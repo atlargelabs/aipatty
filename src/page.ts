@@ -922,6 +922,12 @@ document.addEventListener("keydown", event => {
   menu.focus();
 });
 
+window.addEventListener("popstate", () => {
+  // Back can leave a pending link's entry without changing the canonical fragment.
+  if (pendingBranchLink === null) return;
+  pendingBranchLink = null;
+  notice("");
+});
 window.addEventListener("hashchange", guard(() => {
   if (app.branch === null) return; // Startup reads the fragment after it has the list.
   const id = Number(location.hash.slice(1));
@@ -936,7 +942,6 @@ window.addEventListener("hashchange", guard(() => {
     return;
   }
   if (id !== app.branch) return selectBranch(id);
-  if (pendingBranchLink !== null) notice("");
   pendingBranchLink = null;
   renderBranches(true);
 }));

@@ -331,6 +331,16 @@ test("the fork diagram follows ancestry, keeps folds, and works in the phone dra
   await browser.evaluate(`location.hash = '#${newest}'`);
   // The usual sidebar refresh discovers a fork made elsewhere; linking to it does not start another poll.
   await until(() => browser.evaluate(`location.hash === '#${newest}' && document.querySelector('${item(newest)}').ariaCurrent === 'page'`), Boolean, 15_000);
+
+  const later = await fork(orphan, "Bridge option");
+  await browser.evaluate(`location.hash = '#${later}'`);
+  await until(() => browser.evaluate(`location.hash === '#${newest}' && !document.querySelector('#notice').hidden`));
+  await browser.evaluate(`history.back()`);
+  await until(() => browser.evaluate(`document.querySelector('#notice').hidden`));
+  // Rename refreshes the list (now including the new fork), but Back has cancelled the link.
+  await browser.evaluate(`window.prompt = () => 'Shelter route'; document.getElementById('rename').click()`);
+  await until(() => browser.evaluate(`!!document.querySelector('${item(later)}')`));
+  assert.equal(await browser.evaluate(shown + ".current"), "Shelter route");
   assert.deepEqual(browser.errors, []);
 });
 
