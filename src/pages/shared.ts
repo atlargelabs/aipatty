@@ -5,7 +5,9 @@ export const pagesPreviewScript = `${pagesPath}/preview.js`;
 export const publishPageTool = "publish_page";
 export const maxPageTitle = 100;
 export const maxSectionName = 60;
-export const pageIdPattern = /^[0-9a-f]{32}$/;
+const pageIdSource = "[0-9a-f]{32}";
+export const pageIdPattern = new RegExp(`^${pageIdSource}$`);
+export const pagePathPattern = new RegExp(`^${pagesPath}/(${pageIdSource})/$`);
 
 export type PageDetails = { id: string; title: string; mode: "static" | "interactive" };
 export type PageSection = { id: number; name: string; pages: PageDetails[] };

@@ -34,7 +34,7 @@ export function fauxPages() {
   async function publish(host: AgentHost, branch: string, args: Parameters<typeof fauxToolCall>[1]) {
     const { tools, result } = await runPublish(host, branch, args);
     const declaration = tools.find(tool => tool.name === publishPageTool);
-    assert.match(declaration?.description ?? "", /standalone HTML.*immutable.*sandboxed/);
+    assert.match(declaration?.description ?? "", /standalone HTML.*pageId.*sandboxed/);
     assert.ok(result?.role === "toolResult" && !result.isError, result && messageText(result));
     assert.equal(result.toolName, publishPageTool);
     const page = readPageDetails(result.details);

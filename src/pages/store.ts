@@ -19,6 +19,13 @@ function pageId(input: unknown): string {
   return input;
 }
 
+function htmlBytes(html: unknown): Buffer {
+  if (typeof html !== "string" || Buffer.byteLength(html) > maxHtmlBytes || !html.trim()) {
+    throw new HttpError(400, `Expected non-empty HTML of at most ${maxHtmlBytes / 1024} KiB.`);
+  }
+  return Buffer.from(html);
+}
+
 export function openPagesStore(path: string) {
   const db = new DatabaseSync(path);
   try {
@@ -41,6 +48,8 @@ export function openPagesStore(path: string) {
 
     const insertPage = db.prepare(`INSERT INTO pages (id, title, mode, html, section, position)
       SELECT ?, ?, ?, ?, ${unsorted}, COALESCE(MAX(position) + 1, 0) FROM pages WHERE section = ${unsorted}`);
+    const updatePage = db.prepare(`UPDATE pages SET title = COALESCE(?, title), html = COALESCE(?, html)
+      WHERE id = ? AND mode = COALESCE(?, mode) RETURNING id, title, mode`);
     const pageCount = db.prepare("SELECT COUNT(*) AS count FROM pages");
     const selectPage = db.prepare("SELECT mode, html FROM pages WHERE id = ?");
     const selectSections = db.prepare("SELECT id, name FROM sections ORDER BY id");
@@ -63,17 +72,26 @@ export function openPagesStore(path: string) {
     // Synchronous calls on the instance-owned DB; no other request can interleave a read and its update.
     return {
       close: () => db.close(),
-      publish(titleInput: unknown, html: unknown, interactive: unknown): PageDetails {
-        const title = label(titleInput, "a page title", maxPageTitle);
-        if (typeof html !== "string" || Buffer.byteLength(html) > maxHtmlBytes || !html.trim()) {
-          throw new HttpError(400, `Expected non-empty HTML of at most ${maxHtmlBytes / 1024} KiB.`);
-        }
+      save({ pageId: idInput, title: titleInput, html: htmlInput, interactive }: {
+        pageId?: unknown; title?: unknown; html?: unknown; interactive?: unknown;
+      }): PageDetails {
         if (interactive !== undefined && typeof interactive !== "boolean") throw new HttpError(400, "Expected a boolean interactive mode.");
+        const title = titleInput === undefined ? null : label(titleInput, "a page title", maxPageTitle);
+        const html = htmlInput === undefined ? null : htmlBytes(htmlInput);
+        const mode = interactive === undefined ? null : interactive ? "interactive" : "static";
+        if (idInput !== undefined) {
+          const id = pageId(idInput);
+          if (title === null && html === null) throw new HttpError(400, "Provide at least one of title or html to update a page.");
+          const updated = updatePage.get(title, html, id, mode) as PageDetails | undefined;
+          if (updated) return updated;
+          if (!selectSection.get(id)) throw new HttpError(404, "Page no longer available. Check the page ID in the Pages library.");
+          throw new HttpError(409, "Cannot change a page's execution mode. Publish a new page to change it.");
+        }
+        if (title === null || html === null) throw new HttpError(400, "Provide both title and html to publish a new page.");
         if (Number(pageCount.get()!.count) >= maxPages) throw new HttpError(409, `Pages is full (${maxPages} pages). Delete a page from the library first.`);
         const id = randomBytes(16).toString("hex");
-        const mode = interactive ? "interactive" : "static";
-        insertPage.run(id, title, mode, Buffer.from(html));
-        return { id, title, mode };
+        insertPage.run(id, title, mode ?? "static", html);
+        return { id, title, mode: mode ?? "static" };
       },
       page(id: string) {
         return selectPage.get(pageId(id)) as { mode: PageDetails["mode"]; html: Uint8Array } | undefined;

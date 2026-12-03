@@ -136,8 +136,9 @@ or `$$...$$` for display math. For multiline display, put the delimiters on thei
 block from surrounding prose with blank lines. To show literal delimiters, use a code span or escape each
 `$` or `\`. Dollar math gives Markdown links and code spans precedence; if a formula is ambiguous, prefer
 `\(...\)`. Single newlines in prose are preserved, and wide equations, tables, and code blocks scroll
-horizontally. Links must be absolute HTTP(S) URLs outside aipatty's hosts and open in a new tab. Raw HTML is
-shown as text, and images are not loaded. Live previews (including partial tool arguments), tool cards, system
+horizontally. Links open in a new tab and can be absolute HTTP(S) URLs outside aipatty's hosts or relative links
+of the exact form `/pages/<id>/` (32 lowercase hex characters, no query or fragment). Raw HTML is shown as text,
+and images are not loaded. Live previews (including partial tool arguments), tool cards, system
 messages, notices, and the Pi run pane stay plain text. A [connected app](docs/CONNECTED-APPS.md) can have its
 own tools' results rendered as Markdown, as Gym does.
 
@@ -291,9 +292,15 @@ notice to resend.
 ## Pages
 
 Ask aipatty in any branch to publish standalone HTML. No setup, app connection, new port, or restart is needed.
-Each publish makes a new `/pages/<id>/` link, even if the title is the same. The **Pages** link in chat opens the
-instance's library: new links go to **Unsorted**, and you can create named sections, move or reorder links, and
-confirm deletion there. The library never runs page code. See [installation notes](docs/INSTALL.md#pages) for backups.
+Publishing with `title` and `html` makes a new `/pages/<id>/` link, even if the title is the same. To edit a page,
+ask aipatty to update it using that link: `publish_page` takes the ID as `pageId` and a new `title`, `html`, or both.
+This keeps the URL and library position. Edits cannot change whether JavaScript is allowed; publish a new page to
+change that. Old chat records stay as written, and already-open pages or previews can show the old content until
+refreshed or reopened. There is no revision history.
+
+The **Pages** link in chat opens the instance's library: new links go to **Unsorted**, and you can create named
+sections, move or reorder links, and confirm deletion there. The library never runs page code. See
+[installation notes](docs/INSTALL.md#pages) for backups.
 
 Static pages preview in chat automatically. JavaScript pages require **Run inline** or **Open full page**.
 Both views sandbox the page away from chat, its storage, and its API. Use inline styles and, when requested,
