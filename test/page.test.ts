@@ -346,6 +346,144 @@ test("the fork diagram follows ancestry, keeps folds, and works in the phone dra
   assert.deepEqual(browser.errors, []);
 });
 
+test("unread dots follow saved messages and the selected masthead follows the running branch", { skip: !chrome, timeout: 60_000 }, async t => {
+  const finishPi = Promise.withResolvers<void>();
+  const finishNotes = Promise.withResolvers<void>();
+  const notesStarted = Promise.withResolvers<void>();
+  const faux = fauxProvider();
+  faux.setResponses([
+    fauxAssistantMessage("I’ll keep each workstream in its own fork so we can pick up either one independently."),
+    async () => { await finishPi.promise; return fauxAssistantMessage("The draft settings are ready to review."); },
+    async () => {
+      notesStarted.resolve();
+      await finishNotes.promise;
+      return fauxAssistantMessage("The draft release notes are ready.");
+    },
+  ]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { finishPi.resolve(); finishNotes.resolve(); await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}/`;
+  const root = (await host.conversation("root"))!;
+  await say(host, "root", "Let’s use this thread for planning, and split settings and release notes into forks.");
+  const fork = async (parent: typeof root, title: string) => (await host.conversation(String((await host.fork(parent, { title })).id)))!;
+  const pi = await fork(root, "Pi settings");
+  const keys = await fork(pi, "Keyboard shortcuts");
+  const notes = await fork(root, "Release notes");
+  await keys.commit(tx => tx.appendEntry(keys.id, { kind: "fixture.progress", data: { step: 1 } }), ctx);
+
+  const browser = await openBrowser(t);
+  await browser.viewport(1040, 650);
+  // Trigger the real sidebar callback on demand so the test needn't wait for several ten-second ticks.
+  await browser.onNewDocument(`
+    const setTimer = window.setInterval;
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 10000) window.pollBranches = callback;
+      return setTimer(callback, delay, ...args);
+    };
+  `);
+  const item = (id: number) => `li[data-branch="${id}"] > .branch-row .branch-item`;
+  const select = (id: number) => browser.evaluate(`document.querySelector(${JSON.stringify(item(id))}).click()`);
+  const row = (id: number) => browser.evaluate<{
+    fill: string; border: string; name: string; label: string | null; current: string | null;
+  }>(`(() => {
+    const button = document.querySelector(${JSON.stringify(item(id))});
+    const ring = getComputedStyle(button.querySelector('.branch-ring'));
+    return { fill: ring.backgroundColor, border: ring.borderTopColor, name: getComputedStyle(button.querySelector('.branch-name')).color,
+      label: button.ariaLabel, current: button.ariaCurrent };
+  })()`);
+  const masthead = () => browser.evaluate(`[document.querySelector('#title').textContent,
+    ...['#title', '.wordmark', '#cost'].map(selector => getComputedStyle(document.querySelector(selector)).color)]`);
+  const geometry = () => browser.evaluate(`(() => {
+    const button = document.querySelector(${JSON.stringify(item(pi.id))});
+    return [
+      [...document.querySelectorAll('.branch-edges path')].map(path => [path.getAttribute('d'), getComputedStyle(path).stroke]),
+      ...[button, button.querySelector('.branch-ring')].map(node => node.getBoundingClientRect().toJSON())
+    ];
+  })()`);
+  const phosphor = "rgb(184, 237, 138)", chalk = "rgb(242, 246, 241)", sage = "rgb(177, 196, 180)";
+  const cyan = "rgb(115, 216, 232)", clear = "rgba(0, 0, 0, 0)";
+  const selectedRead = { fill: clear, border: cyan, name: chalk, label: null, current: "page" };
+
+  await browser.navigate(base);
+  await waitFor(browser, "the visible root messages", state => state.messages.length === 2);
+  assert.deepEqual(await row(root.id), selectedRead);
+  await select(pi.id);
+  await waitFor(browser, "the inherited Pi settings transcript", state => state.hash === `#${pi.id}` && state.messages.length === 2);
+  await until(() => browser.evaluate(`document.querySelector('.branch-lineage').getAttribute('d')?.startsWith('M ')`));
+  await browser.evaluate("document.fonts.ready.then(() => true)");
+  const originalGeometry = await geometry();
+  const neutralKeys = await row(keys.id);
+  assert.notEqual(neutralKeys.border, phosphor);
+  assert.deepEqual(neutralKeys, { ...selectedRead, current: null, border: (await row(root.id)).border });
+  assert.deepEqual(await row(root.id), neutralKeys);
+  assert.deepEqual(await masthead(), [`#${pi.id} · Pi settings`, chalk, chalk, sage]);
+
+  // Delay an idle sidebar snapshot until after the stream announces the turn.
+  await browser.evaluate(`
+    const fetchList = window.fetch;
+    window.fetch = async (...args) => {
+      window.fetch = fetchList;
+      const list = await (await fetchList(...args)).json();
+      await new Promise(resolve => { window.releaseBranchList = resolve; });
+      return { ok: true, json: async () => list };
+    };
+    window.pollBranches();
+  `);
+  await until(() => browser.evaluate("typeof window.releaseBranchList === 'function'"));
+  // An installed stream draws the saved input while hidden, but doesn't mark it as read.
+  await browser.evaluate(`Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'))`);
+  const piRun = await host.submit(pi, { type: "input", content: "Draft a short checklist for reviewing the Pi settings." });
+  await until(() => row(pi.id), value => value.label === "Pi settings, busy, unread");
+  const selectedBusy = { ...selectedRead, border: phosphor, name: phosphor, label: "Pi settings, busy" };
+  await browser.evaluate("window.releaseBranchList(); new Promise(resolve => setTimeout(resolve, 0))");
+  assert.deepEqual(await row(pi.id), { ...selectedBusy, label: "Pi settings, busy, unread", fill: phosphor });
+  assert.deepEqual(await masthead(), [`#${pi.id} · Pi settings`, phosphor, chalk, sage]);
+  assert.deepEqual(await geometry(), originalGeometry);
+  await browser.evaluate(`delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange'))`);
+  assert.deepEqual(await row(pi.id), selectedBusy);
+
+  const notesRun = await host.submit(notes, { type: "input", content: "Draft the release notes." });
+  await notesStarted.promise;
+  await browser.evaluate("window.pollBranches()");
+  await until(() => row(notes.id), value => value.label === "Release notes, busy, unread");
+  assert.deepEqual(await row(notes.id), { fill: phosphor, border: phosphor, name: phosphor, label: "Release notes, busy, unread", current: null });
+  await select(notes.id);
+  await waitFor(browser, "the already saved Release notes input", state => state.messages.at(-1) === "Draft the release notes.");
+  assert.deepEqual(await row(notes.id), { ...selectedBusy, label: "Release notes, busy" });
+  await select(pi.id);
+  await waitFor(browser, "Pi settings again", state => state.hash === `#${pi.id}` && state.messages.length === 3);
+  assert.equal((await row(notes.id)).fill, clear);
+  finishNotes.resolve();
+  assert.equal((await notesRun.wait(ctx)).status, "done");
+  await browser.evaluate("window.pollBranches()");
+  await until(() => row(notes.id), value => value.label === "Release notes, unread");
+  assert.deepEqual(await row(notes.id), { fill: phosphor, border: phosphor, name: chalk, label: "Release notes, unread", current: null });
+  assert.deepEqual(await row(keys.id), neutralKeys);
+  assert.deepEqual(await geometry(), originalGeometry);
+
+  await select(notes.id);
+  await waitFor(browser, "the previously unread reply", state => state.messages.at(-1) === "The draft release notes are ready.");
+  assert.deepEqual(await row(notes.id), selectedRead);
+  assert.deepEqual(await masthead(), [`#${notes.id} · Release notes`, chalk, chalk, sage]);
+  await select(pi.id);
+  await until(() => row(pi.id), value => value.current === "page" && value.label === "Pi settings, busy");
+  finishPi.resolve();
+  assert.equal((await piRun.wait(ctx)).status, "done");
+  await waitFor(browser, "the selected reply after settle", state => state.messages.at(-1) === "The draft settings are ready to review.");
+  assert.deepEqual(await row(pi.id), selectedRead);
+  assert.deepEqual(await masthead(), [`#${pi.id} · Pi settings`, chalk, chalk, sage]);
+
+  await browser.navigate("about:blank");
+  await browser.navigate(base);
+  await waitFor(browser, "Main on reload", state => state.hash === `#${root.id}` && state.messages.length === 2);
+  for (const id of [pi.id, notes.id]) assert.deepEqual(await row(id), neutralKeys);
+  assert.deepEqual(browser.errors, []);
+});
+
 test("toolbar New starts blank, Fork here keeps history, and Archive works while busy", { skip: !chrome, timeout: 60_000 }, async t => {
   const faux = fauxProvider();
   const settle = Promise.withResolvers<void>();

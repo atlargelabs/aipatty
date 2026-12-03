@@ -16,6 +16,17 @@ export function operatorNotice(entry: Pick<EntryRecord, "kind" | "data">): { lab
   return { label, text: data.text };
 }
 
+/** A branch's own saved prose, not an inherited message or bookkeeping with a model-facing payload. */
+export function isOwnMessage(entry: EntryRecord, branchId: number): boolean {
+  return entry.conversationId === branchId && entry.kind !== "pi.compaction" && entry.kind !== "pi.reset"
+    && (entry.model ?? []).some(message => {
+      if (message.role !== "user" && message.role !== "assistant") return false;
+      if (typeof message.content === "string") return !!message.content.trim();
+      return message.content.some(block => (block.type === "text" && !!block.text.trim())
+        || (message.role === "user" && block.type === "image"));
+    });
+}
+
 export const piRunApiPath = "/api/pi-runs/";
 /** A timestamp to the second, then eight hex digits (see the generator in pi-run.ts). */
 export const piRunId = /^\d{8}T\d{6}-[0-9a-f]{8}$/;

@@ -1,6 +1,6 @@
 import type { BranchInfo } from "../branches.ts";
 
-type Branch = Pick<BranchInfo, "id" | "title" | "parent" | "busy">;
+type Branch = Pick<BranchInfo, "id" | "title" | "parent" | "busy"> & { unread: boolean };
 interface Row {
   li: HTMLLIElement;
   item: HTMLButtonElement;
@@ -135,7 +135,7 @@ export function createBranchTree(list: HTMLUListElement, select: (id: number) =>
   return {
     render(branches: readonly Branch[], id: number | null, reveal = false) {
       // Only metadata that the sidebar shows belongs in this key, not streaming usage or model changes.
-      const key = JSON.stringify(branches.map(branch => [branch.id, branch.parent?.id, branch.title, branch.busy]));
+      const key = JSON.stringify(branches.map(branch => [branch.id, branch.parent?.id, branch.title, branch.busy, branch.unread]));
       const changed = key !== signature;
       if (!changed && id === selected && !reveal) return;
       let moved = false;
@@ -162,7 +162,9 @@ export function createBranchTree(list: HTMLUListElement, select: (id: number) =>
           row.children = [];
           if (row.name.textContent !== branch.title) row.name.textContent = branch.title;
           row.item.classList.toggle("is-busy", branch.busy);
-          const label = branch.busy ? `${branch.title}, busy` : null;
+          row.item.classList.toggle("is-unread", branch.unread);
+          const status = `${branch.busy ? ", busy" : ""}${branch.unread ? ", unread" : ""}`;
+          const label = status ? branch.title + status : null;
           if (row.item.ariaLabel !== label) row.item.ariaLabel = label;
         }
         for (const branch of branches) {

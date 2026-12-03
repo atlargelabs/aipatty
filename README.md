@@ -117,10 +117,12 @@ Open `http://127.0.0.1:8790/` (or the port given with `--port`) for the branch l
 **Rename**, **Archive**, search, model and thinking pickers, and cost. Use the branching icon (**Fork here**) on a
 message to fork at that entry. The sidebar nests forks under their source branch; branches started with **New** and
 forks whose parent was archived appear at the top level. Cyan traces the path to the current branch. Use the
-chevrons to fold forks without switching branches; a fold hides only that part of the path. The current node is
-Phosphor while running, and running branch names are Phosphor whether selected or not. Archiving the selected
-branch returns the page to Main. In the message box, Enter sends on desktop and inserts a newline when the primary
-pointer is coarse and cannot hover (touch-first).
+chevrons to fold forks without switching branches; a fold hides only that part of the path. A solid Phosphor circle
+marks an unread saved message of the branch's own, not inherited history or bookkeeping. Loading the newest
+message in the selected branch in a visible tab marks it read in this browser, not on the server. The current
+ring and the masthead's branch ID and title are Phosphor while running, as are running branch names in the sidebar.
+Archiving the selected branch returns the page to Main. In the message box, Enter sends on desktop and inserts a
+newline when the primary pointer is coarse and cannot hover (touch-first).
 Shift+Enter inserts a newline in either case. Use the cyan play button (**Send**) or ⌘/Ctrl+Enter (without Shift
 or Alt) to send. The dusty rose square (**Abort**) stops an active run. The violet corner arrows
 (**Expand/Collapse message box**) resize the draft box without changing its text.
@@ -343,8 +345,9 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
 - `POST /api/shutdown` (no body needed): requires the `X-Aipatty-Shutdown: 1` header so ordinary browser forms
   cannot trigger it. No CORS is enabled. Returns `202 { "status": "shutdown-requested" }` before stopping the
   server; it does not wait for cleanup. The same Host and Origin rules below apply.
-- `GET /api/branches`: `{ branches: [{ id, title, parent, model, modelStatus, thinking, busy, cost }], totalCost }`;
-  omits archived branches, but includes their spend in `totalCost`
+- `GET /api/branches`: `{ branches: [{ id, title, parent, model, modelStatus, thinking, busy, cost, latestMessageId }], totalCost }`;
+  `latestMessageId` is the newest saved own user or assistant message entry ID, or `null` if none. The list omits
+  archived branches, but includes their spend in `totalCost`.
 - `POST /api/branches` with `{ title }` (1 to 100 characters; duplicates allowed): `201` with a blank branch
   (`parent: null`) using the server defaults
 - `PUT /api/model` and `PUT /api/thinking`: the root's, as below

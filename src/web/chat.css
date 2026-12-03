@@ -9,6 +9,7 @@ body > .masthead {
 }
 .masthead .wordmark { padding-inline: 16px; }
 .masthead h1 { margin: 0; font-size: 1.125rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#title.is-busy { color: var(--phosphor); }
 .pages-link { grid-column: 3; padding-block: 12px; }
 #skip-to-chat { position: fixed; top: 8px; left: 8px; z-index: 4; padding: 8px; border-radius: 4px; background: var(--phosphor); color: var(--pine); }
 #skip-to-chat:not(:focus) { clip-path: inset(50%); }
@@ -96,6 +97,7 @@ body > .masthead {
   border-radius: 50%;
 }
 .branch-item.is-busy[aria-current] .branch-ring { color: var(--phosphor); }
+.branch-item.is-unread .branch-ring { color: var(--phosphor); border-color: currentColor; background-color: currentColor; }
 main {
   --chat-gutter: max(16px, (100% - 56rem) / 2);
   --dusty-rose: #e3a5b8;
