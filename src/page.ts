@@ -115,7 +115,7 @@ import { createBranchTree } from "/web/branch-tree.ts";
 import { derive, scopeAppStep } from "/web/cards.ts";
 import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
-import { piRunApiPath } from "/web/shared.ts";
+import { isOwnMessage, piRunApiPath } from "/web/shared.ts";
 import { builtInSteps, runIdOf } from "/web/steps.ts";
 ${pagesAvailable ? `import { pagePreviews } from "${pagesPreviewScript}";` : ""}
 
@@ -402,14 +402,58 @@ function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+// A watermark covers only entries loaded into this tab's selected transcript while visible. The branch list
+// can discover newer messages, but never marks them read. Keep a memory copy if localStorage is blocked.
+const readWatermarks = new Map();
+const readKey = id => "aipatty.read-through." + id;
+let loadedMessageId = 0;
+function readThrough(id) {
+  const memory = readWatermarks.get(id) ?? 0;
+  try {
+    const saved = Number(localStorage.getItem(readKey(id)));
+    if (Number.isSafeInteger(saved)) return Math.max(memory, saved);
+  } catch {}
+  return memory;
+}
+
+function markViewedMessages() {
+  if (!loadedMessageId || document.visibilityState !== "visible" || loadedMessageId <= readThrough(app.branch)) return false;
+  readWatermarks.set(app.branch, loadedMessageId);
+  try { localStorage.setItem(readKey(app.branch), String(loadedMessageId)); } catch {}
+  return true;
+}
+
+function noteLoadedMessages(entries) {
+  const message = entries.findLast(entry => isOwnMessage(entry, app.branch));
+  if (!message) return false;
+  loadedMessageId = Math.max(loadedMessageId, message.id);
+  const branch = current();
+  const advanced = branch && message.id > (branch.latestMessageId ?? 0);
+  if (advanced) branch.latestMessageId = message.id;
+  return markViewedMessages() || advanced;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  markViewedMessages();
+  renderBranchTree(); // Another tab may have advanced a shared watermark while this one was hidden.
+});
+
+function renderBranchTree(reveal = false) {
+  branchTree.render(app.branches.map(branch => ({
+    ...branch, unread: (branch.latestMessageId ?? 0) > readThrough(branch.id),
+  })), app.branch, reveal);
+}
+
 function renderBranches(reveal = false) {
-  branchTree.render(app.branches, app.branch, reveal);
+  renderBranchTree(reveal);
   renderBranchControls();
 }
 
 function renderBranchControls() {
   const branch = current();
   $("archive").hidden = !branch || branch.id === rootId;
+  $("title").classList.toggle("is-busy", !!branch?.busy);
   if (!branch) return;
   setText($("title"), "#" + branch.id + " · " + branch.title);
   document.title = branch.title + " · aipatty";
@@ -696,6 +740,8 @@ function newTranscript() {
   $("older").disabled = false;
 }
 
+// Once the selected branch has supplied a frame, a list response must not replace its running state.
+let streamBusy;
 function connect(id) {
   if (app.socket) app.socket.close();
   const url = new URL("/api/conversations/" + id + "/stream", location.href);
@@ -705,30 +751,36 @@ function connect(id) {
   socket.addEventListener("message", event => {
     if (app.socket !== socket) return;
     const frame = JSON.parse(event.data);
+    let received;
     if (frame.type === "state") {
-      app.entries = frame.entries;
+      received = app.entries = frame.entries;
       app.before = frame.before;
+      loadedMessageId = 0;
       newTranscript();
     } else if (frame.type === "update") {
-      app.entries = app.entries.concat(frame.appended);
+      received = frame.appended;
+      app.entries = app.entries.concat(received);
     } else {
       return;
     }
     app.live = frame.live || {};
     if (frame.apps) setAppSteps(frame.apps);
     const branch = current();
+    const wasBusy = branch?.busy;
+    streamBusy = frame.busy;
     if (branch) {
-      const wasBusy = branch.busy;
-      branch.busy = frame.busy;
+      branch.busy = streamBusy;
       branch.cost = frame.usage.cost;
-      if (wasBusy !== frame.busy) branchTree.render(app.branches, app.branch);
-      if (wasBusy && !frame.busy) refreshBranches();
+      if (wasBusy && !streamBusy) refreshBranches();
     }
     render();
+    if (noteLoadedMessages(received) || wasBusy !== streamBusy) renderBranchTree();
     renderBranchControls();
   });
   socket.addEventListener("close", () => {
-    if (app.socket === socket) setTimeout(() => { if (app.socket === socket) connect(id); }, 2000);
+    if (app.socket !== socket) return;
+    streamBusy = undefined; // Let ordinary polling update the running state during a disconnect.
+    setTimeout(() => { if (app.socket === socket) connect(id); }, 2000);
   });
 }
 
@@ -741,6 +793,12 @@ async function refreshBranches() {
   // A poll started before a branch change can return after the new list.
   if (request < branchListApplied) return;
   branchListApplied = request;
+  // An in-flight poll can be older than a message just delivered by the stream, even after switching away.
+  const known = new Map(app.branches.map(branch => [branch.id, branch.latestMessageId]));
+  for (const branch of branches) {
+    branch.latestMessageId = Math.max(branch.latestMessageId ?? 0, known.get(branch.id) ?? 0) || null;
+    if (branch.id === app.branch && streamBusy !== undefined) branch.busy = streamBusy;
+  }
   app.branches = branches;
   app.totalCost = totalCost;
   if (pendingBranchLink !== null) {
@@ -762,6 +820,8 @@ async function selectBranch(id) {
   appKey = null;
   setAppSteps([]);
   app.branch = id;
+  streamBusy = undefined;
+  loadedMessageId = 0;
   app.entries = [];
   app.before = null;
   app.live = {};
@@ -902,6 +962,7 @@ $("older").addEventListener("click", guard(async () => {
     app.entries = page.entries.concat(app.entries);
     app.before = page.before;
     render(keepBelow);
+    if (noteLoadedMessages(page.entries)) renderBranchTree();
   } finally {
     if (revision === transcriptRevision) button.disabled = false;
   }

@@ -25,6 +25,7 @@ import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, usageCost, type AppCommand } from "./protocol.ts";
 import { treeExtension } from "./tools.ts";
+import { latestMessageReader } from "./transcript.ts";
 
 /** Reviewed modules only; not runtime configuration. */
 const connectedApps: readonly ConnectedApp[] = [gymApp];
@@ -71,7 +72,7 @@ export interface AgentHost {
   setModel(model: ModelRef & { thinkingLevel?: ModelThinkingLevel }, conversation?: Conversation, context?: Context): Promise<void>;
   setThinking(level: string, conversation?: Conversation, context?: Context): Promise<void>;
   /** Oldest first, with whole-session spend. Only startup checks include archived branches. */
-  branches(options?: { includeArchived?: boolean }): Promise<{ branches: BranchInfo[]; totalCost: number }>;
+  branches(options?: { includeArchived?: boolean; includeLatestMessage?: boolean }): Promise<{ branches: BranchInfo[]; totalCost: number }>;
   branch(conversation: Conversation): Promise<BranchInfo>;
   newBranch(title: unknown): Promise<BranchInfo>;
   archive(conversation: Conversation): Promise<void>;
@@ -392,6 +393,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       return branchInfo(target, record, doc?.title);
     };
     const totalCost = async () => usageCost(await harness.usage(ctx));
+    const latestMessage = latestMessageReader();
 
     host = {
       harness,
@@ -500,12 +502,18 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
           await target.configure({ thinkingLevel }, ctx);
         }, context));
       },
-      async branches({ includeArchived = false } = {}) {
+      async branches({ includeArchived = false, includeLatestMessage = false } = {}) {
         const records = await branchRecords();
         const branches = await Promise.all(records.map(async record => {
           const doc = await harness.snapshot(BranchDoc, record.id, ctx);
           if (!includeArchived && doc?.archived) return undefined;
-          return branchInfo((await harness.conversation(record.id, ctx))!, record, doc?.title);
+          const target = (await harness.conversation(record.id, ctx))!;
+          const [info, messageId] = await Promise.all([
+            branchInfo(target, record, doc?.title),
+            includeLatestMessage ? latestMessage(target, record.parent?.at, ctx) : undefined,
+          ]);
+          if (messageId !== undefined) info.latestMessageId = messageId;
+          return info;
         }));
         return { branches: branches.filter(branch => branch !== undefined), totalCost: await totalCost() };
       },

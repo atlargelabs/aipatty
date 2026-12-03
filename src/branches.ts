@@ -37,6 +37,8 @@ export interface BranchInfo {
   modelStatus: "available" | "unavailable";
   thinking: string;
   busy: boolean;
+  /** In the HTTP branch list: newest own user or assistant message entry, or null when there is none. */
+  latestMessageId?: number | null;
   /** The branch's own spend in dollars, without what it inherited from its parent. */
   cost: number;
 }

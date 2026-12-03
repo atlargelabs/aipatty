@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT as ctx, withCancel } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { UsageDoc } from "@earendil-works/pi-durable";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -83,6 +83,34 @@ test("a fork shares history to the fork point, then diverges", async t => {
   assert.equal((await call("/api/conversations/root/fork", "POST", { title: "bad\u0007" })).status, 400);
   assert.equal((await call("/api/conversations/root/fork", "POST", { title: "Missing", at: 99_999 })).status, 400);
   assert.equal((await call("/api/conversations/999/fork", "POST", { title: "x" })).status, 404);
+});
+
+test("the branch list finds the latest own message behind non-message entries", async t => {
+  const { host, call } = await server(t);
+  const root = (await host.conversation("root"))!;
+  await say(host, "root", "a real turn");
+  const { items: [answer] } = await root.entries({}, 1, undefined, ctx);
+  const side = await host.fork(root, { title: "Inherited history" });
+  const fork = (await host.conversation(String(side.id)))!;
+  await root.commit(async tx => {
+    for (let i = 0; i < 52; i++) await tx.appendEntry(root.id, { kind: "fixture.progress", data: { step: i } });
+  }, ctx);
+  const toolCall = fauxToolCall("fixture", {});
+  await fork.commit(async tx => {
+    const timestamp = Date.now();
+    await tx.appendEntry(fork.id, { kind: "pi.compaction", model: [{ role: "user", content: "A summary", timestamp }] });
+    await tx.appendEntry(fork.id, { kind: "pi.system", model: [{ role: "system", content: "A changed prompt", timestamp }] });
+    await tx.appendEntry(fork.id, { kind: "pi.assistant", model: [fauxAssistantMessage(toolCall, { stopReason: "toolUse" })] });
+  }, ctx);
+  const messages = async () => (await call<{ branches: BranchInfo[] }>("/api/branches")).body.branches
+    .map(branch => branch.latestMessageId);
+  assert.deepEqual(await messages(), [answer.id, null]);
+  const next = await fork.commit(tx => tx.appendEntry(fork.id, { kind: "pi.assistant", model: [
+    fauxAssistantMessage([{ type: "text", text: "An own answer" }, toolCall], { stopReason: "toolUse" }),
+  ] }), ctx);
+  await fork.commit(tx => tx.appendEntry(fork.id, { kind: "fixture.progress", data: { step: 53 } }), ctx);
+  assert.deepEqual(await messages(), [answer.id, next.id]);
+  assert.deepEqual(await messages(), [answer.id, next.id]);
 });
 
 test("POST /api/branches starts blank with server defaults, unlike a fork", async t => {

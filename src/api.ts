@@ -176,7 +176,7 @@ async function handleHttp(
       const { title } = await jsonBody(req);
       sendJson(res, 201, await agent.newBranch(title));
     } else {
-      sendJson(res, 200, await agent.branches());
+      sendJson(res, 200, await agent.branches({ includeLatestMessage: true }));
     }
     return;
   }
