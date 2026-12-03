@@ -119,8 +119,9 @@ message to fork at that entry. The sidebar nests forks under their source branch
 forks whose parent was archived appear at the top level. Cyan traces the path to the current branch. Use the
 chevrons to fold forks without switching branches; a fold hides only that part of the path. A solid Phosphor circle
 marks an unread saved message of the branch's own, not inherited history or bookkeeping. Loading the newest
-message in the selected branch in a visible tab marks it read in this browser, not on the server. The current
-ring and the masthead's branch ID and title are Phosphor while running, as are running branch names in the sidebar.
+message in the selected branch in a visible tab marks it read in this browser, not on the server. Use different
+ports for separate databases (such as a Faux fixture) so their read histories stay separate. The current ring and
+the masthead's branch ID and title are Phosphor while running, as are running branch names in the sidebar.
 Archiving the selected branch returns the page to Main. In the message box, Enter sends on desktop and inserts a
 newline when the primary pointer is coarse and cannot hover (touch-first).
 Shift+Enter inserts a newline in either case. Use the cyan play button (**Send**) or ⌘/Ctrl+Enter (without Shift

@@ -474,6 +474,7 @@ test("unread dots follow saved messages and the selected masthead follows the ru
   finishPi.resolve();
   assert.equal((await piRun.wait(ctx)).status, "done");
   await waitFor(browser, "the selected reply after settle", state => state.messages.at(-1) === "The draft settings are ready to review.");
+  await until(() => browser.evaluate("document.querySelector('#abort').disabled"));
   assert.deepEqual(await row(pi.id), selectedRead);
   assert.deepEqual(await masthead(), [`#${pi.id} · Pi settings`, chalk, chalk, sage]);
 
