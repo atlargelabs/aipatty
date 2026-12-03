@@ -556,7 +556,8 @@ test("phone controls fit with long model and cost labels and leave room for chat
 });
 
 test("saved prose renders Markdown on narrow screens and survives live updates", { skip: !chrome, timeout: 60_000 }, async t => {
-  const host = await openHost(fauxConfig(await fixture(t)));
+  const faux = fauxPages();
+  const host = await openHost(fauxConfig(await fixture(t)), { models: faux.models });
   const serve = "https://operator.example.invalid";
   const api = await startApi(host, health, 0, { tailscaleOrigin: serve });
   t.after(async () => { await api.close(); await host.close(); });
@@ -564,6 +565,11 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
   const code = "const value = " + "x".repeat(200);
   const longCell = "x".repeat(80);
   const raw = '<img src="/markdown-image-probe" onerror="window.bad = true">';
+  const branch = await host.newBranch("Published from another branch");
+  const { page } = await faux.publish(host, String(branch.id), { title: "Gym Analytics mockup", html: "<!doctype html><h1>Gym Analytics</h1>" });
+  const managed = pagePath(page.id);
+  const missingId = "0f63e5c0a6ba46b1c7edc3722adda197";
+  const missing = pagePath(missingId);
   const source = [
     "## Heading", "", "A **strong** and *emphasized* `word`.", "Next line.", "",
     "> quoted", "", "- one", "- two", "", "1. first", "2. second", "", "```js", code, "```", "",
@@ -573,6 +579,12 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
     "[empty]() [relative](/api/shutdown) [fragment](#1) [protocol relative](//example.org)",
     `[internal](${base}/api/shutdown) [alias](http://localhost:${api.port}/api/shutdown) [serve](${serve}/api/shutdown)`,
     "[credentials](https://someone@example.org/)", "",
+    `[Open the interactive Gym Analytics mockup](${managed}) [Not published](${missing})`, "",
+    `[query](${managed}?x=1) [anchor](${managed}#1) [absolute](${base}${managed})`,
+    `[no slash](${managed.slice(0, -1)}) [uppercase](${pagePath(missingId.toUpperCase())}) [short](/pages/abc/)`,
+    `[percent](/pages/%30${missingId.slice(1)}/) [backslash](/pages\\${page.id}/) [traversal](/pages/../pages/${page.id}/)`,
+    `[other authority](//operator.example.invalid${managed}) [space](<${managed} >)`,
+    "[apps](/apps/gym/) [library](/pages) [library slash](/pages/) [asset](/pages/preview.js)", "",
     "| Default | Left | Middle | Right |",
     "| --- | :--- | :---: | ---: |",
     `| ${longCell} | **Name** | ready | 42 |`,
@@ -592,6 +604,7 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
 
   const browser = await openBrowser(t);
   await browser.viewport(390, 600);
+  const requested = await browser.watchRequests();
   await browser.navigate(base);
   await waitFor(browser, "the saved cards", state => state.messages.length === 5);
   assert.deepEqual(await browser.evaluate(`['.prose.assistant', '.toolResult', '.prose.user', '.toolCall'].map(role => {
@@ -622,7 +635,7 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
         table: [...table.rows].map(row => [...row.cells].map(cell =>
           [cell.tagName, cell.textContent, getComputedStyle(cell).textAlign])),
         links: [...body.querySelectorAll('a[href]')].map(a => [a.textContent, a.getAttribute('href'), a.target, a.rel]),
-        unsafe: !!body.querySelector('img, script, [onerror], [onclick], [style]'),
+        unsafe: !!body.querySelector('iframe, img, script, [onerror], [onclick], [style]'),
         raw: body.textContent.includes(${JSON.stringify(raw)}),
         imagePlaceholder: body.textContent.includes('[image]'),
       };
@@ -636,7 +649,9 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
         [["TD", longCell, "left"], ["TD", "Name", "left"], ["TD", "ready", "center"], ["TD", "42", "right"]],
       ],
       links: [["site", "https://example.org/path", "_blank", "noopener noreferrer"],
-        ["http://example.com/", "http://example.com/", "_blank", "noopener noreferrer"]],
+        ["http://example.com/", "http://example.com/", "_blank", "noopener noreferrer"],
+        ["Open the interactive Gym Analytics mockup", managed, "_blank", "noopener noreferrer"],
+        ["Not published", missing, "_blank", "noopener noreferrer"]],
       unsafe: false, raw: true, imagePlaceholder: true,
     });
   }
@@ -648,6 +663,11 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
     return [tool.textContent, tool.childElementCount, after.querySelector('strong').textContent,
       result.textContent, result.childElementCount];
   })()`), ['→ bash {"command":"echo **literal**"}', 0, "After the call", "**literal result**", 0]);
+
+  assert.ok(!requested.some(url => [managed, missing, pagesLibraryApi].includes(new URL(url).pathname)),
+    "Markdown links do not load pages or query the library");
+  assert.equal((await fetch(base + managed)).status, 200);
+  assert.equal((await fetch(base + missing)).status, 404);
 
   // Stream unfinished Markdown and a partial call: both stay literal, and the saved link keeps its identity.
   await root.commit(async tx => {
@@ -1471,9 +1491,12 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   await intact();
   assert.equal(await browser.evaluate(`document.querySelector('${jsFrame}').getAttribute('sandbox')`), "allow-scripts");
   await browser.evaluate(`window.keptPage = document.querySelector('${jsFrame}')`);
-  await faux.turn(host, "root");
-  await wait(`document.querySelector('#entries .entry:last-child .card-body')?.textContent.trim() === 'Faux Pages turn finished.'`);
+  const updatedHeading = "Updated interactive fixture";
+  await faux.publish(host, "root", { pageId: jsPage.id, html: fixtureSite.html("interactive").replace("Published interactive fixture", updatedHeading) });
+  await wait(`document.querySelector('#entries .entry:last-child .card-body')?.textContent.trim() === 'Faux Pages turn finished.'
+    && !!document.querySelector('${preview} button')`);
   assert.equal(await browser.evaluate(`window.keptPage === document.querySelector('${jsFrame}')`), true);
+  assert.equal(requested.filter(url => url === base + jsPath).length, 1, "editing doesn't reload a running frame or auto-run the new preview");
   await browser.evaluate(`window.originalFetch = fetch;
     window.fetch = (url, ...args) => url === '${pagesLibraryApi}' ? Promise.resolve(new Response(null, { status: 503 })) : originalFetch(url, ...args);
     window.dispatchEvent(new Event('focus'))`);
@@ -1501,6 +1524,7 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   await tap("#probe-form");
   assert.ok(!fixtureSite.requests.includes("/static-script.svg"));
   await browser.navigate(base + jsPath);
+  assert.equal(await browser.evaluate("document.querySelector('h1').textContent"), updatedHeading);
   await until(() => fixtureSite.reports.length === 2);
   checkReport(false, 1);
   await intact();

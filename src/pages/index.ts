@@ -1,5 +1,5 @@
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { bool, obj, opt, str } from "@earendil-works/pi-schema";
+import { bool, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { HttpError, jsonBody, pageHeaders, requireMethod, sendJson } from "../http.ts";
 import { brandHeaders } from "../web/brand.ts";
 import { libraryCss, libraryHtml, libraryScriptPath, libraryStylePath } from "./library.ts";
-import { maxPageTitle, pageIdPattern, pagePath, pagesLibraryApi, pagesPath, pagesPreviewScript, publishPageTool } from "./shared.ts";
+import { maxPageTitle, pageIdPattern, pagePath, pagePathPattern, pagesLibraryApi, pagesPath, pagesPreviewScript, publishPageTool } from "./shared.ts";
 import { maxHtmlBytes, openPagesStore } from "./store.ts";
 
 export function isPagesPath(path: string): boolean {
@@ -37,23 +37,33 @@ function openPagesAt(path: string) {
     [`${pagesPath}/shared.ts`, { body: script("./shared.ts"), type: "text/javascript" }],
   ]);
   const store = openPagesStore(path);
+  const parameters = obj({
+    pageId: opt(str({ pattern: pageIdPattern.source, description: "To edit an existing page, copy the 32 lowercase hex characters from its /pages/<id>/ URL." })),
+    title: opt(str({ minLength: 1, maxLength: maxPageTitle, description: "A short title shown in the library; required when creating a page." })),
+    html: opt(str({ minLength: 1, maxLength: maxHtmlBytes, description: `Standalone HTML source (not a path), at most ${maxHtmlBytes / 1024} KiB in UTF-8; required when creating a page.` })),
+    interactive: opt(bool({ description: "Allow inline JavaScript (inline chat previews require a click). Default false on create. Omit on edit to retain the current mode; a conflicting value is rejected. Publish a new page to change modes." })),
+  });
   const extension = defineExtension({
     name: "aipatty-pages",
     tools: [defineTool({
       name: publishPageTool,
-      description: "Publish a standalone HTML page and return its link and chat preview. Each call creates a new immutable page "
-        + "in the instance's Pages library. Prefer static HTML; enable interactive only for pages that need JavaScript. "
-        + "Pages are sandboxed; external data is requested by the user's browser, not by aipatty. Do not bundle credentials.",
-      parameters: obj({
-        title: str({ minLength: 1, maxLength: maxPageTitle, description: "A short title shown in the library" }),
-        html: str({ minLength: 1, maxLength: maxHtmlBytes, description: `Standalone HTML source, at most ${maxHtmlBytes / 1024} KiB in UTF-8; not a path` }),
-        interactive: opt(bool({ description: "Allow inline JavaScript; default false. Inline chat previews require a click in this mode." })),
-      }),
+      description: "Publish or update a standalone HTML page and return its link and chat preview. Omit pageId to create a new page "
+        + "with title and html. Supply pageId and at least one of title or html to update the same URL, keeping any omitted field. "
+        + "Prefer static HTML. Pages are sandboxed; external data is requested by the user's browser, not by aipatty. Do not bundle credentials.",
+      parameters,
       replay: "unsafe", // An interrupted call may already have created its page.
-      async execute({ title, html, interactive }, _api, context) {
+      prepareArguments(args) {
+        // Schema coercion drops optional nulls; a supplied selector must never fall back to create.
+        if (args && typeof args === "object" && "pageId" in args && typeof args.pageId !== "string") {
+          throw new HttpError(400, "Invalid pageId. Copy the ID from the page URL, or omit pageId to publish a new page.");
+        }
+        return args as Static<typeof parameters>; // The harness validates the remaining arguments after this hook.
+      },
+      async execute(args, _api, context) {
         context.abortSignal?.throwIfAborted();
-        const details = store.publish(title, html, interactive);
-        return { output: [{ type: "text", text: `Published ${details.title} (${details.mode}): ${pagePath(details.id)}` }], details };
+        const details = store.save(args);
+        const action = args.pageId === undefined ? "Published" : "Updated";
+        return { output: [{ type: "text", text: `${action} ${details.title} (${details.mode}): ${pagePath(details.id)}` }], details };
       },
     })],
   });
@@ -80,8 +90,8 @@ function openPagesAt(path: string) {
         }
         sendJson(res, 200, { sections: store.library() });
       } else {
-        const id = pathname.slice(pagesPath.length + 1, -1);
-        if (!pageIdPattern.test(id) || pathname !== pagePath(id)) throw new HttpError(404, "Page not found.");
+        const id = pagePathPattern.exec(pathname)?.[1];
+        if (!id) throw new HttpError(404, "Page not found.");
         requireMethod(req, res, "GET", "HEAD");
         const page = store.page(id);
         if (!page) throw new HttpError(404, "Page no longer available.");

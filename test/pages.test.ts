@@ -5,15 +5,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startApi } from "../src/api.ts";
 import { openHost } from "../src/host.ts";
-import { pagePath, pagesLibraryApi, pagesPath, pagesPreviewScript, publishPageTool, type PageSection } from "../src/pages/shared.ts";
+import { pagePath, pagesLibraryApi, pagesPath, pagesPreviewScript, publishPageTool, type PageDetails, type PageSection } from "../src/pages/shared.ts";
 import { maxHtmlBytes } from "../src/pages/store.ts";
-import { messageText } from "../src/protocol.ts";
+import { messageText, type ConversationPage } from "../src/protocol.ts";
 import { fauxPages } from "./fixtures/pages.ts";
 import { fauxConfig, fixture } from "./helpers.ts";
 
 const health = { ok: true as const, commit: "test", startedAt: "now", version: "0" };
 
-test("Pages is available at startup in every branch, with durable immutable content and a separate library", { timeout: 30_000 }, async t => {
+test("Pages is available in every branch, with durable in-place edits and a separate library", { timeout: 30_000 }, async t => {
   const dir = await fixture(t);
   const config = fauxConfig(dir);
   const faux = fauxPages();
@@ -66,33 +66,42 @@ test("Pages is available at startup in every branch, with durable immutable cont
   const first = await publish("root", 0);
   const second = await publish(independent, 1, true);
   assert.notEqual(first.page.id, second.page.id);
-  for (const [index, { page, text }] of [first, second].entries()) {
+  const checkPage = async (page: PageDetails, html: string) => {
     const path = pagePath(page.id);
-    assert.equal(page.title, title);
-    assert.equal(page.mode, index ? "interactive" : "static");
-    assert.ok(text.includes(path));
     const response = await request(path);
     assert.equal(response.status, 200);
-    assert.equal(await response.text(), contents[index]);
+    assert.equal(await response.text(), html);
     assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     assert.equal(response.headers.get("referrer-policy"), "no-referrer");
     assert.equal(response.headers.get("access-control-allow-origin"), null);
     const csp = response.headers.get("content-security-policy")!;
-    assert.equal(csp.split("; ")[0], index ? "sandbox allow-scripts" : "sandbox");
+    assert.equal(csp.split("; ")[0], page.mode === "interactive" ? "sandbox allow-scripts" : "sandbox");
+    assert.equal(csp.includes("script-src 'unsafe-inline'"), page.mode === "interactive");
     for (const restriction of ["default-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'self'"]) {
       assert.ok(csp.includes(restriction));
     }
     assert.doesNotMatch(csp, /allow-same-origin|allow-forms|allow-popups|allow-top-navigation|font-src/);
-    assert.equal((await request(path, { method: "HEAD" })).headers.get("content-length"), String(Buffer.byteLength(contents[index])));
+    assert.equal((await request(path, { method: "HEAD" })).headers.get("content-length"), String(Buffer.byteLength(html)));
     assert.equal((await request(path, { method: "POST" })).status, 405);
+  };
+  for (const [index, { page, text }] of [first, second].entries()) {
+    assert.equal(page.title, title);
+    assert.equal(page.mode, index ? "interactive" : "static");
+    assert.equal(text, `Published ${title} (${page.mode}): ${pagePath(page.id)}`);
+    await checkPage(page, contents[index]);
   }
-  for (const args of [{ title: " ", html: contents[0] }, { title, html: "🟢".repeat(maxHtmlBytes / 4 + 1) }]) {
+  const rejectPublish = async (args: Parameters<typeof faux.runPublish>[2], reason: RegExp) => {
     const { result } = await faux.runPublish(host, "root", args);
     assert.ok(result?.role === "toolResult" && result.isError);
-    assert.match(messageText(result), /Expected (a page title|non-empty HTML)/);
-  }
+    assert.match(messageText(result), reason);
+  };
+  const tooManyBytes = "🟢".repeat(maxHtmlBytes / 4 + 1);
+  await rejectPublish({ title }, /both title and html/);
+  await rejectPublish({ html: contents[0] }, /both title and html/);
+  await rejectPublish({ title: " ", html: contents[0] }, /Expected a page title/);
+  await rejectPublish({ title, html: tooManyBytes }, /Expected non-empty HTML/);
 
   for (const path of [pagesPath, "/apps/gym/"]) {
     const response = await request(path);
@@ -119,21 +128,48 @@ test("Pages is available at startup in every branch, with durable immutable cont
     assert.equal((await edit({ action: "move", id: page.id, section: reports.id })).status, 200);
   }
   assert.equal((await edit({ action: "step", id: second.page.id, direction: "up" })).status, 200);
+  const pageId = first.page.id;
+  const updated = await faux.publish(host, independent, { pageId, title: "Renamed", interactive: false });
+  assert.deepEqual(updated.page, { ...first.page, title: "Renamed" });
+  assert.equal(updated.text, `Updated Renamed (static): ${pagePath(pageId)}`);
+  await checkPage(updated.page, contents[0]);
+  const revisedHtml = "<!doctype html><h1>Updated 🟢</h1><script>document.title = 'Updated';</script>";
+  const revisedStatic = await faux.publish(host, independent, { pageId, html: revisedHtml });
+  const revisedInteractive = await faux.publish(host, "root", { pageId: second.page.id, html: revisedHtml });
+  assert.deepEqual(revisedStatic.page, updated.page);
+  assert.deepEqual(revisedInteractive.page, second.page);
+  assert.equal(revisedInteractive.text, `Updated ${title} (interactive): ${pagePath(second.page.id)}`);
+
+  await rejectPublish({ pageId }, /at least one of title or html/);
+  await rejectPublish({ pageId, title: " ", html: contents[2] }, /Expected a page title/);
+  await rejectPublish({ pageId, title, html: " " }, /Expected non-empty HTML/);
+  await rejectPublish({ pageId, title, html: tooManyBytes }, /Expected non-empty HTML/);
+  await rejectPublish({ pageId, html: contents[2], interactive: true }, /Cannot change.*execution mode.*Publish a new page/);
+  await rejectPublish({ pageId: second.page.id, title: "Not saved", interactive: false }, /Cannot change.*execution mode/);
+  await rejectPublish({ pageId: pagePath(pageId), title, html: contents[2] }, /pageId/);
+  await rejectPublish({ pageId: null, title, html: contents[2] }, /Invalid pageId/);
+  await rejectPublish({ pageId: "0".repeat(32), title, html: contents[2] }, /Page no longer available/);
   await restart();
   assert.deepEqual(await sections(), [
     { id: 1, name: "Unsorted", pages: [] },
-    { ...reports, pages: [second.page, first.page] },
+    { ...reports, pages: [second.page, updated.page] },
   ]);
-  assert.equal(await (await request(pagePath(first.page.id))).text(), contents[0]);
+  await checkPage(updated.page, revisedHtml);
+  await checkPage(second.page, revisedHtml);
   const third = await publish(independent, 2);
-  assert.equal((await edit({ id: first.page.id }, "DELETE")).status, 200);
+  assert.equal((await edit({ id: pageId }, "DELETE")).status, 200);
+  await rejectPublish({ pageId, title, html: contents[0] }, /Page no longer available/);
   await restart();
   assert.deepEqual(await sections(), [
     { id: 1, name: "Unsorted", pages: [third.page] },
     { ...reports, pages: [second.page] },
   ]);
-  assert.equal((await request(pagePath(first.page.id))).status, 404);
-  assert.ok(JSON.stringify(await (await request("/api/conversations/root")).json()).includes(pagePath(first.page.id)), "deleting does not change the transcript");
+  assert.equal((await request(pagePath(pageId))).status, 404);
+  const { entries } = await (await request("/api/conversations/root?limit=100")).json() as ConversationPage;
+  const original = entries.flatMap(entry => entry.model ?? []).find(message =>
+    message.role === "toolResult" && message.toolName === publishPageTool && messageText(message) === first.text);
+  assert.ok(original?.role === "toolResult", "editing and deleting leave the original result text unchanged");
+  assert.deepEqual(original.details, first.page);
 });
 
 test("an unopenable Pages database leaves chat running", async t => {
@@ -155,7 +191,7 @@ test("an unopenable Pages database leaves chat running", async t => {
   assert.equal(chat.status, 200);
   assert.doesNotMatch(await chat.text(), /href="\/pages"/);
   assert.doesNotMatch(chat.headers.get("content-security-policy")!, /frame-src/);
-  assert.doesNotMatch(await (await fetch(base + "/app.js")).text(), /\/pages\/preview\.js/);
+  assert.doesNotMatch(await (await fetch(base + "/app.js")).text(), /\/pages\/(?:preview\.js|shared\.ts)/);
   const { tools } = await faux.turn(host, "root");
   assert.ok(!tools.some(tool => tool.name === publishPageTool));
 });

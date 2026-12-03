@@ -8,7 +8,7 @@
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { pagesPath, pagesPreviewScript } from "./pages/shared.ts";
+import { pagePathPattern, pagesPath, pagesPreviewScript } from "./pages/shared.ts";
 import { brandStylePath } from "./web/brand.ts";
 
 const markdownScriptPath = "/markdown-it.js";
@@ -435,7 +435,16 @@ function renderBranchControls() {
 // Saved messages are untrusted; raw HTML is never allowed.
 const markdown = markdownit({ html: false, breaks: true });
 const appHostnames = ${JSON.stringify(appHostnames.map(host => host.replace(/\.$/, "")))};
+// Inline the route pattern so chat startup doesn't depend on Pages assets being served.
+const pagePathPattern = ${pagePathPattern};
+const normalizeLink = markdown.normalizeLink.bind(markdown);
+markdown.normalizeLink = href => {
+  const normalized = normalizeLink(href);
+  // Don't let normalization (e.g. trimming spaces) turn a noncanonical destination into a Pages link.
+  return pagePathPattern.test(normalized) ? href : normalized;
+};
 markdown.validateLink = href => {
+  if (pagePathPattern.test(href)) return true;
   if (!/^https?:\\/\\//i.test(href)) return false;
   try {
     const url = new URL(href);
