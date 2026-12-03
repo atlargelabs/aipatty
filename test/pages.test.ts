@@ -144,10 +144,11 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   await rejectPublish({ pageId, title: " ", html: contents[2] }, /Expected a page title/);
   await rejectPublish({ pageId, title, html: " " }, /Expected non-empty HTML/);
   await rejectPublish({ pageId, title, html: tooManyBytes }, /Expected non-empty HTML/);
+  await rejectPublish({ pageId, html: false }, /\/html: expected string/);
   await rejectPublish({ pageId, html: contents[2], interactive: true }, /Cannot change.*execution mode.*Publish a new page/);
   await rejectPublish({ pageId: second.page.id, title: "Not saved", interactive: false }, /Cannot change.*execution mode/);
   await rejectPublish({ pageId: pagePath(pageId), title, html: contents[2] }, /pageId/);
-  await rejectPublish({ pageId: null, title, html: contents[2] }, /Invalid pageId/);
+  await rejectPublish({ pageId: null, title, html: contents[2] }, /\/pageId: expected string/);
   await rejectPublish({ pageId: "0".repeat(32), title, html: contents[2] }, /Page no longer available/);
   await restart();
   assert.deepEqual(await sections(), [

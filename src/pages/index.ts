@@ -1,5 +1,5 @@
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { bool, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { bool, compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
@@ -43,6 +43,7 @@ function openPagesAt(path: string) {
     html: opt(str({ minLength: 1, maxLength: maxHtmlBytes, description: `Standalone HTML source (not a path), at most ${maxHtmlBytes / 1024} KiB in UTF-8; required when creating a page.` })),
     interactive: opt(bool({ description: "Allow inline JavaScript (inline chat previews require a click). Default false on create. Omit on edit to retain the current mode; a conflicting value is rejected. Publish a new page to change modes." })),
   });
+  const editArguments = compile(parameters);
   const extension = defineExtension({
     name: "aipatty-pages",
     tools: [defineTool({
@@ -53,11 +54,13 @@ function openPagesAt(path: string) {
       parameters,
       replay: "unsafe", // An interrupted call may already have created its page.
       prepareArguments(args) {
-        // Schema coercion drops optional nulls; a supplied selector must never fall back to create.
-        if (args && typeof args === "object" && "pageId" in args && typeof args.pageId !== "string") {
-          throw new HttpError(400, "Invalid pageId. Copy the ID from the page URL, or omit pageId to publish a new page.");
+        // For edits, don't let the harness coerce invalid content or drop an explicit null pageId.
+        if (args && typeof args === "object" && "pageId" in args) {
+          const result = editArguments.validate(args);
+          if (!result.ok) throw new HttpError(400, `Invalid edit arguments: ${result.errors.map(error => `${error.path}: ${error.message}`).join("; ")}`);
+          return result.value;
         }
-        return args as Static<typeof parameters>; // The harness validates the remaining arguments after this hook.
+        return args as Static<typeof parameters>; // The harness validates create arguments as before.
       },
       async execute(args, _api, context) {
         context.abortSignal?.throwIfAborted();
