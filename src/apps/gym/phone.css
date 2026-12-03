@@ -1,5 +1,14 @@
 :root { --content-width: 72rem; scroll-padding-top: 80px; }
 header { position: sticky; top: 0; z-index: 1; }
+.gym-header { justify-content: flex-start; flex-wrap: wrap; column-gap: 24px; row-gap: 0; }
+.gym-nav { display: flex; align-items: center; flex: 1; flex-wrap: wrap; gap: 0 14px; }
+.gym-nav a:not([hidden]) { display: inline-flex; align-items: center; min-height: 44px; padding-block: 4px; white-space: nowrap; }
+.gym-nav a[aria-current="page"] { color: var(--chalk); text-decoration-thickness: 3px; }
+.gym-nav #chat-link { margin-inline-start: auto; }
+@media (max-width: 500px) {
+  :root { scroll-padding-top: 112px; }
+  .gym-nav { flex-basis: 100%; gap: 0 10px; font-size: .8125rem; }
+}
 main {
   max-width: var(--content-width);
   margin-inline: auto;

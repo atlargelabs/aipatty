@@ -6,12 +6,14 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { startApi } from "../src/api.ts";
 import { openQuery } from "../src/apps/gym/query.ts";
 import { openGymStore } from "../src/apps/gym/store.ts";
 import { openGymTools } from "../src/apps/gym/tools.ts";
 import { steps } from "../src/apps/gym/web.ts";
+import { openHost } from "../src/host.ts";
 import { derive } from "../src/web/cards.ts";
-import { fixture } from "./helpers.ts";
+import { fauxConfig, fixture } from "./helpers.ts";
 
 const squat = { exercise: "Squat", duration: 5, durationUnit: "reps", load: 60, loadUnit: "kg", extraReps: null };
 const plank = { exercise: "Plank", duration: 60, durationUnit: "sec", load: null, loadUnit: null, extraReps: null };
@@ -130,6 +132,87 @@ test("Gym completion and last session search all workouts, not only the 20 shown
   assert.equal(store.lastSession("Press"), null);
   store.deleteWorkout("later-insert");
   assert.equal(store.lastSession(deadlift.exercise)?.sets[0].load, 15);
+});
+
+test("Gym Analytics reads only the requested month or full day, independently of the recent-workout limit", async t => {
+  const store = await open(t);
+  assert.deepEqual(store.workoutDates("2024-02"), []);
+  assert.deepEqual(store.workoutsOn("2024-02-29"), []);
+  for (const [date, id] of [["2023-12-31", "prior-year"], ["2024-01-01", "new-year"], ["2024-02-01", "start"], ["2024-03-01", "later"]]) {
+    store.saveWorkout({ ...lift, id, date });
+  }
+  const sameDay = Array.from({ length: 23 }, (_, index) => ({ ...lift, id: `leap-${index}` }));
+  for (const workout of sameDay) store.saveWorkout(workout);
+  assert.deepEqual(store.workoutDates("2023-12"), ["2023-12-31"]);
+  assert.deepEqual(store.workoutDates("2024-01"), ["2024-01-01"]);
+  assert.deepEqual(store.workoutDates("2024-02"), ["2024-02-01", "2024-02-29"]);
+  assert.deepEqual(store.workoutsOn("2024-02-29").map(plain), sameDay.toReversed());
+  assert.deepEqual(store.workoutsOn("2024-02-28"), []);
+});
+
+test("Gym Analytics separates recorded weight, rep volume and the local 30-date estimate by unit", async t => {
+  const store = await open(t);
+  const kg = (load: number, duration = 1) => ({ ...squat, load, duration });
+  const lb = (load: number, duration = 1) => ({ ...kg(load, duration), loadUnit: "lb" });
+  const noLoad = { ...squat, load: null, loadUnit: null };
+  const save = (id: string, date: string, sets: object[]) => store.saveWorkout({ id, date, sets });
+  save("before", "2024-12-16", [kg(300, 2), lb(400)]); // just outside the 30 dates; still charted
+  save("boundary", "2024-12-17", [kg(90, 10), lb(200)]);
+  save("tie", "2024-12-20", [kg(120), kg(90, 10)]);
+  save("not-a-tie", "2025-01-10", [kg(119.99)]); // rounds to 120, but not before comparison
+  save("time", "2025-01-14", [{ ...kg(180, 35), durationUnit: "sec", extraReps: 50 }]);
+  save("today-1", "2025-01-15", [
+    { ...kg(150, 20.5), durationUnit: "m", extraReps: 50 }, { ...kg(50.25, 2), exercise: "SQUAT" }, noLoad, plank,
+  ]);
+  save("today-2", "2025-01-15", [kg(75, 4), kg(0, 50), lb(170, 5)]);
+  save("future", "2025-01-16", [kg(600, 2), lb(700)]);
+  store.saveSuggestion({ note: "A plan is not a logged exercise", sets: [{ ...plank, exercise: "Row" }] });
+  assert.deepEqual(store.exerciseNames(), ["Plank", "Squat"]);
+  assert.deepEqual(store.exerciseHistory("  sQUAT  ", "2025-01-15"), [
+    { unit: "kg", points: [
+      { date: "2024-12-16", weight: 300, volume: 600 },
+      { date: "2024-12-17", weight: 90, volume: 900 },
+      { date: "2024-12-20", weight: 120, volume: 1020 },
+      { date: "2025-01-10", weight: 119.99, volume: 119.99 },
+      { date: "2025-01-14", weight: 180, volume: null },
+      { date: "2025-01-15", weight: 150, volume: 400.5 },
+      { date: "2025-01-16", weight: 600, volume: 1200 },
+    ], estimate: { value: 120, date: "2024-12-20", load: 120, reps: 1 } },
+    { unit: "lb", points: [
+      { date: "2024-12-16", weight: 400, volume: 400 },
+      { date: "2024-12-17", weight: 200, volume: 200 },
+      { date: "2025-01-15", weight: 170, volume: 850 },
+      { date: "2025-01-16", weight: 700, volume: 700 },
+    ], estimate: { value: 200, date: "2024-12-17", load: 200, reps: 1 } },
+  ]);
+  assert.deepEqual(store.exerciseHistory("Plank", "2025-01-15"), []);
+  assert.deepEqual(store.exerciseHistory("' OR 1=1 --", "2025-01-15"), []);
+  assert.deepEqual(store.exerciseHistory("Squat", "2024-12-15").map(series => series.estimate), [null, null]);
+});
+
+test("Gym Analytics routes are same-origin, validated and read-only", async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, { ok: true, commit: "test", startedAt: "now", version: "0" }, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}/apps/gym/`;
+  const page = await fetch(base + "analytics/");
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'self'; style-src 'self'; connect-src 'self'/);
+  assert.match(await page.text(), /Workout calendar/);
+  for (const route of ["month?month=2025-04", "day?date=2025-04-01", "exercises", "history?exercise=Bench&today=2025-04-01"]) {
+    const url = base + "api/analytics/" + route;
+    const response = await fetch(url);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), []);
+    const rejected = await fetch(url, { method: "PUT" });
+    assert.equal(rejected.status, 405);
+    assert.equal(rejected.headers.get("allow"), "GET");
+    assert.equal((await fetch(url, { headers: { Origin: "https://other.example" } })).status, 403);
+  }
+  for (const route of ["month?month=2025-13", "month?month=2025-04-01", "day?date=2025-02-29", "day?date=0000-01-01",
+    "history?exercise=Bench", "history?exercise=%20&today=2025-04-01"]) {
+    assert.equal((await fetch(base + "api/analytics/" + route)).status, 400, route);
+  }
 });
 
 test("Gym validates dates and sets and rolls back if a replacement fails partway", async t => {
@@ -256,7 +339,10 @@ test("Gym durable tools declare typed arguments, report failures, and only sugge
   // Use the actual saved calls and results, and simulate viewing them from a fork.
   const fork = root.id + 1;
   const { precards, surround } = derive({ branch: fork, entries, live: {} }, steps);
-  assert.deepEqual(surround.header, [{ label: "Log workout", href: `/apps/gym/?branch=${fork}` }]);
+  assert.deepEqual(surround.header, [
+    { label: "Log workout", href: `/apps/gym/?branch=${fork}` },
+    { label: "Analytics", href: `/apps/gym/analytics/?branch=${fork}` },
+  ]);
   assert.ok(precards.every(card => !card.hidden), "the call card shows what was asked");
   for (const card of precards) {
     if (card.kind !== "toolResult") continue;

@@ -1,4 +1,5 @@
 import { drawButtonIcon } from "/web/icons.ts";
+import { api, foldName, initNavigation, measurementLine, node, renderGroupedSets, renderSets, setLine, setList, startsExerciseBlock, today } from "./view.js";
 
 const $ = id => document.getElementById(id);
 const form = $("set-form");
@@ -20,11 +21,7 @@ const recent = $("recent-workouts");
 const startSuggestion = $("start-suggestion");
 const maxSets = Number(form.dataset.maxSets);
 const draftKey = "gym-draft";
-const branch = new URLSearchParams(location.search).get("branch");
-if (/^[1-9]\d*$/.test(branch ?? "") && Number.isSafeInteger(Number(branch))) {
-  $("chat-link").href = "/#" + branch;
-  $("chat-link").hidden = false;
-}
+initNavigation();
 
 let id, sets, editing, position, setDirty, valuesDirty, dateDirty, unreadableDraft;
 let selectedExercise, addedExercises, editingExtraReps;
@@ -32,8 +29,6 @@ let suggestion = null, knownExercises = [], busy = false, lookup = 0, lookedUp, 
 let skipLastPrefill = false, checkingSet = false;
 let tappedMeasurement, keyboardReplacement;
 const draftMeasurement = field => keyboardReplacement?.field === field ? keyboardReplacement.value : field.value;
-// Match the store's SQLite NOCASE for name reuse and grouping, not for search.
-const foldName = name => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const optionValue = name => name ? "name:" + name : "";
 
 function exerciseChoices() {
@@ -62,17 +57,8 @@ function renderExercisePicker() {
   if ($("exercise-matches").textContent !== matchStatus) $("exercise-matches").textContent = matchStatus;
 }
 
-function today() {
-  const now = new Date();
-  return new Date(+now - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
-}
 function newId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
-}
-function node(tag, text) {
-  const element = document.createElement(tag);
-  if (text !== undefined) element.textContent = text;
-  return element;
 }
 function iconButton(icon, label, action, click) {
   const element = node("button");
@@ -83,56 +69,10 @@ function iconButton(icon, label, action, click) {
   element.addEventListener("click", click);
   return element;
 }
-function measurementLine(set) {
-  return " · " + set.duration + " " + set.durationUnit
-    + (set.extraReps == null ? "" : " · " + set.extraReps + " reps")
-    + (set.load == null ? "" : " · " + set.load + " " + set.loadUnit + (set.load === 0 ? " (bodyweight)" : ""));
-}
-const setLine = set => set.exercise + measurementLine(set);
-const startsExerciseBlock = (sets, i) => i === 0 || foldName(sets[i - 1].exercise) !== foldName(sets[i].exercise);
-
-function renderSets(list, sets, renderRow = set => node("li", setLine(set))) {
-  list.replaceChildren(...sets.map((set, i) => {
-    const startsBlock = startsExerciseBlock(sets, i);
-    const row = renderRow(set, i, startsBlock);
-    if (i > 0 && startsBlock) row.classList.add("exercise-break");
-    return row;
-  }));
-}
-function renderGroupedSets(list, sets, headingTag, withActions = line => line) {
-  renderSets(list, sets, (set, i, startsBlock) => {
-    const row = node("li");
-    if (startsBlock) {
-      const heading = node(headingTag, set.exercise);
-      heading.className = "gym-exercise-heading";
-      row.append(heading);
-    }
-    const line = node("div", measurementLine(set));
-    line.className = "gym-measurement";
-    row.append(withActions(line, set, i));
-    return row;
-  });
-}
-function setList(sets) {
-  const list = node("ol");
-  list.className = "gym-set-list";
-  list.setAttribute("role", "list");
-  renderGroupedSets(list, sets, "h4");
-  return list;
-}
 function say(text) { $("status").textContent = text; }
 function warning(id, text = "") {
   $(id).textContent = text;
   $(id).hidden = !text;
-}
-async function api(path, method = "GET", body) {
-  const response = await fetch("/apps/gym/api/" + path, {
-    method, signal: AbortSignal.timeout(8_000),
-    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-  });
-  const value = await response.json();
-  if (!response.ok) throw new Error(value.error ?? "Gym request failed (" + response.status + ").");
-  return value;
 }
 
 function hasDraft() {

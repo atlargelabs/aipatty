@@ -12,9 +12,9 @@ use [Tailscale Serve](INSTALL.md#optional-tailnet-browser-access) or the same tu
    apps and the branch's connections. A fork of **Training** inherits Gym; the root stays ordinary chat.
 2. Tap **Log workout** above the transcript, or bookmark `/apps/gym/` on that origin. Pick an exercise, use
    **Add set** for each set, then **Save workout**. The page remembers unfinished drafts in that browser.
-3. Go **Back to chat**. Ask “How have my squats changed?” or “What should I do next?” The latter should put a
-   suggestion on the phone page. **Start from this** copies it into a draft; correct it and save what you
-   actually did. It is not part of your history until you save it.
+3. Open **Analytics** for a calendar and exercise history, or go **Back to chat** to ask the coach how your
+   training has changed or what to do next. **Start from this** copies a suggestion into a draft; correct it
+   and save what you actually did. It is not part of your history until you save it.
 4. Send `/disconnect gym` to remove Gym's coach and card steps from that branch. The page and its data stay.
 
 If Gym is unavailable, check `/connect` or `/health` for the reason and data path. Fix that and restart; the
@@ -79,6 +79,28 @@ and normally omitted. For example, `{ "exercise": "Carry", "duration": 20, "dura
 "loadUnit": "kg" }` records both measurements. The old input format is not accepted; reload a tab left open
 before the upgrade. Previously autosaved browser drafts are converted on restore.
 
+## Analytics
+
+Open **Analytics** next to **Log workout** in a Gym-connected chat or from the Gym page. Both pages keep
+**Back to chat** pointed at the original branch. `/apps/gym/analytics/` is read-only and uses the same log;
+there is no setup or additional storage.
+
+- The **Workout calendar** starts on today in the browser's local month. A checkmark identifies a logged day.
+  Select any date to see every workout and all its sets in entry order, using the same grouping and measurements
+  as the logging page. Use the arrow keys in the calendar to select another date in the month.
+- **Exercise history** uses the whole log for the selected exercise. **Weight** shows the day's heaviest positive
+  load, including timed and distance sets. **Volume** totals load × whole primary reps on that date, so timed
+  and distance sets do not contribute even if they have additional recorded reps. Select kg or lb separately
+  for exercises logged in both units. **View chart data** lists the plotted dates and values without filling in
+  missing measurements.
+- **Estimated 1RM** picks the highest individual Epley estimate (load × (1 + reps / 30), or the measured load
+  for a single rep) for that exercise and unit. It uses today and the previous 29 calendar dates, not future
+  workouts. This is an estimate, not a tested max.
+
+The same-origin GET endpoints under `/apps/gym/api/analytics/` are `month?month=YYYY-MM` (dates with workouts),
+`day?date=YYYY-MM-DD` (full workouts), `exercises` (names from logged workouts), and
+`history?exercise=<name>&today=YYYY-MM-DD` (daily points and estimate by unit; `today` is the browser's local date).
+
 ## The tools
 
 | Tool | Effect |
@@ -108,7 +130,8 @@ account's permissions.
 Gym's web module exports one step:
 
 - a `gym_query` or `gym_suggest_workout` **result** is rendered as Markdown and gets a **Log workout** link;
-- the **header** gets a **Log workout** link to `/apps/gym/?branch=<id>`.
+- the **header** gets **Log workout** and **Analytics** links to `/apps/gym/?branch=<id>` and
+  `/apps/gym/analytics/?branch=<id>`.
 
 The **call** card is left as it is, so the SQL or the suggested sets can be read there. A failed result is left
 as plain text.
@@ -126,5 +149,5 @@ was logged, and a second app looks easy to write against the seam. Otherwise fix
 - **Two devices editing at once.** A save replaces the whole workout, so the last one wins.
 - **Backup.** The log and current suggestion are not in the upgrade backup. To keep a separate copy, stop the
   server and copy `data/apps/gym/gym.sqlite`; see [the operator runbook](INSTALL.md#gym-pilot).
-- **Not now:** a multi-week programme, exercise metadata such as muscle groups, charts, rest timers, body weight
-  and import or export.
+- **Not now:** a multi-week programme, exercise metadata such as muscle groups, rest timers, body weight and
+  import or export.

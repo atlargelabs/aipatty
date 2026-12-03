@@ -279,8 +279,9 @@ process to exit before starting another one on the same data directory.
 ## Connected apps: Gym
 
 Use **New** to start a training branch and send `/connect gym` while idle. Tap **Log workout** above the transcript to log
-sets on your phone. Ask the coach about your history or for a suggestion, then use **Start from this** on the
-Gym page to make a draft. Only saving on the page logs a workout. `/connect` lists app status and
+sets on your phone, or **Analytics** to view past workouts, exercise charts and 30-day estimated 1RMs. Ask the
+coach for a suggestion, then use **Start from this** on the Gym page to make a draft. Only saving on the page
+logs a workout. `/connect` lists app status and
 `/disconnect gym` removes coaching from the branch without deleting the log.
 
 See the [Gym quickstart and trial](docs/GYM-APP.md) and [app API](docs/CONNECTED-APPS.md). Apps are trusted code,

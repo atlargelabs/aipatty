@@ -116,14 +116,15 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       if (loaderId) await until(() => loaded.has(loaderId));
     },
     viewport: (width: number, height: number) => send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }),
+    timezone: (timezoneId: string) => send("Emulation.setTimezoneOverride", { timezoneId }),
     emulateTouch: () => send("Emulation.setTouchEmulationEnabled", { enabled: true }),
     async touch(x: number, y: number) {
       await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
       await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     },
     type: (text: string) => send("Input.insertText", { text }),
-    async key(key: "Backspace" | "Enter" | "Escape" | "Tab", modifiers = 0) {
-      const params = { key, code: key, windowsVirtualKeyCode: { Backspace: 8, Enter: 13, Escape: 27, Tab: 9 }[key], modifiers };
+    async key(key: "ArrowLeft" | "Backspace" | "Enter" | "Escape" | "Tab", modifiers = 0) {
+      const params = { key, code: key, windowsVirtualKeyCode: { ArrowLeft: 37, Backspace: 8, Enter: 13, Escape: 27, Tab: 9 }[key], modifiers };
       await send("Input.dispatchKeyEvent", { type: "keyDown", ...params, ...(key === "Enter" && { text: "\r" }) });
       await send("Input.dispatchKeyEvent", { type: "keyUp", ...params });
     },
@@ -1943,6 +1944,172 @@ test("Gym phone logging and a Faux coaching turn share the same actual workouts"
   await tap(`[data-branch='${root.id}'] button`);
   await waitFor(browser, "Main", value => value.title === "Main");
   assert.deepEqual(await browser.evaluate("[document.querySelector('#card-header').hidden, document.querySelectorAll('.toolResult table').length, document.body.className]"), [true, 0, ""]);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("Gym Analytics keeps branch navigation, full daily workouts and independent exercise history on a phone", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const side = await host.fork((await host.conversation("root"))!, { title: "Analytics fixture" });
+  const base = `http://127.0.0.1:${api.port}`;
+  const log = `/apps/gym/?branch=${side.id}`;
+  const analytics = `/apps/gym/analytics/?branch=${side.id}`;
+  const browser = await openBrowser(t);
+  await browser.viewport(320, 650);
+  await browser.timezone("America/Los_Angeles");
+  await browser.onNewDocument(`
+    if (location.pathname === '/apps/gym/analytics/') {
+      const RealDate = Date;
+      const epoch = RealDate.parse('2025-01-01T02:00:00Z');
+      window.Date = class extends RealDate {
+        constructor(...args) { super(...(args.length ? args : [epoch])); }
+        static now() { return epoch; }
+      };
+      const realFetch = window.fetch;
+      window.fetch = async (url, init) => {
+        const { pathname, searchParams } = new URL(url, location.origin);
+        const key = pathname.split('/').at(-1) + ':' + (searchParams.get('date') ?? searchParams.get('exercise'));
+        if (key === window.failRead) return new Response(JSON.stringify({ error: 'Fixture error' }), { status: 503 });
+        if (key !== window.pauseRead) return realFetch(url, init);
+        window.pauseRead = null;
+        const response = await realFetch(url, init);
+        const body = await response.text();
+        await new Promise(resolve => { window.resumeRead = resolve; });
+        return new Response(body, { status: response.status });
+      };
+    }
+  `);
+  const evaluate = browser.evaluate;
+  const wait = (expression: string) => until(() => evaluate<boolean>(expression));
+  const tap = (selector: string) => evaluate(click(selector));
+  const select = (id: string, value: string) => evaluate(`{
+    const field = document.getElementById(${JSON.stringify(id)});
+    field.value = ${JSON.stringify(value)};
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  }`);
+  const nav = () => evaluate("[...document.querySelectorAll('.gym-nav a')].map(a => [a.getAttribute('href'), a.getAttribute('aria-current')])");
+  const rows = () => evaluate<string[][]>("[...document.querySelectorAll('#history-chart tbody tr')].map(row => [...row.cells].map(cell => cell.textContent))");
+  const text = (id: string) => evaluate<string>(`document.getElementById(${JSON.stringify(id)}).textContent`);
+  const marks = () => evaluate<string[]>("[...document.querySelectorAll('#calendar-days .logged')].map(button => button.dataset.date)");
+  const day = (date: string) => `#calendar-days [data-date="${date}"]`;
+  const waitRows = (date: string, value: string) => until(rows, values => values.some(row => row[0] === date && row[1] === value));
+  const resume = () => evaluate(`(async () => {
+    window.resumeRead(); window.resumeRead = null;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  })()`);
+
+  await browser.navigate(`${base}/#${side.id}`);
+  await waitFor(browser, "the unconnected branch", value => value.title === "Analytics fixture");
+  assert.equal(await evaluate("document.querySelectorAll('#card-header a[href^=\"/apps/gym/\"]').length"), 0);
+  await compose(browser, "/connect gym");
+  await wait(`!!document.querySelector('#card-header a[href="${analytics}"]')`);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('#card-header a')].map(a => [a.textContent, a.getAttribute('href')])"), [
+    ["Log workout", log], ["Analytics", analytics],
+  ]);
+  await tap(`#card-header a[href="${analytics}"]`);
+  await wait("document.querySelector('#history-status')?.textContent.startsWith('No exercises')");
+  await assertBranding(browser, "Gym", "Gym Analytics · aipatty");
+  assert.deepEqual(await nav(), [[log, null], [analytics, "page"], [`/#${side.id}`, null]]);
+  assert.equal(await text("calendar-month"), "December 2024", "local date is still December in California");
+  assert.equal(await evaluate("document.querySelector('#calendar-days [aria-pressed=true]').dataset.date"), "2024-12-31");
+  assert.match(await text("day-status"), /No workouts logged on this date/);
+
+  const weighted = (load: number, duration: number, fields = {}) => ({ exercise: "Back squat", load, duration, loadUnit: "kg", ...fields });
+  const save = async (id: string, date: string, sets: object[]) => {
+    const response = await fetch(`${base}/apps/gym/api/workouts/${id}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ date, sets }),
+    });
+    assert.equal(response.status, 200, await response.text());
+  };
+  await save("old", "2024-08-05", [weighted(35, 5)]);
+  await save("boundary", "2024-12-02", [weighted(90, 10)]);
+  await save("timed", "2024-12-10", [weighted(150, 30, { durationUnit: "sec", extraReps: 20 })]);
+  await save("first", "2024-12-31", [weighted(60, 3), weighted(62.5, 4, { exercise: "BACK SQUAT" }),
+    weighted(0, 8, { exercise: "Push-up", loadUnit: "lb" }), weighted(100, 20.5, { durationUnit: "m", extraReps: 6 })]);
+  await save("second", "2024-12-31", [weighted(108, 1, { loadUnit: "lb" }), weighted(45, 2),
+    weighted(50, 2.5, { exercise: "Hold & carry", loadUnit: "lb", durationUnit: "min" })]);
+  await save("future", "2025-01-01", [weighted(125, 2)]);
+
+  await tap('.gym-nav a:first-child');
+  await wait("document.querySelector('#workout-editor')?.disabled === false");
+  assert.deepEqual(await nav(), [[log, "page"], [analytics, null], [`/#${side.id}`, null]]);
+  await tap('.gym-nav a:nth-child(2)');
+  await wait("document.querySelectorAll('#day-workouts article').length === 2");
+  await until(marks, days => days.length === 3);
+  assert.deepEqual(await marks(), ["2024-12-02", "2024-12-10", "2024-12-31"]);
+  assert.match(await evaluate<string>(`document.querySelector('${day("2024-12-31")}').getAttribute('aria-label')`), /December 31, 2024, workout logged/);
+  assert.deepEqual(await evaluate(`
+    [...document.querySelectorAll('#day-workouts article')].map(card => [card.querySelector('h4').textContent,
+      ...[...card.querySelectorAll('li')].map(row => [row.querySelector('h5')?.textContent ?? null, row.querySelector('.gym-measurement').textContent])])
+  `), [
+    ["Workout 1", ["Back squat", " · 1 reps · 108 lb"], [null, " · 2 reps · 45 kg"], ["Hold & carry", " · 2.5 min · 50 lb"]],
+    ["Workout 2", ["Back squat", " · 3 reps · 60 kg"], [null, " · 4 reps · 62.5 kg"], ["Push-up", " · 8 reps · 0 lb (bodyweight)"],
+      ["Back squat", " · 20.5 m · 6 reps · 100 kg"]],
+  ]);
+  await evaluate(`document.querySelector('${day("2024-12-31")}').focus()`);
+  await browser.key("ArrowLeft");
+  await wait("document.querySelector('#day-status').textContent === 'No workouts logged on this date.'");
+  assert.deepEqual(await evaluate("[document.activeElement.dataset.date, document.activeElement.matches(':focus-visible'), document.querySelectorAll('#day-workouts article').length]"), ["2024-12-30", true, 0]);
+  await tap("#next-month");
+  await until(marks, days => days.length === 1);
+  assert.deepEqual(await marks(), ["2025-01-01"]);
+  assert.equal(await text("calendar-month"), "January 2025");
+  assert.equal(await evaluate("document.querySelector('#calendar-days [aria-pressed=true]').dataset.date"), "2025-01-01");
+  await tap("#previous-month");
+  await wait("document.querySelectorAll('#day-workouts article').length === 2");
+
+  const weight = await waitRows("2024-12-31", "100");
+  assert.deepEqual(weight, [["2024-08-05", "35"], ["2024-12-02", "90"], ["2024-12-10", "150"], ["2024-12-31", "100"], ["2025-01-01", "125"]]);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('#history-exercise option')].map(option => option.textContent)"), ["Back squat", "Hold & carry", "Push-up"]);
+  assert.equal(await text("history-estimate"), "120 kgFrom 10 reps at 90 kg on 2024-12-02.");
+  await tap("#history-volume");
+  assert.deepEqual(await rows(), [["2024-08-05", "175"], ["2024-12-02", "900"], ["2024-12-31", "520"], ["2025-01-01", "250"]]);
+  assert.match(await text("history-chart"), /Volume \(kg × reps\)/);
+  await tap("#history-chart summary");
+  assert.equal(await evaluate(`(() => {
+    const [calendar, history] = document.querySelectorAll('.analytics > section');
+    return document.querySelector('#history-chart details').open && calendar.offsetTop < history.offsetTop
+      && document.documentElement.scrollWidth === document.documentElement.clientWidth;
+  })()`), true, "calendar and expanded chart data fit a 320px phone");
+  await browser.viewport(1100, 800);
+  assert.equal(await evaluate(`(() => {
+    const [calendar, history] = document.querySelectorAll('.analytics > section');
+    return calendar.offsetTop === history.offsetTop && calendar.offsetLeft < history.offsetLeft;
+  })()`), true, "desktop has two panels");
+
+  await select("history-unit", "lb");
+  assert.deepEqual(await rows(), [["2024-12-31", "108"]]);
+  assert.equal(await text("history-estimate"), "108 lbFrom 1 rep at 108 lb on 2024-12-31.");
+  await select("history-exercise", "Hold & carry");
+  await wait("document.querySelector('#history-status').textContent.includes('No weighted rep sets to plot for lb')");
+  assert.deepEqual(await rows(), []);
+  assert.match(await text("history-estimate"), /No weighted rep sets in lb/);
+  await tap("#history-weight");
+  assert.deepEqual(await rows(), [["2024-12-31", "50"]]);
+  await select("history-exercise", "Push-up");
+  await wait("document.querySelector('#history-status').textContent.startsWith('No positive loads')");
+  assert.deepEqual(await rows(), []);
+
+  await evaluate("window.pauseRead = 'day:2024-12-02'");
+  await tap(day("2024-12-02"));
+  await wait("typeof window.resumeRead === 'function'");
+  assert.match(await text("day-status"), /Loading workouts/);
+  await tap(day("2024-12-30"));
+  await wait("document.querySelector('#day-status').textContent.startsWith('No workouts')");
+  await resume();
+  assert.equal(await text("day-workouts"), "", "a late day response does not replace the empty selected date");
+
+  await evaluate("window.pauseRead = 'history:Back squat'; window.failRead = 'history:Hold & carry'");
+  await select("history-exercise", "Back squat");
+  await wait("typeof window.resumeRead === 'function'");
+  await select("history-exercise", "Hold & carry");
+  await wait("document.querySelector('#history-status').textContent.startsWith('Could not load exercise history')");
+  await resume();
+  assert.deepEqual(await rows(), [], "a late exercise response does not overwrite the current error");
+  assert.equal(await text("history-estimate"), "Estimate unavailable.");
+  await tap("#chat-link");
+  await waitFor(browser, "back in the original branch", value => value.title === "Analytics fixture" && value.hash === `#${side.id}`);
   assert.deepEqual(browser.errors, []);
 });
 
