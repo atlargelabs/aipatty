@@ -1961,10 +1961,10 @@ test("Gym Analytics keeps branch navigation, full daily workouts and independent
   await browser.onNewDocument(`
     if (location.pathname === '/apps/gym/analytics/') {
       const RealDate = Date;
-      const epoch = RealDate.parse('2025-01-01T02:00:00Z');
+      window.fixtureTime = RealDate.parse('2025-01-01T02:00:00Z');
       window.Date = class extends RealDate {
-        constructor(...args) { super(...(args.length ? args : [epoch])); }
-        static now() { return epoch; }
+        constructor(...args) { super(...(args.length ? args : [window.fixtureTime])); }
+        static now() { return window.fixtureTime; }
       };
       const realFetch = window.fetch;
       window.fetch = async (url, init) => {
@@ -2028,7 +2028,7 @@ test("Gym Analytics keeps branch navigation, full daily workouts and independent
   await save("first", "2024-12-31", [weighted(60, 3), weighted(62.5, 4, { exercise: "BACK SQUAT" }),
     weighted(0, 8, { exercise: "Push-up", loadUnit: "lb" }), weighted(100, 20.5, { durationUnit: "m", extraReps: 6 })]);
   await save("second", "2024-12-31", [weighted(108, 1, { loadUnit: "lb" }), weighted(45, 2),
-    weighted(50, 2.5, { exercise: "Hold & carry", loadUnit: "lb", durationUnit: "min" })]);
+    weighted(50, 2.5, { exercise: "Hold  & carry", loadUnit: "lb", durationUnit: "min" })]);
   await save("future", "2025-01-01", [weighted(125, 2)]);
 
   await tap('.gym-nav a:first-child');
@@ -2043,7 +2043,7 @@ test("Gym Analytics keeps branch navigation, full daily workouts and independent
     [...document.querySelectorAll('#day-workouts article')].map(card => [card.querySelector('h4').textContent,
       ...[...card.querySelectorAll('li')].map(row => [row.querySelector('h5')?.textContent ?? null, row.querySelector('.gym-measurement').textContent])])
   `), [
-    ["Workout 1", ["Back squat", " · 1 reps · 108 lb"], [null, " · 2 reps · 45 kg"], ["Hold & carry", " · 2.5 min · 50 lb"]],
+    ["Workout 1", ["Back squat", " · 1 reps · 108 lb"], [null, " · 2 reps · 45 kg"], ["Hold  & carry", " · 2.5 min · 50 lb"]],
     ["Workout 2", ["Back squat", " · 3 reps · 60 kg"], [null, " · 4 reps · 62.5 kg"], ["Push-up", " · 8 reps · 0 lb (bodyweight)"],
       ["Back squat", " · 20.5 m · 6 reps · 100 kg"]],
   ]);
@@ -2061,8 +2061,8 @@ test("Gym Analytics keeps branch navigation, full daily workouts and independent
 
   const weight = await waitRows("2024-12-31", "100");
   assert.deepEqual(weight, [["2024-08-05", "35"], ["2024-12-02", "90"], ["2024-12-10", "150"], ["2024-12-31", "100"], ["2025-01-01", "125"]]);
-  assert.deepEqual(await evaluate("[...document.querySelectorAll('#history-exercise option')].map(option => option.textContent)"), ["Back squat", "Hold & carry", "Push-up"]);
-  assert.equal(await text("history-estimate"), "120 kgFrom 10 reps at 90 kg on 2024-12-02.");
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('#history-exercise option')].map(option => option.value)"), ["Back squat", "Hold  & carry", "Push-up"]);
+  assert.equal(await text("history-estimate"), "120 kg From 10 reps at 90 kg on 2024-12-02.");
   await tap("#history-volume");
   assert.deepEqual(await rows(), [["2024-08-05", "175"], ["2024-12-02", "900"], ["2024-12-31", "520"], ["2025-01-01", "250"]]);
   assert.match(await text("history-chart"), /Volume \(kg × reps\)/);
@@ -2080,8 +2080,8 @@ test("Gym Analytics keeps branch navigation, full daily workouts and independent
 
   await select("history-unit", "lb");
   assert.deepEqual(await rows(), [["2024-12-31", "108"]]);
-  assert.equal(await text("history-estimate"), "108 lbFrom 1 rep at 108 lb on 2024-12-31.");
-  await select("history-exercise", "Hold & carry");
+  assert.equal(await text("history-estimate"), "108 lb From 1 rep at 108 lb on 2024-12-31.");
+  await select("history-exercise", "Hold  & carry");
   await wait("document.querySelector('#history-status').textContent.includes('No weighted rep sets to plot for lb')");
   assert.deepEqual(await rows(), []);
   assert.match(await text("history-estimate"), /No weighted rep sets in lb/);
@@ -2100,14 +2100,25 @@ test("Gym Analytics keeps branch navigation, full daily workouts and independent
   await resume();
   assert.equal(await text("day-workouts"), "", "a late day response does not replace the empty selected date");
 
-  await evaluate("window.pauseRead = 'history:Back squat'; window.failRead = 'history:Hold & carry'");
+  await evaluate("window.pauseRead = 'history:Back squat'; window.failRead = 'history:Hold  & carry'");
   await select("history-exercise", "Back squat");
   await wait("typeof window.resumeRead === 'function'");
-  await select("history-exercise", "Hold & carry");
+  await select("history-exercise", "Hold  & carry");
   await wait("document.querySelector('#history-status').textContent.startsWith('Could not load exercise history')");
   await resume();
   assert.deepEqual(await rows(), [], "a late exercise response does not overwrite the current error");
   assert.equal(await text("history-estimate"), "Estimate unavailable.");
+
+  await select("history-exercise", "Back squat");
+  await waitRows("2024-12-31", "108");
+  await select("history-unit", "kg");
+  await evaluate(`window.fixtureTime = Date.parse('2025-01-01T10:00:00Z'); document.dispatchEvent(new Event('visibilitychange'));`);
+  await until(() => text("history-estimate"), value => value.startsWith("133.3 kg"));
+  assert.equal(await text("history-estimate"), "133.3 kg From 2 reps at 125 kg on 2025-01-01.");
+  assert.equal(await evaluate("document.querySelector('#calendar-days [aria-current=date]') === null"), true);
+  await tap("#next-month");
+  assert.equal(await evaluate("document.querySelector('#calendar-days [aria-current=date]').dataset.date"), "2025-01-01");
+
   await tap("#chat-link");
   await waitFor(browser, "back in the original branch", value => value.title === "Analytics fixture" && value.hash === `#${side.id}`);
   assert.deepEqual(browser.errors, []);

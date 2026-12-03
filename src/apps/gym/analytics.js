@@ -33,6 +33,14 @@ let selected = anchor, month = anchor.slice(0, 7), dayButtons = [];
 let monthRevision = 0, dayRevision = 0, historyRevision = 0;
 let metric = "weight", preferredUnit, history = [];
 
+function updateAnchor() {
+  const localDate = today();
+  if (localDate === anchor) return false;
+  anchor = localDate;
+  dates.querySelector('[aria-current="date"]')?.removeAttribute("aria-current");
+  dayButtons.find(button => button.dataset.date === anchor)?.setAttribute("aria-current", "date");
+  return true;
+}
 function showSelection() {
   for (const button of dayButtons) {
     const isSelected = button.dataset.date === selected;
@@ -211,7 +219,7 @@ function renderSeries() {
   const { value, load, reps, date } = series.estimate;
   const result = measurement(value, value < 0.05 ? smallEstimate : roundedEstimate);
   const source = `From ${reps} ${reps === 1 ? "rep" : "reps"} at ${load} ${series.unit} on ${date}.`;
-  estimateStatus.replaceChildren(node("strong", result + " " + series.unit), node("span", source));
+  estimateStatus.replaceChildren(node("strong", result + " " + series.unit), " ", node("span", source));
 }
 function clearHistory(message, estimate) {
   history = [];
@@ -221,6 +229,7 @@ function clearHistory(message, estimate) {
   estimateStatus.textContent = estimate;
 }
 async function loadHistory() {
+  updateAnchor();
   const revision = ++historyRevision;
   clearHistory("Loading exercise history…", "Loading estimate…");
   try {
@@ -253,7 +262,7 @@ async function loadExercises() {
       clearHistory("No exercises in the workout log yet.", "No estimate without a logged exercise.");
       return;
     }
-    for (const name of names) exercise.add(new Option(name));
+    for (const name of names) exercise.add(new Option(name, name));
     const match = names.find(name => foldName(name) === foldName(remembered));
     if (match) exercise.value = match;
     exercise.disabled = false;
@@ -286,6 +295,9 @@ initNavigation();
 refresh();
 window.addEventListener("pageshow", event => {
   if (!event.persisted) return;
-  anchor = today();
+  updateAnchor();
   refresh(); // Logging in another Gym page may have changed the data.
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && updateAnchor() && !exercise.disabled) void loadHistory();
 });

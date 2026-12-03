@@ -42,6 +42,8 @@ type History = {
   points: { date: string; weight: number; volume: number | null }[];
   estimate: { value: number; date: string; load: number; reps: number } | null;
 };
+// Compare Epley estimates on a common scale before dividing, so e.g. 50 × 3 ties a 55 kg single.
+const estimateScore = (load: number, reps: number) => load * (reps === 1 ? 30 : 30 + reps);
 
 function migrateSets(db: DatabaseSync) {
   const columns = db.prepare("PRAGMA table_info(sets)").all();
@@ -155,11 +157,12 @@ export function openGymStore(dataDir: string) {
           if (durationUnit !== "reps" || !Number.isInteger(reps) || reps <= 0) continue;
           point.volume = (point.volume ?? 0) + load * reps;
           if (date < firstDate || date > today) continue;
-          const value = reps === 1 ? load : load * (1 + reps / 30);
+          const score = estimateScore(load, reps);
           const best = series.estimate;
+          const bestScore = best ? estimateScore(best.load, best.reps) : 0;
           // Prefer the more recent date on an exact tie, then the first recorded set on that date.
-          if (!best || value > best.value || (value === best.value && date > best.date)) {
-            series.estimate = { value, date, load, reps };
+          if (!best || score > bestScore || (score === bestScore && date > best.date)) {
+            series.estimate = { value: reps === 1 ? load : score / 30, date, load, reps };
           }
         }
         return loadUnits.flatMap(unit => units.get(unit) ?? []);
