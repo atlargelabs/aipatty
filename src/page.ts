@@ -434,7 +434,9 @@ function noteLoadedMessages(entries) {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (markViewedMessages()) renderBranchTree();
+  if (document.visibilityState !== "visible") return;
+  markViewedMessages();
+  renderBranchTree(); // Another tab may have advanced a shared watermark while this one was hidden.
 });
 
 function renderBranchTree(reveal = false) {
@@ -767,7 +769,9 @@ function connect(id) {
     renderBranchControls();
   });
   socket.addEventListener("close", () => {
-    if (app.socket === socket) setTimeout(() => { if (app.socket === socket) connect(id); }, 2000);
+    if (app.socket !== socket) return;
+    streamBusy = undefined; // Let ordinary polling update the running state during a disconnect.
+    setTimeout(() => { if (app.socket === socket) connect(id); }, 2000);
   });
 }
 

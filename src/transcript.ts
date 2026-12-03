@@ -20,26 +20,31 @@ export async function transcriptPage(
 
 /** Cache the raw tail as well as the last message so polls don't keep rescanning metadata-only entries. */
 export function latestMessageReader() {
-  const cache = new Map<number, { tail: EntryId; messageId: EntryId | null }>();
-  return async (conversation: Conversation, forkPoint: EntryId | undefined, context: Context): Promise<EntryId | null> => {
-    const cached = cache.get(conversation.id);
-    // Entry IDs increase across the tree. All inherited entries are at or below the fork point.
-    const minEntryId = (Math.max(cached?.tail ?? 0, forkPoint ?? 0) + 1) as EntryId;
-    const query = { minEntryId };
-    let page = await conversation.entries(query, 50, undefined, context);
-    const tail = page.items[0]?.id;
-    if (tail === undefined) return cache.get(conversation.id)?.messageId ?? null;
-    let messageId = cached?.messageId ?? null;
-    for (;;) {
-      const message = page.items.find(entry => isOwnMessage(entry, conversation.id));
-      if (message) { messageId = message.id; break; }
-      if (!page.next) break;
-      page = await conversation.entries(query, 50, page.next, context);
+  const scans = new Map<number, { tail: number; messageId: EntryId | null; pending?: Promise<EntryId | null> }>();
+  return (conversation: Conversation, forkPoint: EntryId | undefined, context: Context): Promise<EntryId | null> => {
+    let scan = scans.get(conversation.id);
+    if (!scan) {
+      // Entry IDs increase across the tree. All inherited entries are at or below the fork point.
+      scan = { tail: forkPoint ?? 0, messageId: null };
+      scans.set(conversation.id, scan);
     }
-    // An overlapping request may already have scanned a newer tail.
-    const latest = cache.get(conversation.id);
-    if (latest && latest.tail > tail) return latest.messageId;
-    cache.set(conversation.id, { tail, messageId });
-    return messageId;
+    // On a cold cache, a long non-message suffix may take several pages. Share the work with overlapping polls.
+    if (scan.pending) return scan.pending;
+    const query = { minEntryId: (scan.tail + 1) as EntryId };
+    const read = async () => {
+      let page = await conversation.entries(query, 50, undefined, context);
+      const tail = page.items[0]?.id;
+      if (tail === undefined) return scan.messageId;
+      for (;;) {
+        const message = page.items.find(entry => isOwnMessage(entry, conversation.id));
+        if (message) { scan.messageId = message.id; break; }
+        if (!page.next) break;
+        page = await conversation.entries(query, 50, page.next, context);
+      }
+      scan.tail = tail;
+      return scan.messageId;
+    };
+    scan.pending = read().finally(() => { delete scan.pending; });
+    return scan.pending;
   };
 }
