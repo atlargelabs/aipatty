@@ -193,6 +193,11 @@ test("Gym Analytics separates recorded weight, rep volume and the local 30-date 
   save("newer-single", "2025-01-15", [{ ...kg(55), exercise: "Press" }]);
   assert.deepEqual(store.exerciseHistory("Press", "2025-01-15")[0].estimate,
     { value: 55, load: 55, reps: 1, date: "2025-01-15" }, "an exact Epley tie prefers the more recent set");
+  save("decimal-estimate", "2025-01-13", [{ ...kg(12, 11), exercise: "Decimal Press" }]);
+  save("decimal-tie", "2025-01-14", [{ ...kg(16.4), exercise: "Decimal Press" }]);
+  save("decimal-close", "2025-01-15", [{ ...kg(16.399999999999995), exercise: "Decimal Press" }]);
+  assert.deepEqual(store.exerciseHistory("Decimal Press", "2025-01-15")[0].estimate,
+    { value: 16.4, load: 16.4, reps: 1, date: "2025-01-14" }, "decimal ties are exact, not rounded or fuzzy");
 });
 
 test("Gym Analytics routes are same-origin, validated and read-only", async t => {

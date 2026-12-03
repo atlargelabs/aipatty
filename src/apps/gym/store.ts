@@ -42,8 +42,20 @@ type History = {
   points: { date: string; weight: number; volume: number | null }[];
   estimate: { value: number; date: string; load: number; reps: number } | null;
 };
-// Compare Epley estimates on a common scale before dividing, so e.g. 50 × 3 ties a 55 kg single.
-const estimateScore = (load: number, reps: number) => load * (reps === 1 ? 30 : 30 + reps);
+// Rank the recorded decimal loads as exact Epley numerators over 30. For example, 16.4 × 30
+// must tie 12 × (30 + 11) without confusing binary floating-point noise with a better set.
+function estimateScore(load: number, reps: number) {
+  const [decimal, exponent = "0"] = String(load).split("e");
+  const [whole, fraction = ""] = decimal.split(".");
+  return {
+    digits: BigInt(whole + fraction) * BigInt(reps === 1 ? 30 : 30 + reps),
+    power: Number(exponent) - fraction.length,
+  };
+}
+function compareScores(a: ReturnType<typeof estimateScore>, b: ReturnType<typeof estimateScore>) {
+  const power = Math.min(a.power, b.power);
+  return a.digits * 10n ** BigInt(a.power - power) - b.digits * 10n ** BigInt(b.power - power);
+}
 
 function migrateSets(db: DatabaseSync) {
   const columns = db.prepare("PRAGMA table_info(sets)").all();
@@ -157,13 +169,13 @@ export function openGymStore(dataDir: string) {
           if (durationUnit !== "reps" || !Number.isInteger(reps) || reps <= 0) continue;
           point.volume = (point.volume ?? 0) + load * reps;
           if (date < firstDate || date > today) continue;
-          const score = estimateScore(load, reps);
           const best = series.estimate;
-          const bestScore = best ? estimateScore(best.load, best.reps) : 0;
-          // Prefer the more recent date on an exact tie, then the first recorded set on that date.
-          if (!best || score > bestScore || (score === bestScore && date > best.date)) {
-            series.estimate = { value: reps === 1 ? load : score / 30, date, load, reps };
+          if (best) {
+            const preference = compareScores(estimateScore(load, reps), estimateScore(best.load, best.reps));
+            // Prefer the more recent date on an exact tie, then the first recorded set on that date.
+            if (preference < 0n || (preference === 0n && date <= best.date)) continue;
           }
+          series.estimate = { value: reps === 1 ? load : load * (1 + reps / 30), date, load, reps };
         }
         return loadUnits.flatMap(unit => units.get(unit) ?? []);
       },
