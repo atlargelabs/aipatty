@@ -19,6 +19,6 @@ export const steps: Step[] = [{
     }
   },
   surround(surround) {
-    return { header: [logLink(surround.branch)] };
+    return { header: [logLink(surround.branch), { label: "Analytics", href: "/apps/gym/analytics/?branch=" + surround.branch }] };
   },
 }];

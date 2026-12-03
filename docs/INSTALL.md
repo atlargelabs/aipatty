@@ -239,7 +239,7 @@ or send the server `SIGTERM`. These all use the same cleanup; see [CLI shutdown 
 
 No new service, credentials or settings are needed. Once the running release includes Gym, open the usual chat
 page on the phone, tap **New** to create a training branch, and send `/connect gym`. Follow the [Gym quickstart](GYM-APP.md)
-for logging and coaching, then use it for two real workouts before deciding what to change.
+for logging, coaching and read-only Analytics from the same workout log. No separate setup is needed for Analytics.
 
 Check `/connect` or `aipatty health` (`appProblems`) if Gym is missing. The diagnostic names the app data path;
 see the server's output (`$ROOT/upgrade/server.log` for a supervisor-started server). Fix the problem and restart;

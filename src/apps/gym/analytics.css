@@ -1,0 +1,45 @@
+.analytics { grid-template-rows: auto; }
+.calendar { border-block-start: 4px solid var(--cyan); }
+.history { border-block-start: 4px solid var(--sage); }
+.month-nav { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: center; gap: 8px; text-align: center; }
+.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.weekdays { margin-block: 12px 4px; color: var(--muted); text-align: center; font-size: .8125rem; }
+#calendar-days button { min-width: 0; padding: 0; line-height: 1.2; }
+#calendar-days button:focus-visible { z-index: 1; }
+#calendar-days button span:first-child, .logged-badge:not([hidden]) { display: block; }
+.logged-badge { font-size: .75rem; }
+#calendar-days .logged { background: var(--quiet); font-weight: 600; }
+#calendar-days button[aria-pressed="true"], .metric-buttons button[aria-pressed="true"] {
+  border-color: var(--pine);
+  box-shadow: inset 0 0 0 1px var(--pine);
+  background: var(--phosphor);
+}
+.calendar-legend, .analytics-hint, .analytics-status { margin-block: 8px 0; font-size: .8125rem; color: var(--muted); }
+.analytics-status:empty { margin: 0; }
+.day-workouts { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.day-workouts h4 { font-size: .875rem; margin: 0; }
+.history-controls:not([hidden]) { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; margin-top: 10px; }
+.metric-buttons { display: flex; gap: 4px; }
+.metric-buttons button { min-width: 76px; }
+.estimate { margin-top: 16px; padding: 12px; border-radius: 6px; background: var(--quiet); }
+#history-estimate { margin: 4px 0 0; }
+#history-estimate strong { display: block; font-size: 1.35rem; }
+#history-estimate span { font-size: .875rem; }
+#history-chart figure { margin: 12px 0 0; }
+#history-chart figcaption { font-weight: 600; }
+.chart-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; font-size: .75rem; color: var(--muted); }
+.chart-plot svg { width: 100%; height: 140px; border-inline-start: 1px solid var(--control-line); border-block-end: 1px solid var(--control-line); }
+.chart-plot :is(polyline, path) { fill: none; stroke: var(--link); vector-effect: non-scaling-stroke; }
+.chart-plot polyline { stroke-width: 2px; }
+.chart-plot path { stroke-width: 5px; stroke-linecap: round; }
+.chart-scale { display: flex; flex-direction: column; justify-content: space-between; text-align: end; }
+.chart-scale:has(:only-child) { justify-content: center; }
+.chart-dates { grid-column: 2; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 4px; }
+.chart-dates:has(:only-child) { justify-content: center; }
+#history-chart details { margin-top: 8px; }
+#history-chart summary { cursor: pointer; padding-block: 8px; color: var(--link); }
+#history-chart table { width: 100%; border-collapse: collapse; font-size: .8125rem; }
+#history-chart :is(th, td) { text-align: start; padding: 4px; border-bottom: 1px solid var(--line); }
+@media (min-width: 820px) {
+  .analytics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

@@ -3,9 +3,12 @@ import { HttpError, jsonBody, requireMethod, sendJson } from "../../http.ts";
 import { brandHeaders } from "../../web/brand.ts";
 import type { ConnectedApp, OpenApp } from "../app.ts";
 import { GymInputError } from "./model.ts";
-import { phonePage } from "./page.ts";
+import { analyticsPage, phonePage } from "./page.ts";
 import { openGymStore } from "./store.ts";
 import { instructions, openGymTools } from "./tools.ts";
+
+const assets = new Map(["phone.css", "phone.js", "view.js", "analytics.css", "analytics.js"]
+  .map(name => ["/" + name, new URL(name, import.meta.url)]));
 
 export const gymApp: ConnectedApp = {
   id: "gym",
@@ -15,6 +18,14 @@ export const gymApp: ConnectedApp = {
     const store = openGymStore(dataDir);
     try {
       const { tools, close } = openGymTools(store);
+      const reads = new Map<string, (params: URLSearchParams) => unknown>([
+        ["/api/overview", () => store.overview()],
+        ["/api/last", params => store.lastSession(params.get("exercise"))],
+        ["/api/analytics/month", params => store.workoutDates(params.get("month"))],
+        ["/api/analytics/day", params => store.workoutsOn(params.get("date"))],
+        ["/api/analytics/exercises", () => store.exerciseNames()],
+        ["/api/analytics/history", params => store.exerciseHistory(params.get("exercise"), params.get("today"))],
+      ]);
       return {
         tools,
         web: new URL("./web.ts", import.meta.url),
@@ -22,24 +33,22 @@ export const gymApp: ConnectedApp = {
           try { close(); } finally { store.close(); }
         },
         async handle(req, res, path) {
-          if (path === "/" || path === "/phone.css" || path === "/phone.js") {
+          const page = path === "/" ? phonePage : path === "/analytics/" ? analyticsPage : undefined;
+          const asset = assets.get(path);
+          if (page || asset) {
             requireMethod(req, res, "GET");
-            const body = path === "/" ? phonePage : await readFile(new URL("." + path, import.meta.url));
-            const type = path === "/" ? "text/html" : path.endsWith(".css") ? "text/css" : "text/javascript";
-            res.writeHead(200, { "Content-Type": type + "; charset=utf-8", ...(path === "/" && brandHeaders) });
+            const body = page ?? await readFile(asset!);
+            const type = page ? "text/html" : path.endsWith(".css") ? "text/css" : "text/javascript";
+            res.writeHead(200, { "Content-Type": type + "; charset=utf-8", ...(page && brandHeaders) });
             res.end(body);
             return;
           }
-          if (path === "/api/overview") {
-            requireMethod(req, res, "GET");
-            sendJson(res, 200, store.overview());
-            return;
-          }
           try {
-            if (path === "/api/last") {
+            const read = reads.get(path);
+            if (read) {
               requireMethod(req, res, "GET");
               const { searchParams } = new URL(req.url ?? "/", "http://localhost");
-              sendJson(res, 200, store.lastSession(searchParams.get("exercise")));
+              sendJson(res, 200, read(searchParams));
               return;
             }
             const match = /^\/api\/workouts\/([^/]+)$/.exec(path);

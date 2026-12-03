@@ -282,7 +282,8 @@ from a release that predates `/upgrade`, which is one more manual deploy. See
 5. **After self-upgrade:** phone access, MCP configuration and OAuth, the per-branch switch, and Gmail. Add research
    mode, hooks, or more repos only when needed.
 6. **Gym pilot:** the [connected-app seam](CONNECTED-APPS.md) and [Gym](GYM-APP.md) are implemented and tested
-   with temporary data and Faux. Steve's trial is two real workouts on a phone before expanding the experiment.
+   with temporary data and Faux. Gym includes logging, coaching, and read-only calendar and exercise analytics
+   from the workout log. Steve's trial is two real workouts on a phone before expanding the experiment.
 
 ## Setup responsibilities
 

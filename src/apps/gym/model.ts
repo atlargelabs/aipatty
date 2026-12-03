@@ -41,8 +41,10 @@ const set = obj({
   loadUnit: opt(nullable(oneOf(loadUnits), { description: "Required if load is given; otherwise omit or use null." })),
   extraReps: opt(nullable(int({ minimum: 1, maximum: maxReps }), { description: "Additional recorded reps on a time or distance set, normally omitted." })),
 });
+const datePattern = "^\\d{4}-\\d{2}-\\d{2}$";
+const dateFormat = new RegExp(datePattern);
 const workout = reader("Workout", obj({
-  id, date: str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
+  id, date: str({ pattern: datePattern }),
   sets: arr(set, { minItems: 1, maxItems: maxSets }),
 }));
 /** The parameters of the suggestion tool, and what the store checks again before saving. */
@@ -68,13 +70,22 @@ export const readId = reader("Workout ID", id);
 const readName = reader("Exercise", exercise);
 export const exerciseName = (input: unknown) => readName(input).trim();
 
+export function readDate(input: unknown): string {
+  if (typeof input === "string" && dateFormat.test(input) && !input.startsWith("0000")) {
+    const parsed = new Date(input + "T00:00:00.000Z");
+    if (Number.isFinite(+parsed) && parsed.toISOString().slice(0, 10) === input) return input;
+  }
+  throw new GymInputError("Use a real workout date (YYYY-MM-DD).");
+}
+
+export function readMonth(input: unknown): string {
+  if (typeof input === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(input) && !input.startsWith("0000")) return input;
+  throw new GymInputError("Use a real workout month (YYYY-MM).");
+}
+
 export function readWorkout(input: unknown): Workout {
   const { id, date, sets } = workout(input);
-  const parsed = new Date(date + "T00:00:00.000Z");
-  if (date.startsWith("0000") || !Number.isFinite(+parsed) || parsed.toISOString().slice(0, 10) !== date) {
-    throw new GymInputError("Use a real workout date (YYYY-MM-DD).");
-  }
-  return { id, date, sets: checkedSets(sets) };
+  return { id, date: readDate(date), sets: checkedSets(sets) };
 }
 
 export function readSuggestion(input: unknown) {

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { durationUnits, exerciseName, loadUnits, readId, readSuggestion, readWorkout, type GymSet, type Suggestion, type Workout } from "./model.ts";
+import { durationUnits, exerciseName, loadUnits, readDate, readId, readMonth, readSuggestion, readWorkout, type GymSet, type Suggestion, type Workout } from "./model.ts";
 
 const recentLimit = 20;
 const schema = `
@@ -35,6 +35,27 @@ const setsTable = (table: "sets" | "sets_new") => `
 const setFields = "exercise, duration, duration_unit AS durationUnit, load, load_unit AS loadUnit, extra_reps AS extraReps";
 
 type LegacySet = { exercise: string; reps?: number | null; amount: number; unit: "kg" | "lb" | "sec" | "min" };
+type LoadUnit = typeof loadUnits[number];
+type HistoryRow = { date: string; duration: number; durationUnit: GymSet["durationUnit"]; load: number; unit: LoadUnit };
+type History = {
+  unit: LoadUnit;
+  points: { date: string; weight: number; volume: number | null }[];
+  estimate: { value: number; date: string; load: number; reps: number } | null;
+};
+// Rank the recorded decimal loads as exact Epley numerators over 30. For example, 16.4 × 30
+// must tie 12 × (30 + 11) without confusing binary floating-point noise with a better set.
+function estimateScore(load: number, reps: number) {
+  const [decimal, exponent = "0"] = String(load).split("e");
+  const [whole, fraction = ""] = decimal.split(".");
+  return {
+    digits: BigInt(whole + fraction) * BigInt(reps === 1 ? 30 : 30 + reps),
+    power: Number(exponent) - fraction.length,
+  };
+}
+function compareScores(a: ReturnType<typeof estimateScore>, b: ReturnType<typeof estimateScore>) {
+  const power = Math.min(a.power, b.power);
+  return a.digits * 10n ** BigInt(a.power - power) - b.digits * 10n ** BigInt(b.power - power);
+}
 
 function migrateSets(db: DatabaseSync) {
   const columns = db.prepare("PRAGMA table_info(sets)").all();
@@ -89,7 +110,16 @@ export function openGymStore(dataDir: string) {
     const getWorkout = db.prepare("SELECT id, date FROM workouts WHERE id = ?");
     const getSets = db.prepare(`SELECT ${setFields} FROM sets WHERE workout_id = ? ORDER BY position`);
     const recent = db.prepare("SELECT id, date FROM workouts ORDER BY date DESC, rowid DESC LIMIT ?");
+    const monthDates = db.prepare("SELECT DISTINCT date FROM workouts WHERE date BETWEEN ? AND ? ORDER BY date");
+    const dayWorkouts = db.prepare("SELECT id, date FROM workouts WHERE date = ? ORDER BY rowid DESC");
     const exercises = db.prepare("SELECT DISTINCT exercise FROM sets ORDER BY exercise");
+    const exerciseNames = () => exercises.all().map(row => row.exercise as string);
+    const exerciseLoads = db.prepare(`
+      SELECT w.date, s.duration, s.duration_unit AS durationUnit, s.load, s.load_unit AS unit
+      FROM sets s JOIN workouts w ON w.id = s.workout_id
+      WHERE s.exercise = ? AND s.load > 0
+      ORDER BY w.date, w.rowid, s.position
+    `);
     const lastWorkout = db.prepare(`
       SELECT id, date FROM workouts WHERE id IN (SELECT workout_id FROM sets WHERE exercise = ?)
       ORDER BY date DESC, rowid DESC LIMIT 1
@@ -110,9 +140,44 @@ export function openGymStore(dataDir: string) {
         const row = getSuggestion.get() as (Omit<Suggestion, "sets"> & { sets: string }) | undefined;
         return {
           workouts: (recent.all(recentLimit) as WorkoutRow[]).map(withSets),
-          exercises: exercises.all().map(row => row.exercise as string),
+          exercises: exerciseNames(),
           suggestion: row ? { ...row, sets: JSON.parse(row.sets) as GymSet[] } : null,
         };
+      },
+      workoutDates(input: unknown) {
+        const month = readMonth(input);
+        return monthDates.all(month + "-01", month + "-31").map(row => row.date as string);
+      },
+      workoutsOn(input: unknown) {
+        return (dayWorkouts.all(readDate(input)) as WorkoutRow[]).map(withSets);
+      },
+      exerciseNames,
+      exerciseHistory(input: unknown, anchor: unknown) {
+        const name = exerciseName(input);
+        const today = readDate(anchor);
+        // Work in UTC only as a date-only coordinate; today comes from the browser's local calendar.
+        const start = new Date(today + "T00:00:00Z");
+        start.setUTCDate(start.getUTCDate() - 29);
+        const firstDate = start.toISOString().slice(0, 10);
+        const units = new Map<LoadUnit, History>();
+        for (const { date, duration: reps, durationUnit, load, unit } of exerciseLoads.iterate(name) as Iterable<HistoryRow>) {
+          let series = units.get(unit);
+          if (!series) units.set(unit, series = { unit, points: [], estimate: null });
+          let point = series.points.at(-1);
+          if (point?.date !== date) series.points.push(point = { date, weight: load, volume: null });
+          point.weight = Math.max(point.weight, load);
+          if (durationUnit !== "reps" || !Number.isInteger(reps) || reps <= 0) continue;
+          point.volume = (point.volume ?? 0) + load * reps;
+          if (date < firstDate || date > today) continue;
+          const best = series.estimate;
+          if (best) {
+            const preference = compareScores(estimateScore(load, reps), estimateScore(best.load, best.reps));
+            // Prefer the more recent date on an exact tie, then the first recorded set on that date.
+            if (preference < 0n || (preference === 0n && date <= best.date)) continue;
+          }
+          series.estimate = { value: reps === 1 ? load : load * (1 + reps / 30), date, load, reps };
+        }
+        return loadUnits.flatMap(unit => units.get(unit) ?? []);
       },
       lastSession(input: unknown) {
         const exercise = exerciseName(input);
