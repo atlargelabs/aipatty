@@ -914,12 +914,15 @@ test("chat display math scrolls only horizontally when needed", { skip: !chrome,
         sum.scrollTop = 80;
         wide.scrollLeft = 80;
         return {
+          renderedSum: sum.querySelector('.katex-display annotation')?.textContent.trim(),
           sumFitsHorizontally: sum.scrollWidth === sum.clientWidth,
           sumVerticalOverflow: sum.scrollHeight - sum.clientHeight,
           sumScrollTop: sum.scrollTop,
           wideScrollsHorizontally: wide.scrollLeft > 0,
         };
-      })()`), { sumFitsHorizontally: true, sumVerticalOverflow: 0, sumScrollTop: 0, wideScrollsHorizontally: true });
+      })()`), {
+        renderedSum: sum, sumFitsHorizontally: true, sumVerticalOverflow: 0, sumScrollTop: 0, wideScrollsHorizontally: true,
+      });
     });
   }
 });
