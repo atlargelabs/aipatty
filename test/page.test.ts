@@ -892,36 +892,57 @@ test("saved chat math uses local KaTeX under the chat CSP", { skip: !chrome, tim
   assert.deepEqual(browser.errors, []);
 });
 
-test("chat display math scrolls only horizontally when needed", { skip: !chrome, timeout: 60_000 }, async t => {
+test("chat math scrolls only horizontally when needed", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(fauxConfig(await fixture(t)));
   const api = await startApi(host, health, 0);
   t.after(async () => { await api.close(); await host.close(); });
+  const inline = String.raw`q_i`;
+  const distance = String.raw`\mathrm{Ham}(W,z_i)=\frac{h-w^\top q_i}{2}.`;
+  const update = String.raw`\boxed{\quad\text{if }a^\top q_i\le 0,\qquad a\leftarrow a+q_i.\quad}`;
+  const loss = String.raw`\max(0,\mathrm{Ham}(W,z_i)-r) = \tfrac12\max(0,1-w^\top q_i).`;
   const sum = String.raw`A_{ij}^2 = \sum_{k=0}^{\infty} \frac{1}{b_k^3}`;
   const wide = Array(65).fill("x_1").join(" + ");
+  const source = String.raw`For \(${inline}\), the distance is
+\[${distance}\]
+The update is
+\[${update}\]
+The loss is
+\[${loss}\]
+
+$$${sum}$$
+
+$$${wide}$$`;
   const root = (await host.conversation("root"))!;
-  await root.commit(tx => tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage(`$$${sum}$$\n\n$$${wide}$$`)] }), ctx);
+  await root.commit(tx => tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage(source)] }), ctx);
 
   const browser = await openBrowser(t);
   await browser.viewport(390, 600);
   await browser.navigate(`http://127.0.0.1:${api.port}`);
-  await waitFor(browser, "the saved display math card", state => state.messages.length === 1);
+  await waitFor(browser, "the saved math card", state => state.messages.length === 1);
   for (const width of [390, 1100]) {
     await t.test(`${width}px viewport`, async () => {
       await browser.viewport(width, 600);
       assert.deepEqual(await browser.evaluate(`(async () => {
-        const [sum, wide] = document.querySelectorAll('#entries .assistant .math-display');
+        const formulas = [...document.querySelectorAll('#entries .assistant :is(.math-display, .math-inline)')];
+        const [sum, wide] = formulas.slice(-2);
         await document.fonts.ready;
-        sum.scrollTop = 80;
         wide.scrollLeft = 80;
         return {
-          renderedSum: sum.querySelector('.katex-display annotation')?.textContent.trim(),
+          formulas: formulas.map(node => {
+            node.scrollTop = 80;
+            return {
+              tex: node.querySelector('annotation')?.textContent.trim(),
+              verticalOverflow: node.scrollHeight - node.clientHeight,
+              scrollTop: node.scrollTop,
+            };
+          }),
           sumFitsHorizontally: sum.scrollWidth === sum.clientWidth,
-          sumVerticalOverflow: sum.scrollHeight - sum.clientHeight,
-          sumScrollTop: sum.scrollTop,
           wideScrollsHorizontally: wide.scrollLeft > 0,
         };
       })()`), {
-        renderedSum: sum, sumFitsHorizontally: true, sumVerticalOverflow: 0, sumScrollTop: 0, wideScrollsHorizontally: true,
+        formulas: [inline, distance, update, loss, sum, wide].map(tex => ({ tex, verticalOverflow: 0, scrollTop: 0 })),
+        sumFitsHorizontally: true,
+        wideScrollsHorizontally: true,
       });
     });
   }
