@@ -892,6 +892,38 @@ test("saved chat math uses local KaTeX under the chat CSP", { skip: !chrome, tim
   assert.deepEqual(browser.errors, []);
 });
 
+test("chat display math scrolls only horizontally when needed", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const sum = String.raw`A_{ij}^2 = \sum_{k=0}^{\infty} \frac{1}{b_k^3}`;
+  const wide = Array(65).fill("x_1").join(" + ");
+  const root = (await host.conversation("root"))!;
+  await root.commit(tx => tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage(`$$${sum}$$\n\n$$${wide}$$`)] }), ctx);
+
+  const browser = await openBrowser(t);
+  await browser.viewport(390, 600);
+  await browser.navigate(`http://127.0.0.1:${api.port}`);
+  await waitFor(browser, "the saved display math card", state => state.messages.length === 1);
+  for (const width of [390, 1100]) {
+    await t.test(`${width}px viewport`, async () => {
+      await browser.viewport(width, 600);
+      assert.deepEqual(await browser.evaluate(`(async () => {
+        const [sum, wide] = document.querySelectorAll('#entries .assistant .math-display');
+        await document.fonts.ready;
+        sum.scrollTop = 80;
+        wide.scrollLeft = 80;
+        return {
+          sumFitsHorizontally: sum.scrollWidth === sum.clientWidth,
+          sumVerticalOverflow: sum.scrollHeight - sum.clientHeight,
+          sumScrollTop: sum.scrollTop,
+          wideScrollsHorizontally: wide.scrollLeft > 0,
+        };
+      })()`), { sumFitsHorizontally: true, sumVerticalOverflow: 0, sumScrollTop: 0, wideScrollsHorizontally: true });
+    });
+  }
+});
+
 test("Pi calls open the exact archive across pages and forks, without rebuilding the chat", { skip: !chrome, timeout: 60_000 }, async t => {
   const dir = await fixture(t);
   const host = await openHost(fauxConfig(dir));
