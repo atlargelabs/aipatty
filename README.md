@@ -72,8 +72,9 @@ mode. This is a workflow rule, not a sandbox or a change to the service account'
   CI on the PR's head commit is the authoritative check. The tool does not wait for it.
 - **PR handoff.** After an exact-head review, aipatty is instructed to read the final GitHub diff and publish a
   branded static [Page](#pages), unless you ask it not to. The summary shows check and review status for that SHA,
-  totals, and each file's additions, deletions, reason for changing, and link to its GitHub diff. The chat reply
-  links both the PR and the Page. If it can't verify or publish the summary, it still returns the PR and says why.
+  totals, and each file's additions, deletions, reason for changing, and link to its GitHub diff. The summary is a
+  snapshot; the links follow the live PR. The chat reply links both the PR and the Page. If it can't verify or
+  publish the summary, it still returns the PR and says why.
 - **Cost.** Pi's spend and its delegates' is charged to the calling branch, once. When a run is cut off, the
   cost includes what its unfinished delegate jobs had recorded, and is marked incomplete.
 - **Abort and timeout.** Aborting the branch, or the run's time limit (60 minutes unless the call says otherwise,

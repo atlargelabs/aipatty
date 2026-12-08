@@ -181,9 +181,10 @@ and operator logs remain available, as do issues and PRs from publication runs.
 
 **PR handoff:** the parent assistant's `pi` tool description (`src/pi-tool.ts`) asks for a branded static
 `publish_page` summary after GitHub verification and a clean exact-head review, unless Steve opts out. Read
-paginated file stats and the actual diff, report only known check/review status at that SHA, and give totals
-and a reason and direct same-tab GitHub diff link for each file. This is a model convention, not a new run step,
-CI wait or automatic GitHub post. If verification or publication fails, the parent still returns the PR.
+paginated file stats and the actual diff, checking the head before and after. Report only known check/review
+status at that SHA, and give totals and a reason and direct same-tab GitHub diff link for each file. The counts
+are a snapshot; the links open the live PR diff. This is a model convention, not a new run step, CI wait or
+automatic GitHub post. If verification or publication fails, the parent still returns the PR.
 
 Deferred until needed: managed checkouts of repos other than aipatty.
 

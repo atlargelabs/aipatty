@@ -208,8 +208,9 @@ test("the conversation model sees the brand default and reviewed PR handoff inst
   assert.match(publish, /\.masthead.*Chalk.*Source Code Pro.*same-tab.*Open full page/);
   const pi = tools.find(tool => tool.name === "pi")?.description ?? "";
   assert.match(pi, /clean review of its exact head, publish a branded static summary with `publish_page` unless Steve requests otherwise/);
-  assert.match(pi, /follow pagination.*actual diff.*every changed file with its additions\/deletions/);
+  assert.match(pi, /follow pagination.*actual diff.*reviewed head before and after.*every changed file with its additions\/deletions/);
   assert.ok(pi.includes("https://github.com/<owner>/<repo>/pull/<n>/files#diff-<sha256 of filename>"));
+  assert.match(pi, /snapshot of the stated SHA.*current PR diff, which can change/);
   assert.match(pi, /without waiting for CI.*Return both the PR and summary links.*publishing is unavailable or fails, say so and still return the PR/);
 });
 
