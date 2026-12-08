@@ -1,0 +1,150 @@
+import { brandStylePath } from "../../web/brand.ts";
+import { maxCsvBytes, maxImportRows } from "./csv.ts";
+import { maxName } from "./model.ts";
+
+export const page = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Accounts · aipatty</title>
+  <link rel="stylesheet" href="${brandStylePath}">
+  <link rel="stylesheet" href="/apps/accounts/accounts.css">
+  <script type="module" src="/apps/accounts/accounts.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="header-inner accounts-header">
+      <h1 class="product-name">Accounts</h1>
+      <nav aria-label="Accounts">
+        <a href="#dashboard">Overview</a><a href="#ledger">Ledger</a><a href="#import">Import CSV</a><a href="#rules">Rules</a>
+      </nav>
+      <a id="chat-link" href="/">Back to chat</a>
+    </div>
+  </header>
+  <main>
+    <p id="notice" class="notice" role="status"></p>
+    <p id="startup" class="notice" role="status">Opening the private ledger…</p>
+    <section id="dashboard" aria-labelledby="dashboard-heading" hidden>
+      <div class="intro"><h2 id="dashboard-heading">Overview</h2><p>One currency at a time. Dates are inclusive and use the date printed on the statement.</p></div>
+      <p id="no-accounts" class="panel" hidden>There are no transactions yet. <a href="#import">Import a statement</a> to get started.</p>
+      <div id="reports" hidden>
+        <form id="scope-form" class="controls panel">
+          <label>Currency <select id="scope-currency"></select></label>
+          <label>Account <select id="scope-account"></select></label>
+          <label>From <input id="scope-from" type="date"></label>
+          <label>To <input id="scope-to" type="date"></label>
+          <button type="submit">Apply scope</button>
+        </form>
+        <p id="dashboard-status" class="notice" role="status"></p>
+        <div id="totals" class="totals" aria-label="Ledger totals"></div>
+        <p id="review-summary" class="panel" hidden></p>
+        <section class="panel chart-panel" aria-labelledby="blocks-heading">
+          <h3 id="blocks-heading">Spending breakdown</h3>
+          <p>Block area shows positive net spending after refunds. Credits and zero balances appear in the list.</p>
+          <div id="block-path" class="actions" aria-label="Spending drill-down"></div>
+          <div id="blocks"></div>
+        </section>
+        <section class="panel chart-panel" aria-labelledby="trend-heading">
+          <h3 id="trend-heading">Spending over time</h3>
+          <p>One line per selected group. Both charts use the date range above and exclude expenses and refunds without a category.</p>
+          <form id="trend-form" class="controls">
+            <label>Period <select id="trend-period"><option value="day">Day</option><option value="week">Week (Monday)</option><option value="month" selected>Month</option><option value="year">Year</option></select></label>
+            <label>Group lines by <select id="trend-dimension"><option value="category">Category</option><option value="subcategory">Category / subcategory</option><option value="merchant">Merchant</option></select></label>
+            <label>Category <select id="trend-category"></select></label>
+            <label>Subcategory <select id="trend-subcategory"></select></label>
+            <label>Merchant contains <input id="trend-merchant" type="search" maxlength="${maxName}"></label>
+            <button type="submit">Apply trend filters</button>
+          </form>
+          <p id="trend-status" class="notice" role="status"></p>
+          <div id="series-controls"></div>
+          <div id="trend-chart"></div>
+        </section>
+      </div>
+    </section>
+    <section id="ledger" aria-labelledby="ledger-heading" hidden>
+      <div class="intro"><h2 id="ledger-heading">Ledger</h2><p>Review unassigned transactions, or correct any row. Original bank details stay unchanged.</p></div>
+      <form id="ledger-form" class="controls panel">
+        <label>Show <select id="ledger-queue"><option value="review">Needs review</option><option value="all">All transactions</option></select></label>
+        <label>Account <select id="ledger-account"></select></label>
+        <label>From <input id="ledger-from" type="date"></label>
+        <label>To <input id="ledger-to" type="date"></label>
+        <button type="submit">Apply filters</button>
+      </form>
+      <p id="ledger-status" class="notice" role="status"></p>
+      <div id="ledger-rows" class="ledger-rows"></div>
+      <div id="ledger-pages" class="actions pages"></div>
+    </section>
+    <section id="import" aria-labelledby="import-heading" hidden>
+      <div class="intro"><h2 id="import-heading">Import a statement</h2><p>Choose a local CSV (including a file received with Taildrop). Nothing is written until you confirm the preview.</p></div>
+      <form id="import-form" class="panel">
+        <fieldset id="import-fields" class="controls">
+          <label>Account name <input id="import-account" required maxlength="${maxName}" list="known-accounts" autocomplete="off" placeholder="e.g. Everyday checking"></label>
+          <datalist id="known-accounts"></datalist>
+          <label>Currency <select id="import-currency" required></select></label>
+          <label>CSV statement <input type="file" id="import-file" accept=".csv,text/csv" required></label>
+          <button id="preview-import" type="submit" class="primary">Preview import</button>
+        </fieldset>
+      </form>
+      <p id="import-status" class="notice" role="status"></p>
+      <section id="import-preview" class="panel" aria-labelledby="preview-heading" hidden>
+        <h3 id="preview-heading">Import preview</h3>
+        <p id="preview-summary"></p>
+        <ul id="preview-errors" class="warnings" hidden></ul>
+        <div id="preview-rows"></div>
+        <div id="preview-overlaps" class="notice warning" hidden></div>
+        <div class="actions">
+          <label id="accept-overlap-label" class="check" hidden><input id="accept-overlap" type="checkbox"> I checked the possible overlaps. Import all new rows, including the flagged rows.</label>
+          <button id="commit-import" type="button" class="primary" hidden>Confirm import</button>
+        </div>
+      </section>
+      <details class="panel" open>
+        <summary>CSV format and examples</summary>
+        <p>Use UTF-8, comma separators, and a header. Rename columns if needed; order does not matter. Use plain decimals with a dot, and <code>YYYY-MM-DD</code> or an ISO datetime. Use one currency for the whole file.</p>
+        <pre>date,details,payment_type,amount,transaction_id
+2026-02-01,"Example Market, Store 2",Card,-23.45,example-1
+2026-02-02T09:20:00+00:00,Example Payroll,Credit,2400.00,example-2</pre>
+        <p>Or replace <code>amount</code> with <code>amount_in,amount_out</code>, using non-negative amounts and leaving the unused side blank or zero.</p>
+        <p>Also recognized: <code>datetime</code> or <code>transaction date</code>; <code>description</code> or <code>payment details</code>; <code>type</code>; <code>credit</code> and <code>debit</code>; <code>bank transaction id</code>. Spaces and underscores are interchangeable in headers. <code>payment_type</code> and <code>transaction_id</code> are optional; use the ID only if the bank guarantees it's stable.</p>
+        <p>If present, a <code>currency</code> or <code>currency code</code> column must match the selected currency on every row. Use up to ${maxImportRows.toLocaleString("en")} transactions or ${maxCsvBytes / 1024} KiB per file. No PDFs, bank sign-in or automatic imports.</p>
+      </details>
+    </section>
+    <section id="rules" aria-labelledby="rules-heading" hidden>
+      <div class="intro"><h2 id="rules-heading">Matching rules</h2><p>Rules are taught in the ledger. They match one account, one direction and the same bank details, ignoring case and whitespace. No model is trained or called.</p></div>
+      <p id="rules-status" class="notice" role="status"></p>
+      <div id="rules-rows" class="ledger-rows"></div>
+      <div id="rules-pages" class="actions pages"></div>
+    </section>
+    <dialog id="edit-dialog" aria-labelledby="edit-heading">
+      <form id="edit-form">
+        <div class="dialog-heading"><h2 id="edit-heading">Review transaction</h2><button id="cancel-edit" type="button">Close</button></div>
+        <p id="edit-status" class="notice" role="status"></p>
+        <fieldset id="edit-fields" hidden>
+          <div id="edit-original" class="original panel"></div>
+          <div class="controls">
+            <label>Transaction kind <select id="edit-kind"></select></label>
+            <label>Category <select id="edit-category"></select></label>
+            <label>Subcategory <select id="edit-subcategory"></select></label>
+            <label>Merchant <input id="edit-merchant" type="text" maxlength="${maxName}" autocomplete="off" placeholder="e.g. Example Market"></label>
+          </div>
+          <p class="muted">For a savings transfer, mark only the savings-account side as Savings and its counterpart as Transfer. For card repayments, mark both sides Transfer. Mark store credits as Refund and use the original spending category.</p>
+          <div class="rule-preview">
+            <h3>Teach or apply this match</h3>
+            <p id="edit-rule"></p>
+            <label class="check"><input id="save-rule" type="checkbox"> Save and enable this rule for future imports</label>
+            <p id="match-summary"></p>
+            <details id="match-details" hidden>
+              <summary id="match-heading">Choose past matches</summary>
+              <label class="check"><input id="backfill-all" type="checkbox"> Apply to all eligible past matches</label>
+              <div id="match-rows"></div>
+            </details>
+            <p id="edit-effect" class="notice" aria-live="polite"></p>
+          </div>
+          <button type="submit" class="primary">Approve and save</button>
+        </fieldset>
+      </form>
+    </dialog>
+    <footer>Private ledger · The page works locally. If you query Accounts in chat, results may be sent to the branch’s model provider.</footer>
+  </main>
+</body>
+</html>`;

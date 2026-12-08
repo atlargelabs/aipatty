@@ -13,6 +13,7 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { accountsApp } from "./apps/accounts/index.ts";
 import { appId, type ConnectedApp, type OpenApp } from "./apps/app.ts";
 import { gymApp } from "./apps/gym/index.ts";
 import { BranchDoc, ROOT_TITLE, thinkingLevels, validTitle, type BranchInfo, type SearchMatch } from "./branches.ts";
@@ -28,7 +29,7 @@ import { treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
 
 /** Reviewed modules only; not runtime configuration. */
-const connectedApps: readonly ConnectedApp[] = [gymApp];
+const connectedApps: readonly ConnectedApp[] = [gymApp, accountsApp];
 
 interface HostOptions {
   // Test fixtures and scripted Faux model. The server always uses the defaults.

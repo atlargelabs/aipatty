@@ -1,0 +1,58 @@
+export const $ = id => document.getElementById(id);
+export function node(tag, text, className) {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+export function button(text, action) {
+  const element = node("button", text);
+  element.type = "button";
+  element.addEventListener("click", action);
+  return element;
+}
+
+export function options(select, values, placeholder, preferred = select.value) {
+  select.replaceChildren(...(placeholder == null ? [] : [new Option(placeholder, "")]),
+    ...values.map(value => Array.isArray(value) ? new Option(value[1], value[0]) : new Option(value, value)));
+  if (Array.from(select.options).some(option => option.value === preferred)) select.value = preferred;
+}
+
+export function setStatus(id, text, error = false) {
+  const element = $(id);
+  element.textContent = text;
+  element.classList.toggle("error", error);
+}
+
+export async function api(path, query, method = "GET", body) {
+  const search = new URLSearchParams();
+  for (const [name, value] of Object.entries(query ?? {})) {
+    if (Array.isArray(value)) for (const item of value.length ? value : [""]) search.append(name, item);
+    else if (value !== "" && value != null) search.append(name, value);
+  }
+  const response = await fetch("/apps/accounts/api/" + path + (search.size ? "?" + search : ""), {
+    method, signal: AbortSignal.timeout(20_000),
+    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error ?? "Accounts request failed (" + response.status + ").");
+  return data;
+}
+
+const groupedInteger = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
+export function money(minor, currency, digits, code = true) {
+  const amount = BigInt(Math.abs(minor));
+  const divisor = 10n ** BigInt(digits[currency]);
+  return (minor < 0 ? "−" : "") + groupedInteger.format(amount / divisor) +
+    (divisor === 1n ? "" : "." + (amount % divisor).toString().padStart(digits[currency], "0")) + (code ? " " + currency : "");
+}
+
+export function signedMoney(row, digits) {
+  return (row.amountIn ? "+" : "") + money(row.amountIn - row.amountOut, row.currency, digits);
+}
+
+export function pairControls(taxonomy, category, subcategory, preferred = subcategory.value) {
+  options(subcategory, taxonomy[category.value] ?? [], "—", preferred);
+  subcategory.disabled = !category.value;
+}
