@@ -748,6 +748,11 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
   const absolute = base + managed;
   const missingId = "a".repeat(32);
   const missing = pagePath(missingId);
+  const app = "/apps/fixture42"; // No app with this ID is installed.
+  const rejectedAppPaths = [
+    "/apps/", "/apps/Fixture42", "/apps/fixture-42", "/apps/fixturé", "/app/fixture42", `${app}//`,
+    `${app}/api/status`, `${app}/style.css`, `${app}?x=1`, `${app}/#top`, "/apps/%66ixture42/", "/apps/../apps/fixture42/",
+  ];
   const source = [
     "## Heading", "", "A **strong** and *emphasized* `word`.", "Next line.", "",
     "> quoted", "", "- one", "- two", "", "1. first", "2. second", "", "```js", code, "```", "",
@@ -772,7 +777,14 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
     `[no slash](${managed.slice(0, -1)}) [uppercase](${pagePath(missingId.toUpperCase())}) [short](/pages/abc/)`,
     `[percent](/pages/%30${missingId.slice(1)}/) [backslash](/pages\\${page.id}/) [traversal](/pages/../pages/${page.id}/)`,
     `[other authority](//operator.example.invalid${managed}) [space](<${managed} >)`,
-    "[apps](/apps/gym/) [library](/pages) [library slash](/pages/) [asset](/pages/preview.js)", "",
+    "[library](/pages) [library slash](/pages/) [asset](/pages/preview.js)", "",
+    "[Accounts](/apps/accounts/)",
+    `[app root](${app}) [app slash](${app}/) [absolute app](${base}${app}) [absolute app slash](${base}${app}/)`,
+    "[external app](https://example.org/apps/fixture42/api/status)", "",
+    ...rejectedAppPaths.map(path => `[relative ${path}](${path}) [absolute ${path}](${base}${path})`),
+    `[relative entity](/apps/&#102;ixture42/) [absolute entity](${base}/apps/&#102;ixture42/)`,
+    `[escaped app](/apps\\/fixture42/) [alias app](http://localhost:${api.port}${app}) [serve app](${serve}${app})`,
+    `[protocol relative app](//127.0.0.1:${api.port}${app}/) [extra space](<${app}/ >)`, "",
     "| Default | Left | Middle | Right |",
     "| --- | :--- | :---: | ---: |",
     `| ${longCell} | **Name** | ready | 42 |`,
@@ -841,7 +853,11 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
         ["Open the interactive Gym Analytics mockup", managed, "_blank", "noopener noreferrer"],
         ["Not published", missing, "_blank", "noopener noreferrer"],
         ...["absolute", "angle", absolute, "reference"].map(label => [label, managed, "_blank", "noopener noreferrer"]),
-        ["external page", `https://example.org${managed}`, "_blank", "noopener noreferrer"]],
+        ["external page", `https://example.org${managed}`, "_blank", "noopener noreferrer"],
+        ["Accounts", "/apps/accounts/", "_blank", "noopener noreferrer"],
+        ["app root", app, "_blank", "noopener noreferrer"], ["app slash", `${app}/`, "_blank", "noopener noreferrer"],
+        ["absolute app", app, "_blank", "noopener noreferrer"], ["absolute app slash", `${app}/`, "_blank", "noopener noreferrer"],
+        ["external app", `https://example.org${app}/api/status`, "_blank", "noopener noreferrer"]],
       unsafe: false, raw: true, imagePlaceholder: true,
     });
   }
@@ -854,8 +870,10 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
       result.textContent, result.childElementCount];
   })()`), ['→ bash {"command":"echo **literal**"}', 0, "After the call", "**literal result**", 0]);
 
-  assert.ok(!requested.some(url => [managed, missing, pagesLibraryApi].includes(new URL(url).pathname)),
-    "Markdown links do not load pages or query the library");
+  assert.ok(!requested.some(url => {
+    const { pathname } = new URL(url);
+    return [managed, missing, pagesLibraryApi].includes(pathname) || pathname.startsWith("/apps/");
+  }), "Markdown links do not load pages or apps, or query the Pages library");
   assert.equal((await fetch(base + managed)).status, 200);
   assert.equal((await fetch(base + missing)).status, 404);
 
