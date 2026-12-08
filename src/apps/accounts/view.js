@@ -19,6 +19,10 @@ export function options(select, values, placeholder, preferred = select.value) {
   if (Array.from(select.options).some(option => option.value === preferred)) select.value = preferred;
 }
 
+export function accountCurrencies(accounts) {
+  return [...new Set(accounts.map(account => account.currency))].sort();
+}
+
 export function setStatus(id, text, error = false) {
   const element = $(id);
   element.textContent = text;

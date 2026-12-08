@@ -1881,6 +1881,9 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await tap("#ledger-form button");
   await hasText(".ledger-card:nth-child(1)", "Category: Household · Operator-approved");
   await hasText(".ledger-card:nth-child(2)", "Subcategory: Other · Automatic");
+  await set("ledger-to", "2026-01-04");
+  await tap("#ledger-form button");
+  await wait("document.querySelectorAll('.ledger-card').length === 1");
   await tap(".accounts-header a[href='#rules']");
   await hasText(".rule-card", "Active · Example checking · GBP · money out");
 
@@ -1892,6 +1895,7 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await hasText("#import-status", "Imported 2 transactions");
   await tap("#import-status a");
   await hasText("#ledger-status", "1 need review");
+  assert.deepEqual(await evaluate("['ledger-account','ledger-currency','ledger-to'].map(id => document.getElementById(id).value)"), ["Example checking", "GBP", ""]);
   await tap(".ledger-card button");
   await hasText("#edit-original", "Example pharmacy");
   await wait("!document.getElementById('edit-fields').hidden");
@@ -1930,6 +1934,9 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await noScroll();
   await browser.viewport(1280, 900);
   await noScroll();
+  await tap("#review-summary a");
+  await wait("location.hash === '#ledger'");
+  assert.deepEqual(await evaluate("['ledger-currency','ledger-account','ledger-from','ledger-to'].map(id => document.getElementById(id).value)"), ["GBP", "", "2026-01-04", "2026-01-07"]);
   assert.ok(requests.filter(url => /^https?:/.test(url)).every(url => url.startsWith(base + "/")), "Accounts needs only the existing private listener");
   assert.deepEqual(browser.errors, []);
 });

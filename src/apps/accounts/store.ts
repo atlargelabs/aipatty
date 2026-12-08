@@ -168,8 +168,8 @@ export function openAccountsStore(dir: string) {
     return atomic(() => {
       const { account, items, digest, accountKey, preview } = importPlan(input);
       if (!preview.token) throw new AccountsError("Fix the invalid or conflicting rows before importing.");
-      // A lost response can be retried safely after the batch has already committed.
-      if (preview.repeated) return { added: 0, skipped: preview.skips, repeated: true };
+      // A lost response can be retried after stable IDs or a batch digest cover every row.
+      if (!items.length) return { added: 0, skipped: preview.skips, repeated: true };
       if (input.token !== preview.token) throw new AccountsError("The import preview is no longer current. Preview the file again.");
       if (preview.overlaps && input.acceptOverlap !== true) {
         throw new AccountsError("Review the possible overlaps and explicitly confirm that you want to import all of them.");

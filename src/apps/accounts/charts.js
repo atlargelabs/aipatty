@@ -1,4 +1,4 @@
-import { $, api, button, money, node, options, pairControls, setStatus } from "./view.js";
+import { $, accountCurrencies, api, button, money, node, options, pairControls, setStatus } from "./view.js";
 
 const palette = ["#21745c", "#6846a5", "#a14f1c", "#21718a", "#964b70", "#4d641c", "#555f88", "#806126"];
 const dashes = ["none", "8 4", "2 4", "10 4 2 4"];
@@ -108,7 +108,7 @@ function temporalChart(data, price, period) {
   container.replaceChildren(svg, legend, detail);
 }
 
-export function setupCharts(initial) {
+export function setupCharts(initial, reviewInLedger) {
   let setup = initial, scope, category = "", subcategory = "", series;
   let trendScope = { period: "month", dimension: "category" };
   let summarySequence = 0, trendSequence = 0;
@@ -125,19 +125,20 @@ export function setupCharts(initial) {
     setup = next;
     $("no-accounts").hidden = !!setup.accounts.length;
     $("reports").hidden = !setup.accounts.length;
-    options(scopeCurrency, [...new Set(setup.accounts.map(account => account.currency))].sort(), null);
+    options(scopeCurrency, accountCurrencies(setup.accounts), null);
     accountOptions();
     if (setup.accounts.length && !scope) scope = { currency: scopeCurrency.value };
   }
   async function dashboard(focusPath = false) {
     if (!scope) return;
     const seq = ++summarySequence;
+    const filter = scope;
     setStatus("dashboard-status", "Refreshing overview…");
     try {
-      const { totals: total, blocks } = await api("dashboard", { ...scope, category, subcategory });
+      const { totals: total, blocks } = await api("dashboard", { ...filter, category, subcategory });
       if (seq !== summarySequence) return;
-      setStatus("dashboard-status", `${total.transactions} transactions · ${scope.currency}`);
-      const format = price(scope.currency);
+      setStatus("dashboard-status", `${total.transactions} transactions · ${filter.currency}`);
+      const format = price(filter.currency);
       const cards = [
         ["Income", format(total.income), "Rows explicitly classified as income"],
         ["Net spending", format(total.spending), `${format(total.expenses)} expenses − ${format(total.refunds)} refunds`],
@@ -152,7 +153,7 @@ export function setupCharts(initial) {
       const review = $("review-summary");
       const link = node("a", "Open review queue");
       link.href = "#ledger";
-      link.addEventListener("click", () => { $("ledger-queue").value = "review"; });
+      link.addEventListener("click", () => reviewInLedger(filter));
       review.replaceChildren(document.createTextNode(`${total.transfers} transfer / repayment rows excluded. ` +
         `${total.needsReview} rows need review. ` + (total.unallocatedCount ?
           `${total.unallocatedCount} expenses/refunds (${format(total.unallocatedSpending)} net) have no category and are not charted. ` : "")), link);

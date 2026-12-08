@@ -140,7 +140,8 @@ export function parseCsv(source: unknown, currency: Currency) {
       const descriptor = textField(fields[details], "Details", 1_000, true);
       if (!descriptor.trim()) throw new AccountsError("Details cannot be blank.");
       const paymentType = textField(fields[payment] ?? "", "Payment type", 80);
-      const sourceId = textField((fields[id] ?? "").trim(), "Transaction ID", 120) || null;
+      const rawId = textField(fields[id] ?? "", "Transaction ID", 120);
+      const sourceId = rawId.trim() ? rawId : null;
       const digits = currencies[currency];
       const amount = signed >= 0 ? minorUnits(fields[signed], digits, "Amount", true) : 0;
       const amountIn = signed >= 0 ? Math.max(amount, 0) : minorUnits(fields[incoming].trim() || "0", digits, "Amount in", false);

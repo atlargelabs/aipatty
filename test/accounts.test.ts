@@ -83,7 +83,10 @@ test("Accounts previews atomically; stable IDs and explicit no-ID overlaps prese
   const old = store.ledger({}).rows.find(row => row.sourceId === "bank-1")!;
   store.edit(old.id, { ...expense(), token: store.editPreview(old.id).token });
   const next = known + known.replace("bank-1", "bank-3");
-  assert.deepEqual(commit(store, input(next, "  EXAMPLE CURRENT  ")), { added: 1, skipped: 1, repeated: false });
+  const retry = input(next, "  EXAMPLE CURRENT  ");
+  const request = { ...retry, token: store.previewImport(retry).token };
+  assert.deepEqual(store.commitImport(request), { added: 1, skipped: 1, repeated: false });
+  assert.deepEqual(store.commitImport(request), { added: 0, skipped: 2, repeated: true }, "a retry with the original preview token is a no-op");
   assert.equal(store.editPreview(old.id).row.provenance, "approved");
   const conflict = input(one + next.replaceAll("-1.02", "-1.03"));
   assert.equal(store.previewImport(conflict).conflicts, 2);
@@ -93,6 +96,9 @@ test("Accounts previews atomically; stable IDs and explicit no-ID overlaps prese
   assert.equal(store.previewImport(input(next, "Example other", "USD")).additions, 2, "IDs are scoped to one account");
   assert.throws(() => store.previewImport(input(next, "Example current", "USD")), /already uses GBP/);
   assert.equal(store.ledger({}).rows.length, 7);
+  const differentIds = input(known + known.replace("bank-1", " bank-1"), "Example other");
+  assert.equal(commit(store, differentIds).added, 2);
+  assert.deepEqual(store.ledger({ account: "Example other" }).rows.map(row => row.sourceId).sort(), [" bank-1", "bank-1"]);
 });
 
 test("Accounts rules are exact, direction- and account-scoped; backfill and pause survive reopening", async t => {

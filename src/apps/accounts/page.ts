@@ -66,6 +66,7 @@ export const page = `<!doctype html>
       <div class="intro"><h2 id="ledger-heading">Ledger</h2><p>Review unassigned transactions, or correct any row. Original bank details stay unchanged.</p></div>
       <form id="ledger-form" class="controls panel">
         <label>Show <select id="ledger-queue"><option value="review">Needs review</option><option value="all">All transactions</option></select></label>
+        <label>Currency <select id="ledger-currency"></select></label>
         <label>Account <select id="ledger-account"></select></label>
         <label>From <input id="ledger-from" type="date"></label>
         <label>To <input id="ledger-to" type="date"></label>

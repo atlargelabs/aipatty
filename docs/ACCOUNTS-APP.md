@@ -36,7 +36,7 @@ date,details,payment_type,amount,transaction_id
 | `details` | `description`, `payment details`. Original text is kept, up to 1,000 characters. |
 | `payment_type` | Optional, alias `type`. Original payment type is stored separately from your classification. |
 | `amount` | Signed: negative is money out, positive is money in. Or instead use **both** `amount_in` and `amount_out` (`credit` and `debit`) with non-negative values, blank or zero on the unused side. Each row must move money in exactly one direction. |
-| `transaction_id` | Optional, alias `bank transaction id`. Use only an ID the bank keeps stable across statement exports, not a row number. |
+| `transaction_id` | Optional, alias `bank transaction id`. Use only an ID the bank keeps stable across statement exports, not a row number. Nonblank IDs retain their exact case and spacing. |
 | `currency` | Optional, alias `currency code`. If supplied, each row must match the selected account currency. Otherwise you must check that all amounts are in that currency yourself. |
 
 Use decimals with a dot and no grouping, exponent or currency symbol. The picker supports GBP, EUR, USD, CAD, AUD, NZD,

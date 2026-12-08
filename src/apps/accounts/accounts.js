@@ -1,5 +1,5 @@
 import { setupCharts } from "./charts.js";
-import { $, api, button, node, options, pairControls, setStatus, signedMoney } from "./view.js";
+import { $, accountCurrencies, api, button, node, options, pairControls, setStatus, signedMoney } from "./view.js";
 
 const panels = ["dashboard", "ledger", "import", "rules"];
 const provenance = { review: "Needs review", automatic: "Automatic", approved: "Operator-approved" };
@@ -11,10 +11,25 @@ if (/^[1-9]\d*$/u.test(branch ?? "") && Number.isSafeInteger(Number(branch))) $(
 
 function short(text, length = 145) { return text.length > length ? text.slice(0, length - 1) + "…" : text; }
 function amount(row) { return signedMoney(row, setup.currencies); }
+function ledgerAccountOptions() {
+  const currency = $("ledger-currency").value;
+  options($("ledger-account"), setup.accounts.filter(account => !currency || account.currency === currency).map(account => account.name), "All accounts");
+}
 function accountOptions() {
   $("known-accounts").replaceChildren(...setup.accounts.map(account => new Option(account.name, account.name)));
-  options($("ledger-account"), setup.accounts.map(account => account.name), "All accounts");
+  options($("ledger-currency"), accountCurrencies(setup.accounts), "All currencies");
+  ledgerAccountOptions();
   charts.update(setup);
+}
+
+function reviewInLedger({ currency = "", account = "", from = "", to = "" }) {
+  $("ledger-queue").value = "review";
+  $("ledger-currency").value = currency;
+  ledgerAccountOptions();
+  $("ledger-account").value = account;
+  $("ledger-from").value = from;
+  $("ledger-to").value = to;
+  ledgerOffset = 0;
 }
 
 function openPanel() {
@@ -84,8 +99,8 @@ async function ledger(offset = ledgerOffset) {
   const sequence = ++ledgerSequence;
   setStatus("ledger-status", "Refreshing ledger…");
   try {
-    const data = await api("ledger", { offset, queue: $("ledger-queue").value, account: $("ledger-account").value,
-      from: $("ledger-from").value, to: $("ledger-to").value });
+    const data = await api("ledger", { offset, queue: $("ledger-queue").value, currency: $("ledger-currency").value,
+      account: $("ledger-account").value, from: $("ledger-from").value, to: $("ledger-to").value });
     if (sequence !== ledgerSequence) return;
     // When an edit removes the last item from a review page, return to the first page of that queue.
     if (!data.rows.length && offset > 0) { void ledger(0); return; }
@@ -101,6 +116,7 @@ async function ledger(offset = ledgerOffset) {
   }
 }
 $("ledger-form").addEventListener("submit", event => { event.preventDefault(); void ledger(0); });
+$("ledger-currency").addEventListener("change", ledgerAccountOptions);
 
 // Keep the chosen file and statement preview in this tab only. Neither server endpoint saves the upload itself.
 let upload, previewSequence = 0;
@@ -174,7 +190,7 @@ $("import-form").addEventListener("submit", async event => {
     if (sequence !== previewSequence) return;
     const data = await api("import/preview", null, "POST", { ...selection, csv });
     if (sequence !== previewSequence) return;
-    if (data.token && data.additions) upload = { ...selection, csv, token: data.token };
+    if (data.token && data.additions) upload = { account: data.account, currency: data.currency, csv, token: data.token };
     setStatus("import-status", "");
     renderPreview(data);
   } catch (error) {
@@ -188,14 +204,10 @@ confirm.addEventListener("click", async () => {
   fields.disabled = confirm.disabled = acceptOverlap.disabled = true;
   setStatus("import-status", "Saving the statement…");
   try {
+    const { account, currency } = upload;
     const result = await api("import/commit", null, "POST", { ...upload, acceptOverlap: acceptOverlap.checked });
     resetImportPreview();
     importFile.value = "";
-    setStatus("import-status", `Imported ${result.added} transactions; ${result.skipped} already covered. `);
-    const link = node("a", "Open review queue"); link.href = "#ledger";
-    link.addEventListener("click", () => { $("ledger-queue").value = "review"; ledgerOffset = 0; });
-    $("import-status").append(link);
-    ledgerOffset = 0;
     try {
       setup = await api("setup");
       accountOptions();
@@ -203,6 +215,10 @@ confirm.addEventListener("click", async () => {
     } catch (error) {
       setStatus("notice", `Statement saved, but the account list could not refresh. Reload Accounts. ${error.message}`, true);
     }
+    setStatus("import-status", `Imported ${result.added} transactions; ${result.skipped} already covered. `);
+    const link = node("a", "Open review queue"); link.href = "#ledger";
+    link.addEventListener("click", () => reviewInLedger({ account, currency }));
+    $("import-status").append(link);
   } catch (error) {
     setStatus("import-status", error.message, true);
     confirm.disabled = !$("accept-overlap-label").hidden && !acceptOverlap.checked;
@@ -343,7 +359,7 @@ async function rules(offset = ruleOffset) {
 
 try {
   setup = await api("setup");
-  charts = setupCharts(setup);
+  charts = setupCharts(setup, reviewInLedger);
   options(importCurrency, Object.keys(setup.currencies), "Select currency");
   accountOptions();
   $("startup").hidden = true;
