@@ -32,7 +32,7 @@ date,details,payment_type,amount,transaction_id
 
 | Column | Accepted format or aliases |
 | --- | --- |
-| `date` | `datetime`, `transaction date`. Use `YYYY-MM-DD` or ISO datetime with a `T` (e.g. `2026-02-07T10:15`, `2026-02-07T10:15:30.010Z`, or explicit offset). Time, precision and any offset are kept as supplied. Date-only stays date-only; no DD/MM or MM/DD guessing or timezone conversion. Reports use the calendar date printed in the statement. |
+| `date` | `datetime`, `transaction date`. Use `YYYY-MM-DD` or ISO datetime with a `T` (e.g. `2026-02-07T10:15`, `2026-02-07T10:15:30.010Z`, or explicit offset). Time, precision and any offset are kept as supplied. Date-only stays date-only; no DD/MM or MM/DD guessing or timezone conversion. Reports use the day printed in the statement, and recent rows use printed time within each day (date-only rows follow timed rows). |
 | `details` | `description`, `payment details`. Original text is kept, up to 1,000 characters. |
 | `payment_type` | Optional, alias `type`. Original payment type is stored separately from your classification. |
 | `amount` | Signed: negative is money out, positive is money in. Or instead use **both** `amount_in` and `amount_out` (`credit` and `debit`) with non-negative values, blank or zero on the unused side. Each row must move money in exactly one direction. |

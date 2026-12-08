@@ -36,8 +36,10 @@ test("Accounts CSV preserves original data and date precision; parses exact curr
     '2024-03-01T23:22:15.10-05:00,  Cash detail  ,Credit,13.04,0,a-2,unused\r', "GBP");
   assert.deepEqual(errors, []);
   assert.deepEqual(rows, [
-    { line: 2, datetime: "2024-02-29", day: "2024-02-29", details: 'Store, "Main"\r\n  branch', paymentType: "Card", amountIn: 0, amountOut: 1230, sourceId: "a-1" },
-    { line: 4, datetime: "2024-03-01T23:22:15.10-05:00", day: "2024-03-01", details: "  Cash detail  ", paymentType: "Credit", amountIn: 1304, amountOut: 0, sourceId: "a-2" },
+    { line: 2, datetime: "2024-02-29", day: "2024-02-29", statementTime: null,
+      details: 'Store, "Main"\r\n  branch', paymentType: "Card", amountIn: 0, amountOut: 1230, sourceId: "a-1" },
+    { line: 4, datetime: "2024-03-01T23:22:15.10-05:00", day: "2024-03-01", statementTime: "232215100000000",
+      details: "  Cash detail  ", paymentType: "Credit", amountIn: 1304, amountOut: 0, sourceId: "a-2" },
   ]);
   const parsed = (value: string) => parseCsv(header + "2026-01-01,Example,Card," + value + ",", "JPY");
   assert.equal(parsed("-100").rows[0].amountOut, 100);
@@ -99,6 +101,14 @@ test("Accounts previews atomically; stable IDs and explicit no-ID overlaps prese
   const differentIds = input(known + known.replace("bank-1", " bank-1"), "Example other");
   assert.equal(commit(store, differentIds).added, 2);
   assert.deepEqual(store.ledger({ account: "Example other" }).rows.map(row => row.sourceId).sort(), [" bank-1", "bank-1"]);
+});
+
+test("Accounts recent rows sort by printed time without altering their original precision", async t => {
+  const store = await open(t);
+  const expected = ["2026-02-07T10:15:59.1+01:00", "2026-02-07T10:15:59.09Z", "2026-02-07T10:15:59Z", "2026-02-07T10:15Z", "2026-02-07"];
+  commit(store, input(expected.toReversed().map((date, i) => `${date},Fixture purchase,Debit,-1.01,x-${i}\n`).join("")));
+  assert.deepEqual(store.ledger({}).rows.map(row => row.datetime), expected);
+  assert.deepEqual(store.transactionSummaries({ currency: "GBP" }).transactions.map(row => row.datetime), expected);
 });
 
 test("Accounts rules are exact, direction- and account-scoped; backfill and pause survive reopening", async t => {

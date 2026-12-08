@@ -208,14 +208,17 @@ confirm.addEventListener("click", async () => {
     const result = await api("import/commit", null, "POST", { ...upload, acceptOverlap: acceptOverlap.checked });
     resetImportPreview();
     importFile.value = "";
+    const saved = `Imported ${result.added} transactions; ${result.skipped} already covered. `;
     try {
       setup = await api("setup");
       accountOptions();
       if (panel === "dashboard" || panel === "ledger") openPanel();
     } catch (error) {
+      setStatus("import-status", saved);
       setStatus("notice", `Statement saved, but the account list could not refresh. Reload Accounts. ${error.message}`, true);
+      return;
     }
-    setStatus("import-status", `Imported ${result.added} transactions; ${result.skipped} already covered. `);
+    setStatus("import-status", saved);
     const link = node("a", "Open review queue"); link.href = "#ledger";
     link.addEventListener("click", () => reviewInLedger({ account, currency }));
     $("import-status").append(link);

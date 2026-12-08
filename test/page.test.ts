@@ -1937,6 +1937,20 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await tap("#review-summary a");
   await wait("location.hash === '#ledger'");
   assert.deepEqual(await evaluate("['ledger-currency','ledger-account','ledger-from','ledger-to'].map(id => document.getElementById(id).value)"), ["GBP", "", "2026-01-04", "2026-01-07"]);
+
+  await tap(".accounts-header a[href='#import']");
+  await set("import-account", "Example second account");
+  await upload(header + "2026-01-08,Example cafe,Card,-2.20,c1\r\n");
+  await evaluate(`{
+    const fetchActual = window.fetch.bind(window);
+    window.fetch = (url, ...args) => url === '/apps/accounts/api/setup'
+      ? Promise.resolve(new Response('{"error":"Synthetic refresh failure"}', { status: 503 }))
+      : fetchActual(url, ...args);
+  }`);
+  await tap("#commit-import");
+  await hasText("#import-status", "Imported 1 transactions");
+  await hasText("#notice", "Reload Accounts");
+  assert.equal(await evaluate("document.querySelector('#import-status a') === null"), true, "a failed refresh does not offer an incorrectly scoped review link");
   assert.ok(requests.filter(url => /^https?:/.test(url)).every(url => url.startsWith(base + "/")), "Accounts needs only the existing private listener");
   assert.deepEqual(browser.errors, []);
 });

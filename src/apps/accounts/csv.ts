@@ -20,7 +20,7 @@ export type Original = {
   datetime: string; day: string; paymentType: string; details: string;
   amountIn: number; amountOut: number; sourceId: string | null;
 };
-export type StatementRow = Original & { line: number };
+export type StatementRow = Original & { line: number; statementTime: string | null };
 
 /** RFC-style comma, quote and newline handling, preserving newlines inside quoted fields. */
 function* records(source: string) {
@@ -76,11 +76,14 @@ function* records(source: string) {
 
 function datetimeOf(input: string) {
   const text = input.trim();
-  const iso = /^([1-9]\d{3}-\d{2}-\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)?)?$/u.exec(text);
-  if (!iso || !validDay(iso[1]) || /[+-]14:(?!00$)/u.test(text)) {
+  const iso = /^(?<day>[1-9]\d{3}-\d{2}-\d{2})(?:T(?<hour>[01]\d|2[0-3]):(?<minute>[0-5]\d)(?::(?<second>[0-5]\d)(?:\.(?<fraction>\d{1,9}))?)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)?)?$/u.exec(text)?.groups;
+  if (!iso || !validDay(iso.day) || /[+-]14:(?!00$)/u.test(text)) {
     throw new AccountsError("Date must be YYYY-MM-DD or an ISO datetime such as 2026-02-07T10:15:00+00:00.");
   }
-  return { datetime: text, day: iso[1] };
+  // Fixed-width local time for sorting only. Keep the original datetime and leave date-only times unknown.
+  const { day, hour, minute, second = "00", fraction = "" } = iso;
+  const statementTime = hour === undefined ? null : hour + minute + second + fraction.padEnd(9, "0");
+  return { datetime: text, day, statementTime };
 }
 
 function minorUnits(input: string, digits: number, label: string, signed: boolean) {

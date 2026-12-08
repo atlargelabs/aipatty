@@ -11,13 +11,13 @@ const schema = `
   ) STRICT;
   CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
-    datetime TEXT NOT NULL, day TEXT NOT NULL, details TEXT NOT NULL, payment_type TEXT NOT NULL,
+    datetime TEXT NOT NULL, day TEXT NOT NULL, statement_time TEXT, details TEXT NOT NULL, payment_type TEXT NOT NULL,
     descriptor_key TEXT NOT NULL, source_id TEXT, amount_in INTEGER NOT NULL, amount_out INTEGER NOT NULL,
     kind TEXT NOT NULL, category TEXT, subcategory TEXT, merchant TEXT,
     provenance TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
     UNIQUE (account_id, source_id)
   ) STRICT;
-  CREATE INDEX IF NOT EXISTS transactions_day ON transactions(day DESC, datetime DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS transactions_day ON transactions(day DESC, statement_time DESC, id DESC);
   CREATE INDEX IF NOT EXISTS transactions_match ON transactions(account_id, descriptor_key, (amount_in > 0));
   CREATE INDEX IF NOT EXISTS transactions_overlap ON transactions(account_id, day, descriptor_key, amount_in, amount_out);
   CREATE TABLE IF NOT EXISTS batches (
@@ -38,7 +38,7 @@ const ledgerColumns = `t.id, t.account_id AS accountId, a.name AS account, a.cur
   t.amount_in AS amountIn, t.amount_out AS amountOut, t.kind, t.category, t.subcategory, t.merchant,
   t.provenance, t.revision, ${needsReviewSQL} AS needsReview`;
 const accountsJoin = `FROM transactions t JOIN accounts a ON a.id = t.account_id`;
-const recentFirst = `ORDER BY t.day DESC, t.datetime DESC, t.id DESC`;
+const recentFirst = `ORDER BY t.day DESC, t.statement_time DESC, t.id DESC`;
 const matchWhere = `account_id = ? AND descriptor_key = ? AND (amount_in > 0) = ?`;
 export const ledgerPageSize = 40;
 export const matchLimit = 25;
@@ -152,7 +152,7 @@ export function openAccountsStore(dir: string) {
     }
     const token = errors.length ? null : hash([accountKey, selectedCurrency, digest, skips,
       items.map(({ row, overlap, rule }) => [row.line, overlap, rule])]);
-    const summarize = ({ row, overlap, rule }: ImportItem) => ({ ...row, overlap,
+    const summarize = ({ row: { statementTime: _time, ...row }, overlap, rule }: ImportItem) => ({ ...row, overlap,
       classification: rule ? { kind: rule.kind, category: rule.category, subcategory: rule.subcategory, merchant: rule.merchant } : null });
     const flagged = items.filter(item => item.overlap);
     return { account, items, digest, accountKey, preview: {
@@ -176,11 +176,11 @@ export function openAccountsStore(dir: string) {
       }
       const accountId = account?.id ?? db.prepare("INSERT INTO accounts(name, name_key, currency) VALUES (?, ?, ?)")
         .run(preview.account, accountKey, preview.currency).lastInsertRowid;
-      const insert = db.prepare(`INSERT INTO transactions (account_id, datetime, day, details, payment_type, source_id,
+      const insert = db.prepare(`INSERT INTO transactions (account_id, datetime, day, statement_time, details, payment_type, source_id,
         amount_in, amount_out, descriptor_key, kind, category, subcategory, merchant, provenance)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const { row, rule } of items) {
-        insert.run(accountId, row.datetime, row.day, row.details, row.paymentType, row.sourceId, row.amountIn, row.amountOut,
+        insert.run(accountId, row.datetime, row.day, row.statementTime, row.details, row.paymentType, row.sourceId, row.amountIn, row.amountOut,
           key(row.details), ...fieldsValues(rule ?? unassigned), rule ? "automatic" : "review");
       }
       // All-ID files are already idempotent without batch state. Store a digest only if a row has no stable ID.
