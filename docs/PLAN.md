@@ -193,8 +193,12 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   transcript is drawn by [the card pipeline](WEB-CARDS.md), an ordered list of pure steps that later features add to.
   A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math.
   Markdown can link to external HTTP(S) URLs and canonical `/pages/<id>/` paths without embedding them.
-  Live previews and tool output stay plain text, except when a connected app's step asks for Markdown.
-  Successful `publish_page` results use a dedicated sandboxed preview, not an app-provided card format.
+  Absolute managed Pages URLs on the exact browser origin render as the same relative links.
+  Live text, tool output and notices stay plain text, except when a connected app's step asks for Markdown
+  on its own tool cards. Successful `publish_page` results use a dedicated sandboxed preview. For codemode,
+  the host saves validated receipts from successful direct child calls on the settled outer result, even if the
+  script subsequently reports an error. Printed links, app formats and script returns do not create previews.
+  No backfill for older scripts or recovery for interrupted scripts that never produced final call details.
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
   must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match.
