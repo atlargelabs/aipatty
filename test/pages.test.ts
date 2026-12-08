@@ -10,6 +10,7 @@ import { openHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, pagesPreviewScript, publishedPagesField, publishPageTool, type PageDetails, type PageSection } from "../src/pages/shared.ts";
 import { maxHtmlBytes } from "../src/pages/store.ts";
 import { messageText, type ConversationPage } from "../src/protocol.ts";
+import { brandStylePath } from "../src/web/brand.ts";
 import { fauxPages } from "./fixtures/pages.ts";
 import { fauxConfig, fixture } from "./helpers.ts";
 
@@ -39,9 +40,15 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   const edit = (body: object, method = "POST", headers?: Record<string, string>) => request(pagesLibraryApi, {
     method, body: JSON.stringify(body), headers: { "Content-Type": "application/json", ...headers },
   });
-  const raw = (path: string, headers?: Record<string, string>) => new Promise<number | undefined>((resolve, reject) => {
-    get({ host: "127.0.0.1", port: api.port, path, headers }, res => { res.resume(); resolve(res.statusCode); }).on("error", reject);
+  const raw = (path: string, headers?: Record<string, string>) => new Promise<{ status?: number; csp?: string }>((resolve, reject) => {
+    get({ host: "127.0.0.1", port: api.port, path, headers }, res => {
+      res.resume();
+      resolve({ status: res.statusCode, csp: res.headers["content-security-policy"] as string | undefined });
+    }).on("error", reject);
   });
+  const fontPaths = ["/web/fonts/SourceCodePro-Regular.ttf", "/web/fonts/SourceCodePro-Semibold.ttf"];
+  const stylePolicy = (origin: string) => `style-src 'unsafe-inline' ${origin}${brandStylePath}`;
+  const fontPolicy = (origin: string) => `font-src ${fontPaths.map(path => origin + path).join(" ")}`;
 
   assert.ok((await stat(join(dir, "pages.sqlite"))).isFile());
   assert.deepEqual(await sections(), [{ id: 1, name: "Unsorted", pages: [] }]);
@@ -50,13 +57,20 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   assert.match(chat.headers.get("content-security-policy")!, /frame-src 'self'/);
   assert.equal((await request(pagesPath)).status, 200);
   assert.equal((await request(pagesPreviewScript)).status, 200);
-  for (const weight of ["Regular", "Semibold"]) {
-    const font = await request(`/web/fonts/SourceCodePro-${weight}.ttf`);
+  for (const path of fontPaths) {
+    const font = await request(path, { headers: { Origin: "null" } });
     assert.equal(font.status, 200);
     assert.equal(font.headers.get("content-type"), "font/ttf");
     assert.equal(font.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(font.headers.get("access-control-allow-origin"), "null");
+    assert.equal(font.headers.get("access-control-allow-credentials"), null);
     assert.equal(new DataView(await font.arrayBuffer()).getUint32(0), 0x00010000);
   }
+  const font = fontPaths[0];
+  assert.equal((await raw(font, { Host: "other.example.ts.net:8443", Origin: "null" })).status, 403);
+  assert.equal((await raw("/web/./fonts/SourceCodePro-Regular.ttf", { Origin: "null" })).status, 403);
+  assert.equal((await request(font, { headers: { Origin: "https://elsewhere.example" } })).status, 403);
+  assert.equal((await request(font, { method: "OPTIONS", headers: { Origin: "null" } })).status, 403);
   assert.equal((await request("/web/fonts/SourceCodePro-LICENSE.txt")).status, 404);
   const independent = String((await host.newBranch("Independent branch")).id);
   assert.deepEqual(await host.branchApps((await host.conversation(independent))!), []);
@@ -72,7 +86,7 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
     const path = pagePath(page.id);
     const response = await request(path);
     assert.equal(response.status, 200);
-    assert.equal(await response.text(), html);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(html));
     assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");
@@ -81,10 +95,11 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
     const csp = response.headers.get("content-security-policy")!;
     assert.equal(csp.split("; ")[0], page.mode === "interactive" ? "sandbox allow-scripts" : "sandbox");
     assert.equal(csp.includes("script-src 'unsafe-inline'"), page.mode === "interactive");
-    for (const restriction of ["default-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'self'"]) {
-      assert.ok(csp.includes(restriction));
+    for (const restriction of ["default-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'self'",
+      stylePolicy(base()), fontPolicy(base())]) {
+      assert.ok(csp.split("; ").includes(restriction));
     }
-    assert.doesNotMatch(csp, /allow-same-origin|allow-forms|allow-popups|allow-top-navigation|font-src/);
+    assert.doesNotMatch(csp, /allow-same-origin|allow-forms|allow-popups|allow-top-navigation/);
     assert.equal((await request(path, { method: "HEAD" })).headers.get("content-length"), String(Buffer.byteLength(html)));
     assert.equal((await request(path, { method: "POST" })).status, 405);
   };
@@ -110,13 +125,20 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
     assert.match(response.headers.get("content-security-policy")!, /frame-ancestors 'none'; font-src 'self'/);
     assert.doesNotMatch(response.headers.get("content-security-policy")!, /frame-src/);
   }
-  assert.equal(await raw(pagePath(first.page.id), { Host: "mini.example.ts.net:8443", Origin: "https://mini.example.ts.net:8443" }), 200);
-  assert.equal(await raw(pagesPath, { Host: "other.example.ts.net:8443" }), 403);
-  for (const path of [pagesPath, pagesLibraryApi, pagePath(first.page.id)]) {
-    assert.equal((await request(path, { headers: { Origin: "null" } })).status, 403);
+  const serveOrigin = "https://mini.example.ts.net:8443";
+  const serve = await raw(pagePath(first.page.id), { Host: new URL(serveOrigin).host, Origin: serveOrigin, "X-Forwarded-Host": "other.example" });
+  assert.equal(serve.status, 200);
+  assert.ok(serve.csp?.split("; ").includes(stylePolicy(serveOrigin)));
+  assert.ok(serve.csp?.split("; ").includes(fontPolicy(serveOrigin)));
+  assert.equal((await raw(pagesPath, { Host: "other.example.ts.net:8443" })).status, 403);
+  for (const path of [brandStylePath, "/app.css", "/api/branches", "/apps/gym/", pagesPath, pagesLibraryApi, pagePath(first.page.id)]) {
+    const response = await request(path);
+    assert.equal(response.headers.get("access-control-allow-origin"), null, path);
+    assert.equal(response.headers.get("access-control-allow-credentials"), null, path);
+    assert.equal((await request(path, { headers: { Origin: "null" } })).status, 403, path);
   }
   for (const path of ["/pages/ai-patty-usage", "/pages/%2e%2e/health", "/pages/%2Fetc%2Fhosts/", "/pages/a/../library.json"]) {
-    assert.equal(await raw(path), 404);
+    assert.equal((await raw(path)).status, 404);
   }
   assert.equal((await edit({ id: "../aipatty.sqlite" }, "DELETE")).status, 400);
   assert.equal((await edit({ id: first.page.id }, "DELETE", { Origin: "null" })).status, 403);
@@ -173,6 +195,22 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
     message.role === "toolResult" && message.toolName === publishPageTool && messageText(message) === first.text);
   assert.ok(original?.role === "toolResult", "editing and deleting leave the original result text unchanged");
   assert.deepEqual(original.details, first.page);
+});
+
+test("the conversation model sees the brand default and reviewed PR handoff instructions", async t => {
+  const faux = fauxPages();
+  const host = await openHost(fauxConfig(await fixture(t)), { models: faux.models });
+  t.after(() => host.close());
+  const { tools } = await faux.turn(host, "root");
+  const publish = tools.find(tool => tool.name === publishPageTool)?.description ?? "";
+  assert.ok(publish.includes(`<link rel="stylesheet" href="${brandStylePath}">`));
+  assert.match(publish, /all generated pages, static or interactive, unless the user requests another theme/);
+  assert.match(publish, /\.masthead.*Chalk.*Source Code Pro.*same-tab.*Open full page/);
+  const pi = tools.find(tool => tool.name === "pi")?.description ?? "";
+  assert.match(pi, /clean review of its exact head, publish a branded static summary with `publish_page` unless Steve requests otherwise/);
+  assert.match(pi, /follow pagination.*actual diff.*every changed file with its additions\/deletions/);
+  assert.ok(pi.includes("https://github.com/<owner>/<repo>/pull/<n>/files#diff-<sha256 of filename>"));
+  assert.match(pi, /without waiting for CI.*Return both the PR and summary links.*publishing is unavailable or fails, say so and still return the PR/);
 });
 
 test("codemode stores successful Pages receipts in the transcript across a host restart", { timeout: 30_000 }, async t => {

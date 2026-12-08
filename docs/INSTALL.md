@@ -284,6 +284,12 @@ If the database cannot be opened, chat still runs; check server output for the P
 canonical relative `/pages/<id>/` link in Markdown so it works from either the SSH-forwarded or tailnet chat URL.
 Full managed Pages URLs in saved Markdown must match the browser's current origin.
 
+Generated Pages can link `/web/brand.css` and use its packaged Source Code Pro fonts, with no setup or external
+font service. Both the inline preview and **Open full page** allow those exact asset URLs at the validated
+loopback or Serve origin. Only the two font GETs accept `Origin: null` and return a CORS header; there is no
+credentialed CORS or change to chat, the library API, or published HTML access. No migration or restyling of
+stored HTML is done. Use **Open full page** before following GitHub diff links, which do not work in an iframe.
+
 `pages.sqlite` stays outside the release and survives ordinary restarts and upgrades. The upgrade backup does
 **not** include it. To back it up, stop the server and copy the file to a private location after the process
 exits. The library holds up to 128 pages of at most 256 KiB each and 32 sections including Unsorted. Editing a
@@ -412,7 +418,9 @@ account's SSH keys and configuration, Git configuration, and `gh` login and sett
 
 1. Ask for a small change: `node src/cli.ts send "Use the pi tool to ..."`.
 2. The answer names an issue and a PR, the PR's head commit, and says `Review: reviewed`. Check that CI passed on
-   that commit and that an actual `crmanager` Pi review ran.
+   that commit and that an actual `crmanager` Pi review ran. Unless you opted out, the parent assistant's `pi`
+   tool instructions also call for a branded static Page in the chat handoff. Open it and check that file counts,
+   reasons, and same-tab diff links match that head. No setting or change to the managed Pi run is needed.
 3. Steve merges the PR.
 4. Deploy with [`/upgrade`](#upgrade). From a release that predates the command, deploy by hand once: make a
    release of the new committed `main` as in "First release", without changing the current

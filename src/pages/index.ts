@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
 import { HttpError, jsonBody, pageHeaders, requireMethod, sendJson } from "../http.ts";
-import { brandHeaders } from "../web/brand.ts";
+import { brandFontPaths, brandHeaders, brandStylePath } from "../web/brand.ts";
 import { libraryCss, libraryHtml, libraryScriptPath, libraryStylePath } from "./library.ts";
 import { maxPageTitle, pageIdPattern, pagePath, pagePathPattern, pagesLibraryApi, pagesPath, pagesPreviewScript, publishedPagesField, publishPageTool, readPageDetails, type PageDetails } from "./shared.ts";
 import { maxHtmlBytes, openPagesStore } from "./store.ts";
@@ -50,11 +50,12 @@ export function isPagesPath(path: string): boolean {
   return path === pagesPath || path.startsWith(`${pagesPath}/`);
 }
 
-function pageCsp(interactive: boolean): string {
+function pageCsp(interactive: boolean, origin: string): string {
   return [
     interactive ? "sandbox allow-scripts" : "sandbox",
     "default-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'self'",
-    "style-src 'unsafe-inline'", "img-src data: https: http:",
+    `style-src 'unsafe-inline' ${origin}${brandStylePath}`,
+    `font-src ${brandFontPaths.map(path => origin + path).join(" ")}`, "img-src data: https: http:",
     ...(interactive ? ["script-src 'unsafe-inline'", "connect-src https: http: wss: ws:"] : []),
   ].join("; ");
 }
@@ -93,7 +94,12 @@ function openPagesAt(path: string) {
       description: "Publish or update a standalone HTML page and return its link and chat preview. Omit pageId to create a new page "
         + "with title and html. Supply pageId and at least one of title or html to update the same URL, keeping any omitted field. "
         + "Share the returned /pages/<page-id>/ path as a Markdown link, not in backticks. Static previews load automatically; interactive previews require Run inline. "
-        + "Prefer static HTML. Pages are sandboxed; external data is requested by the user's browser, not by aipatty. Do not bundle credentials.",
+        + "Prefer static HTML. Default to the aipatty brand for all generated pages, static or interactive, unless the user requests another theme. "
+        + `Add <link rel=\"stylesheet\" href=\"${brandStylePath}\"> (no crossorigin). Use .masthead for Pine with Phosphor links, `
+        + "the default Chalk reading surface and local Source Code Pro (400/600), and .product-name for the lowercase aipatty wordmark if shown (no byline lockup). "
+        + "Use Sage, Cyan or Violet tokens sparingly for meaning and keep links recognizable and high contrast. Add page-specific layout without replacing the base styling; preserve user-supplied custom HTML. "
+        + "Use same-tab links (no target=_blank). For destinations such as GitHub that block framing, tell the reader to use Open full page first. "
+        + "Pages are sandboxed; external data is requested by the user's browser, not by aipatty. Do not bundle credentials.",
       parameters,
       replay: "unsafe", // An interrupted call may already have created its page.
       prepareArguments(args) {
@@ -116,7 +122,7 @@ function openPagesAt(path: string) {
   return {
     extension, close: store.close,
     // The listener has already validated Host and Origin. This subrouter never opens a path from the request.
-    async handle(req: IncomingMessage, res: ServerResponse, pathname: string) {
+    async handle(req: IncomingMessage, res: ServerResponse, pathname: string, origin: string) {
       for (const [key, value] of Object.entries(pageHeaders)) res.setHeader(key, value);
       res.setHeader("Cache-Control", "no-store");
       const asset = assets.get(pathname);
@@ -143,7 +149,7 @@ function openPagesAt(path: string) {
         if (!page) throw new HttpError(404, "Page no longer available.");
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
-          "Content-Security-Policy": pageCsp(page.mode === "interactive"),
+          "Content-Security-Policy": pageCsp(page.mode === "interactive", origin),
           "Content-Length": page.html.byteLength,
         });
         res.end(req.method === "HEAD" ? undefined : page.html);
