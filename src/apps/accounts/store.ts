@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { errorLimit, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
+import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
 import { AccountsError, categoryPair, classification, currency, key, maxLedger, name, needsReviewSQL, unassigned,
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
 
@@ -50,10 +50,25 @@ export type LedgerRow = Original & Fields & { id: number; accountId: number; acc
   provenance: Provenance; revision: number; needsReview: number };
 export type ReportRow = Fields & Pick<LedgerRow, "day" | "amountIn" | "amountOut" | "needsReview">;
 type Rule = Fields & { id: number; paused: number; exampleId: number };
-type ImportItem = { row: StatementRow; overlap: boolean; rule: Rule | undefined };
+type ImportItem = { row: StatementRow; overlap: boolean; ledgerMatch: number | undefined; rule: Rule | undefined };
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const fieldsValues = ({ kind, category, subcategory, merchant }: Fields) => [kind, category, subcategory, merchant];
+const decisions = (items: ImportItem[], batch: boolean) => items.map(({ row, overlap, ledgerMatch, rule }) =>
+  batch ? [row.line, overlap, rule, ledgerMatch] : [row.line, overlap, rule]);
+function summarizeImport({ row: { statementTime: _time, ...row }, overlap, rule }: ImportItem) {
+  return { ...row, overlap, classification: rule ? { kind: rule.kind, category: rule.category, subcategory: rule.subcategory, merchant: rule.merchant } : null };
+}
+
+function batchFiles(raw: unknown) {
+  if (!Array.isArray(raw) || !raw.length || raw.length > maxBatchFiles || !raw.every(file => typeof file === "string")) {
+    throw new AccountsError(`Supply 1 to ${maxBatchFiles} files as CSV text.`);
+  }
+  if (raw.reduce((bytes, file) => bytes + Buffer.byteLength(file), 0) > maxBatchCsvBytes) {
+    throw new AccountsError(`Use at most ${maxBatchCsvBytes / 1024 / 1024} MiB of CSV text per batch, including CSV text extracted from PDFs.`);
+  }
+  return raw as string[];
+}
 
 function offsetOf(raw: unknown) {
   if (raw == null || raw === "") return 0;
@@ -121,79 +136,136 @@ export function openAccountsStore(dir: string) {
     return { selectedCurrency, label, accountKey, account };
   }
 
-  function importPlan(input: Record<string, unknown>) {
+  const digestLookup = db.prepare("SELECT 1 FROM batches WHERE account_id = ? AND digest = ?");
+  const sourceLookup = db.prepare(`SELECT datetime, details, payment_type AS paymentType, source_id AS sourceId,
+    amount_in AS amountIn, amount_out AS amountOut FROM transactions WHERE account_id = ? AND source_id = ?`);
+  const possibleOverlap = db.prepare(`SELECT id FROM transactions WHERE account_id = ? AND day = ? AND descriptor_key = ?
+    AND amount_in = ? AND amount_out = ? AND (? IS NULL OR source_id IS NULL) ORDER BY id DESC LIMIT 1`);
+  const overlapKey = ({ day, amountIn, amountOut }: StatementRow, descriptor: string) => JSON.stringify([day, descriptor, amountIn, amountOut]);
+
+  function importPlan(input: Record<string, unknown>, batch: boolean) {
     const { selectedCurrency, label, accountKey, account } = checkImportAccount(input.account, input.currency);
-    const parsed = parseCsv(input.csv, selectedCurrency);
-    const { rows, errors, invalid, rowCount } = parsed;
-    const digest = hash(rows.map(original));
-    const repeated = !invalid && !!account && !!db.prepare("SELECT 1 FROM batches WHERE account_id = ? AND digest = ?").get(account.id, digest);
-    const sourceLookup = db.prepare(`SELECT datetime, details, payment_type AS paymentType, source_id AS sourceId,
-      amount_in AS amountIn, amount_out AS amountOut FROM transactions WHERE account_id = ? AND source_id = ?`);
-    const possibleOverlap = db.prepare(`SELECT 1 FROM transactions WHERE account_id = ? AND day = ? AND descriptor_key = ?
-      AND amount_in = ? AND amount_out = ? AND (? IS NULL OR source_id IS NULL) LIMIT 1`);
-    const seen = new Map<string, Original>();
-    const items: ImportItem[] = [];
-    let conflicts = 0;
-    let skips = repeated ? rows.length : 0;
-    for (const row of repeated ? [] : rows) {
-      const { sourceId } = row;
-      const descriptor = key(row.details);
-      if (sourceId) {
-        const existing = seen.get(sourceId) ?? (account && sourceLookup.get(account.id, sourceId) as Original | undefined);
-        if (existing) {
-          if (hash(original(row)) === hash(original(existing))) skips++;
-          else {
-            conflicts++;
-            if (errors.length < errorLimit) errors.push(`Line ${row.line}: Transaction ID has different original fields in this account or file. Check the export and correct it before importing.`);
-          }
-          continue;
-        }
-        seen.set(sourceId, row);
+    const files: unknown[] = batch ? batchFiles(input.files) : [input.csv];
+    let size = Number(db.prepare("SELECT count(*) AS count FROM transactions").get()!.count);
+    // Simulate only earlier valid files; no SQLite writes and no same-file overlap checks.
+    const digests = new Set<string>();
+    const ids = new Map<string, Original>();
+    const candidates = new Map<string, boolean>(); // overlap key -> any earlier row without a stable ID
+    const ledgerMatches = new Map<string, number | undefined>();
+    function matchInLedger(row: StatementRow, descriptor: string, candidate: string) {
+      if (!account) return;
+      // Bind the newest ledger match even when the row was also flagged against an earlier file.
+      const lookup = (row.sourceId === null ? "any" : "no-id") + candidate;
+      if (!ledgerMatches.has(lookup)) ledgerMatches.set(lookup,
+        possibleOverlap.get(account.id, row.day, descriptor, row.amountIn, row.amountOut, row.sourceId)?.id as number | undefined);
+      return ledgerMatches.get(lookup);
+    }
+    function parse(csv: unknown) {
+      try { return parseCsv(csv, selectedCurrency); }
+      catch (error) {
+        if (!batch || !(error instanceof AccountsError)) throw error;
+        return { rows: [], rowCount: 0, invalid: 0, errors: [error.message] };
       }
-      const overlap = !!account && !!possibleOverlap.get(account.id, row.day, descriptor, row.amountIn, row.amountOut, sourceId);
-      const match = account && findRule.get(account.id, descriptor, Number(!!row.amountIn)) as Rule | undefined;
-      items.push({ row, overlap, rule: match?.paused === 0 ? match : undefined });
     }
-    if (items.length) {
-      const size = Number(db.prepare("SELECT count(*) AS count FROM transactions").get()!.count);
-      if (size + items.length > maxLedger) throw new AccountsError(`The ledger can hold at most ${maxLedger} transactions.`);
-    }
-    const token = errors.length ? null : hash([accountKey, selectedCurrency, digest, skips,
-      items.map(({ row, overlap, rule }) => [row.line, overlap, rule])]);
-    const summarize = ({ row: { statementTime: _time, ...row }, overlap, rule }: ImportItem) => ({ ...row, overlap,
-      classification: rule ? { kind: rule.kind, category: rule.category, subcategory: rule.subcategory, merchant: rule.merchant } : null });
-    const flagged = items.filter(item => item.overlap);
-    return { account, items, digest, accountKey, preview: {
-      account: account?.name ?? label, currency: selectedCurrency, rowCount, repeated, errors, invalid, conflicts, skips,
-      additions: items.length, overlaps: flagged.length, automatic: items.filter(item => item.rule).length, token,
-      sample: items.slice(0, importSampleLimit).map(summarize), flagged: flagged.slice(0, importSampleLimit).map(summarize),
-    } };
+    const plans = files.map(csv => {
+      const { rows, errors, invalid, rowCount } = parse(csv);
+      const digest = hash(rows.map(original));
+      const repeated = !errors.length && (digests.has(digest) || !!account && !!digestLookup.get(account.id, digest));
+      const seen = new Map<string, Original>();
+      const items: ImportItem[] = [];
+      const skippedIds: number[] = [];
+      let conflicts = 0;
+      for (const row of repeated ? [] : rows) {
+        const { sourceId } = row;
+        const descriptor = key(row.details);
+        if (sourceId) {
+          const existing = seen.get(sourceId) ?? ids.get(sourceId) ?? (account && sourceLookup.get(account.id, sourceId) as Original | undefined);
+          if (existing) {
+            if (hash(original(row)) === hash(original(existing))) skippedIds.push(row.line);
+            else {
+              conflicts++;
+              if (errors.length < errorLimit) errors.push(`Line ${row.line}: Transaction ID has different original fields in this account or selection. Check the export and correct it before importing.`);
+            }
+            continue;
+          }
+          seen.set(sourceId, row);
+        }
+        const candidate = overlapKey(row, descriptor);
+        const prior = candidates.get(candidate);
+        const ledgerMatch = matchInLedger(row, descriptor, candidate);
+        const overlap = ledgerMatch !== undefined || (sourceId === null ? prior !== undefined : prior === true);
+        const match = account && findRule.get(account.id, descriptor, Number(!!row.amountIn)) as Rule | undefined;
+        items.push({ row, overlap, ledgerMatch, rule: match?.paused === 0 ? match : undefined });
+      }
+      if (items.length && size + items.length > maxLedger) {
+        const message = `The ledger can hold at most ${maxLedger} transactions.`;
+        if (!batch) throw new AccountsError(message);
+        errors.push(message);
+      }
+      // All-ID files are already idempotent without a stored digest.
+      const remember = items.some(({ row }) => row.sourceId === null);
+      if (batch && !errors.length) {
+        size += items.length;
+        if (remember) digests.add(digest);
+        for (const [id, row] of seen) ids.set(id, row);
+        for (const { row } of items) {
+          const candidate = overlapKey(row, key(row.details));
+          candidates.set(candidate, row.sourceId === null || candidates.get(candidate) === true);
+        }
+      }
+      const skips = repeated ? rows.length : skippedIds.length;
+      const flagged = items.filter(item => item.overlap);
+      const preview = { rowCount, repeated, errors, invalid, conflicts, skips, additions: items.length, overlaps: flagged.length,
+        automatic: items.filter(item => item.rule).length, sample: items.slice(0, importSampleLimit).map(summarizeImport),
+        flagged: flagged.slice(0, importSampleLimit).map(summarizeImport) };
+      return { preview, items, digest, remember, skippedIds };
+    });
+    const previews = plans.map(plan => plan.preview);
+    const token = previews.some(file => file.errors.length) ? null : batch
+      ? hash(["batch", accountKey, selectedCurrency, plans.map(plan => [plan.digest, plan.preview.repeated, plan.skippedIds, decisions(plan.items, true)])])
+      : hash([accountKey, selectedCurrency, plans[0].digest, previews[0].skips, decisions(plans[0].items, false)]);
+    return { account, accountKey, label: account?.name ?? label, currency: selectedCurrency, plans, previews, token };
   }
 
-  function previewImport(input: Record<string, unknown>) { return importPlan(input).preview; }
+  function previewImport(input: Record<string, unknown>) {
+    const { label: account, currency, previews: [preview], token } = importPlan(input, false);
+    return { account, currency, ...preview, token };
+  }
 
-  function commitImport(input: Record<string, unknown>) {
+  function previewBatchImport(input: Record<string, unknown>) {
+    const { label: account, currency, previews: files, token } = importPlan(input, true);
+    return { account, currency, files, token };
+  }
+
+  const commitImport = (input: Record<string, unknown>) => saveImport(input, false);
+  const commitBatchImport = (input: Record<string, unknown>) => saveImport(input, true);
+
+  function saveImport(input: Record<string, unknown>, batch: boolean) {
     return atomic(() => {
-      const { account, items, digest, accountKey, preview } = importPlan(input);
-      if (!preview.token) throw new AccountsError("Fix the invalid or conflicting rows before importing.");
-      // A lost response can be retried after stable IDs or a batch digest cover every row.
-      if (!items.length) return { added: 0, skipped: preview.skips, repeated: true };
-      if (input.token !== preview.token) throw new AccountsError("The import preview is no longer current. Preview the file again.");
-      if (preview.overlaps && input.acceptOverlap !== true) {
+      const { account, plans, previews, accountKey, label, currency, token } = importPlan(input, batch);
+      if (!token) throw new AccountsError(batch ? "Fix or remove invalid or conflicting files and preview the batch again." : "Fix the invalid or conflicting rows before importing.");
+      const added = previews.reduce((sum, file) => sum + file.additions, 0);
+      const skipped = previews.reduce((sum, file) => sum + file.skips, 0);
+      // A lost response can be retried after stable IDs or file digests cover every row.
+      if (!added) return { added, skipped, repeated: true };
+      if (input.token !== token) throw new AccountsError(`The import preview is no longer current. Preview the ${batch ? "batch" : "file"} again.`);
+      if (previews.some(file => file.overlaps) && input.acceptOverlap !== true) {
         throw new AccountsError("Review the possible overlaps and explicitly confirm that you want to import all of them.");
       }
       const accountId = account?.id ?? db.prepare("INSERT INTO accounts(name, name_key, currency) VALUES (?, ?, ?)")
-        .run(preview.account, accountKey, preview.currency).lastInsertRowid;
+        .run(label, accountKey, currency).lastInsertRowid;
       const insert = db.prepare(`INSERT INTO transactions (account_id, datetime, day, statement_time, details, payment_type, source_id,
         amount_in, amount_out, descriptor_key, kind, category, subcategory, merchant, provenance)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const { row, rule } of items) {
-        insert.run(accountId, row.datetime, row.day, row.statementTime, row.details, row.paymentType, row.sourceId, row.amountIn, row.amountOut,
-          key(row.details), ...fieldsValues(rule ?? unassigned), rule ? "automatic" : "review");
+      const remember = db.prepare("INSERT INTO batches VALUES (?, ?)");
+      for (const plan of plans) {
+        for (const { row, rule } of plan.items) {
+          insert.run(accountId, row.datetime, row.day, row.statementTime, row.details, row.paymentType, row.sourceId, row.amountIn, row.amountOut,
+            key(row.details), ...fieldsValues(rule ?? unassigned), rule ? "automatic" : "review");
+        }
+        if (plan.remember) remember.run(accountId, plan.digest);
       }
-      // All-ID files are already idempotent without batch state. Store a digest only if a row has no stable ID.
-      if (items.some(({ row }) => row.sourceId === null)) db.prepare("INSERT INTO batches VALUES (?, ?)").run(accountId, digest);
-      return { added: items.length, skipped: preview.skips, repeated: false };
+      return { added, skipped, repeated: false };
     });
   }
 
@@ -216,9 +288,9 @@ export function openAccountsStore(dir: string) {
 
   function transactionSummaries(input: Record<string, unknown>) {
     const { where, args } = scoped(input);
-    // Never include the original descriptor, type, or stable bank ID in model tool results.
+    // Merchant stays private too: it can contain the original bank description (e.g. from editor prefill).
     const rows = db.prepare(`SELECT a.name AS account, t.datetime, t.amount_in AS amountIn, t.amount_out AS amountOut,
-      t.kind, t.category, t.subcategory, t.merchant, t.provenance, ${needsReviewSQL} AS needsReview
+      t.kind, t.category, t.subcategory, t.provenance, ${needsReviewSQL} AS needsReview
       ${accountsJoin} ${where} ${recentFirst} LIMIT 11`).all(...args);
     return { currency: currency(input.currency), transactions: rows.slice(0, 10), more: rows.length > 10 };
   }
@@ -291,7 +363,8 @@ export function openAccountsStore(dir: string) {
     return { paused: input.paused };
   }
 
-  return { accounts, checkImportAccount, previewImport, commitImport, ledger, reportRows, transactionSummaries, editPreview, edit, rules, pauseRule,
+  return { accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
+    ledger, reportRows, transactionSummaries, editPreview, edit, rules, pauseRule,
     close: () => db.close() };
 }
 

@@ -29,9 +29,10 @@ export function setStatus(id, text, error = false) {
   element.classList.toggle("error", error);
 }
 
-export function api(path, query, method = "GET", body) {
+export function api(path, query, method = "GET", body, signal) {
+  const timeout = AbortSignal.timeout(20_000);
   return request(path, query, {
-    method, signal: AbortSignal.timeout(20_000),
+    method, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   });
 }

@@ -5,32 +5,40 @@ finance branch, send `/connect accounts`, and tap **Accounts** above the chat. T
 read-only tools to that branch; it doesn't make the page private from other clients that already have aipatty access.
 `/disconnect accounts` removes the tools and link without changing the ledger. CSV import needs no additional setup or credentials.
 
-## Import a statement
+## Import statements
 
-1. Download or receive a CSV or searchable PDF on the phone or computer. For Taildrop, send it to the device where you'll open
-   the page, save it somewhere accessible in the file picker, and choose it in **Import**. If the file arrived
-   on the Mac mini instead, manually pick it from a browser on that Mac or copy it privately to your browser's device.
-   The app does not watch Taildrop or accept a server file path.
+1. In **Import**, select one or more CSVs and/or searchable PDFs together. For Taildrop, send the files to the device where
+   you'll open the page and save them somewhere accessible in the file picker. If they arrived on the Mac mini instead,
+   pick them from a browser on that Mac or copy them privately to your browser's device. The app does not watch Taildrop
+   or accept server file paths.
 2. Choose or name the account and select its currency. Use a different name for each account and for each currency
    in a multi-currency account. Account names ignore case and repeated whitespace; currency is fixed after the first
    successful import. Check the account, currency and preview before confirming: there is no in-app delete, move,
    rename or undo of imports. Take a private backup before a large import.
-3. Preview. The preview shows how many rows would be added, applied by a rule, skipped, or flagged as possible
-   overlaps. Format errors tell you what to fix; validation failures or ID conflicts block the **entire** import.
-   Check the CSV sample or compare all the PDF candidates to the original, then **Confirm import**. If rules or
-   matches changed since preview, preview again. Repeating an identical batch after a lost response is safe.
-   Open **Ledger → Needs review** for the rows that need classification.
+3. Preview the batch. Each file shows how many rows would be added, classified by a rule, skipped, or flagged as
+   possible overlaps. A file that cannot be extracted or validated, or has conflicting IDs, blocks the **entire** import.
+   Fix the files or reselect a corrected subset, then preview again. Check the CSV samples, compare every PDF's candidates
+   with its original, and acknowledge any possible overlaps, including across selected files. **Confirm all** saves the
+   batch in one transaction. If another tab changes the planned skips, overlaps or rule results, preview again.
+   Retrying the same confirmation after a lost response is safe. Open **Ledger → Needs review** to classify new rows.
+
+Select at most 10 files, with a combined limit of 2 MiB of UTF-8 CSV text, counting both CSVs and the canonical CSV
+produced by PDF extraction. Accounts checks CSV encoding and size before beginning PDF extraction. Per-file limits
+still apply. The preview uses the order shown, which is the order returned
+by your browser's file picker.
 
 ### Searchable PDF (optional)
 
-[Install Poppler on the Accounts host](INSTALL.md#accounts). Select a PDF and check the disclosure naming the
-exact `provider/model` that will receive text. Accounts uses the connected branch's saved model, or the root
-model when you open Accounts directly. Production PDF extraction uses the official OpenAI Responses endpoint with
-the existing ChatGPT sign-in, not arbitrary model endpoints. Opt in each time you submit a PDF. If the selection
-changed, Accounts asks you to accept the new model instead of sending to it automatically.
+[Install Poppler on the Accounts host](INSTALL.md#accounts). Before previewing any PDFs, opt in to the disclosure naming
+how many selected PDFs there are and the exact `provider/model` that will receive their text. Accounts uses the connected
+branch's saved model, or the root model when you open Accounts directly. Production PDF extraction uses the official
+OpenAI Responses endpoint with the existing ChatGPT sign-in, not arbitrary model endpoints. Consent is for one preview of
+one batch; changing files, account or currency clears it and cancels ongoing extraction. PDFs are extracted sequentially.
+If an extraction fails or the selected model no longer matches the disclosure before a request, the batch stops. Accounts
+never silently switches models.
 
 The PDF file itself is processed locally on the Accounts host. Only its extracted text (including private information
-printed on the statement), the selected currency and extraction instructions are sent in one standalone model request.
+printed on the statement), the selected currency and extraction instructions are sent in one standalone model request per PDF.
 Accounts does not save the PDF or raw text and does not put them in uploads, chat history or logs. The model gets no
 tools. Accounts requests no prompt caching where supported, but the provider handles the text under its own policies;
 this is not a guarantee about provider retention. Use CSV if you want to keep the statement away from a provider.
@@ -75,22 +83,26 @@ date,details,payment_type,amount,transaction_id
 Use decimals with a dot and no grouping, exponent or currency symbol. The picker supports GBP, EUR, USD, CAD, AUD, NZD,
 CHF, DKK, NOK, SEK (2 decimal places), JPY and KRW (0), and KWD (3). Amounts are converted exactly to integer minor
 units; extra decimal places are rejected, never rounded. Unknown columns are ignored, including balances. Limits: 2,000
-transactions and 512 KiB per import, 50,000 transactions total, and 90,000,000,000 minor units per row. Import ordered
+transactions and 512 KiB per CSV, 50,000 transactions total, and 90,000,000,000 minor units per row. Import ordered
 batches if needed; don't split an individual transaction.
 
 **Overlap policy.** An unchanged stable ID in the same account is skipped, even in a different export. If the ID is
 reused with different original data, the import stops; fix the export rather than overwriting the stored transaction.
-Distinct IDs or duplicate-looking rows without IDs in the same file can represent separate purchases. Without IDs,
-repeating the same ordered batch of parsed fields is treated as a retry, not a second set of identical purchases.
-In another batch, the same account, statement day, normalized details and amount is a possible overlap when either
-row lacks an ID. This check is not reconciliation: changed days/descriptions/amounts can go undetected. Review the
-flagged sample and source file. Remove any old rows from the CSV and preview again, or explicitly accept importing
-**all** new rows if the overlaps are legitimate. No match silently overwrites an original or an operator approval.
-The app stores the rows and, when needed, a hash for exact retries, not the uploaded file itself.
+Distinct IDs or duplicate-looking rows without IDs in the same file can represent separate purchases. For files with
+missing IDs, repeating the same ordered file of parsed fields is treated as a retry, even within one selection.
+Against a ledger row or an earlier selected file, the same account, statement day, normalized details and amount is
+flagged as a possible overlap when either row lacks an ID. This check is not reconciliation: changed days, descriptions
+or amounts can go undetected. Review the flagged samples and source files. Remove already covered rows from the CSV
+or pick a corrected subset and preview again, or explicitly accept importing **all** new rows if the overlaps are
+legitimate. No match silently overwrites an original or an operator approval. The app stores the rows and, when needed,
+a per-file hash for exact retries, not the uploaded files.
 
 ## Review and teach a rule
 
-- Set the **transaction kind**, then the category/subcategory and merchant where applicable. The same taxonomy is used
+- Set the **transaction kind**, then the category/subcategory and merchant where applicable. When no merchant is saved,
+  the private editor suggests a shortened, single-line version of the original details (up to 80 UTF-16 units). Edit or
+  clear it before saving; it does not change the original details, backfill other rows or teach a rule on its own.
+  The same taxonomy is used
   for editing, validation and reports. Every category has **Other** (including Income, where it replaces “Other income”).
   Choose it deliberately; ambiguity stays **Needs review**. A blank category or subcategory on income, expenses or
   refunds remains in review, even after saving other fields. A transfer or savings movement doesn't need a category.
@@ -137,7 +149,8 @@ security policy; there is no extra login, port, external analytics or public lin
 stay local without a model. Only PDF extraction sends statement text, after consent. Don't upload a statement to
 chat, a published Page, or a repository. If you ask a connected branch about Accounts, the selected model provider
 may receive the requested totals or up to 10 transaction summaries, and chat can retain them. Tools don't return
-original statement descriptions, payment types or bank IDs. App attachment is tool selection, not an access-control boundary.
+original statement descriptions, payment types, bank IDs or merchant fields (which may contain copied statement details).
+App attachment is tool selection, not an access-control boundary.
 
 Out of scope: bank connections, OCR, automatic imports or schedules, spreadsheet export, multi-currency totals,
 formal accounting, predictions, financial advice and automatic transfer reconciliation.

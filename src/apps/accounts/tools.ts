@@ -28,7 +28,7 @@ export function accountsTools(store: AccountsStore): ToolRegistration[] {
       },
     }),
     defineTool({ name: "accounts_transactions", parameters: scope,
-      description: "Read up to 10 recent Accounts transaction summaries in one currency, optionally by date, account or category/subcategory. No original bank descriptions, payment types or bank IDs.",
+      description: "Read up to 10 recent Accounts transaction summaries in one currency, optionally by date, account or category/subcategory. No merchants, original bank descriptions, payment types or bank IDs.",
       async execute(input) {
         return output({ scope: input, minorDigits: currencies[input.currency], ...store.transactionSummaries(input) });
       },

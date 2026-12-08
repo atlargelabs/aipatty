@@ -1,5 +1,5 @@
 import { brandStylePath } from "../../web/brand.ts";
-import { maxCsvBytes, maxImportRows } from "./csv.ts";
+import { maxBatchCsvBytes, maxBatchFiles, maxCsvBytes, maxImportRows } from "./csv.ts";
 import { maxName } from "./model.ts";
 
 export const page = `<!doctype html>
@@ -77,13 +77,13 @@ export const page = `<!doctype html>
       <div id="ledger-pages" class="actions pages"></div>
     </section>
     <section id="import" aria-labelledby="import-heading" hidden>
-      <div class="intro"><h2 id="import-heading">Import a statement</h2><p>Choose a CSV or searchable PDF. Nothing is written to the ledger until you confirm the preview.</p></div>
+      <div class="intro"><h2 id="import-heading">Import statements</h2><p>Select up to ${maxBatchFiles} CSVs or searchable PDFs together for one account and currency. Nothing is written to the ledger until you confirm the entire batch.</p></div>
       <form id="import-form" class="panel">
         <fieldset id="import-fields" class="controls">
           <label>Account name <input id="import-account" required maxlength="${maxName}" list="known-accounts" autocomplete="off" placeholder="e.g. Everyday checking"></label>
           <datalist id="known-accounts"></datalist>
           <label>Currency <select id="import-currency" required></select></label>
-          <label>Statement file <input type="file" id="import-file" accept=".csv,text/csv,.pdf,application/pdf" required></label>
+          <label>Statement files <input type="file" id="import-file" accept=".csv,text/csv,.pdf,application/pdf" multiple required></label>
           <div id="pdf-disclosure" class="pdf-disclosure" hidden>
             <p id="pdf-model-status" role="status"></p>
             <label id="pdf-consent-label" class="check" hidden><input id="pdf-consent" type="checkbox" aria-describedby="pdf-privacy"> <span id="pdf-consent-text"></span></label>
@@ -96,18 +96,18 @@ export const page = `<!doctype html>
       <section id="import-preview" class="panel" aria-labelledby="preview-heading" hidden>
         <h3 id="preview-heading">Import preview</h3>
         <p id="preview-summary"></p>
-        <ul id="preview-errors" class="warnings" hidden></ul>
+        <p id="preview-errors" class="notice error" hidden>Nothing will be imported. Fix the files or pick a corrected subset and preview again.</p>
+        <p id="preview-overlaps" class="notice warning" hidden>Possible overlaps match the day, bank details and amount of a ledger row or a row in an earlier selected file, without a stable bank ID on both sides. Identical purchases can be legitimate. If any are not new, use a CSV without the already covered rows or pick a corrected subset.</p>
         <div id="preview-rows"></div>
         <section id="pdf-review" aria-labelledby="pdf-review-heading" hidden>
           <h4 id="pdf-review-heading">All extracted transactions</h4>
-          <p>Compare these rows with the original PDF. Check for missing or extra transactions, incorrect dates and amounts, and the direction of each payment. If anything is wrong, do not confirm; use a CSV instead.</p>
+          <p>Compare these rows with each original PDF. Check for missing or extra transactions, incorrect dates and amounts, and the direction of each payment. If anything is wrong, do not confirm; use a CSV instead.</p>
           <div id="pdf-rows" tabindex="0" role="region" aria-labelledby="pdf-review-heading"></div>
-          <label id="accept-pdf-label" class="check" hidden><input id="accept-pdf" type="checkbox"> I compared the extracted rows with the PDF.</label>
+          <label id="accept-pdf-label" class="check" hidden><input id="accept-pdf" type="checkbox"> I compared all extracted rows with their original PDFs.</label>
         </section>
-        <div id="preview-overlaps" class="notice warning" hidden></div>
         <div class="actions">
-          <label id="accept-overlap-label" class="check" hidden><input id="accept-overlap" type="checkbox"> I checked the possible overlaps. Import all new rows, including the flagged rows.</label>
-          <button id="commit-import" type="button" class="primary" hidden>Confirm import</button>
+          <label id="accept-overlap-label" class="check" hidden><input id="accept-overlap" type="checkbox"> I checked the possible overlaps, including between files. Import all new rows, including the flagged rows.</label>
+          <button id="commit-import" type="button" class="primary" hidden>Confirm all</button>
         </div>
       </section>
       <details class="panel" open>
@@ -118,7 +118,7 @@ export const page = `<!doctype html>
 2026-02-02T09:20:00+00:00,Example Payroll,Credit,2400.00,example-2</pre>
         <p>Or replace <code>amount</code> with <code>amount_in,amount_out</code>, using non-negative amounts and leaving the unused side blank or zero.</p>
         <p>Also recognized: <code>datetime</code> or <code>transaction date</code>; <code>description</code> or <code>payment details</code>; <code>type</code>; <code>credit</code> and <code>debit</code>; <code>bank transaction id</code>. Spaces and underscores are interchangeable in headers. <code>payment_type</code> and <code>transaction_id</code> are optional; use the ID only if the bank guarantees it's stable.</p>
-        <p>If present, a <code>currency</code> or <code>currency code</code> column must match the selected currency on every row. Use up to ${maxImportRows.toLocaleString("en")} transactions or ${maxCsvBytes / 1024} KiB per file. CSV import never calls a model. No bank sign-in or automatic imports.</p>
+        <p>If present, a <code>currency</code> or <code>currency code</code> column must match the selected currency on every row. Limits: ${maxImportRows.toLocaleString("en")} transactions and ${maxCsvBytes / 1024} KiB per CSV, and ${maxBatchCsvBytes / 1024 / 1024} MiB of combined CSV text per batch (including PDF results). CSV import never calls a model. No bank sign-in or automatic imports.</p>
       </details>
     </section>
     <section id="rules" aria-labelledby="rules-heading" hidden>

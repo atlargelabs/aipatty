@@ -115,6 +115,19 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
     [["2026-01-31", "", 123_450, 0], ["2026-02-01", "", 0, 7505]]);
   assert.equal((await responseStatus(await post("preview", { account: "Example EUR", currency: "EUR", csv: signed.csv }), 200)).additions, 2);
   assert.equal((await ledger()).length, splitRows.length);
+
+  // Mix real extraction output with ordinary CSV; preview, rejection and retry use one HTTP batch.
+  const batch = { ...args, account: "Example mixed", files: [extracted.csv,
+    "date,details,amount,transaction_id\n2026-02-09,Example last page row,-5.00,example-id"] };
+  const mixed = await responseStatus(await post("batch/preview", batch), 200);
+  assert.deepEqual(mixed.files.map((file: { additions: number; overlaps: number }) => [file.additions, file.overlaps]), [[splitRows.length, 0], [1, 1]]);
+  assert.equal((await ledger()).length, splitRows.length, "mixed preview writes nothing");
+  const pending = { ...batch, token: mixed.token };
+  await responseStatus(await post("batch/commit", pending), 400, /explicitly confirm/);
+  assert.equal((await ledger()).length, splitRows.length, "unconfirmed overlaps write nothing");
+  assert.equal((await responseStatus(await post("batch/commit", { ...pending, acceptOverlap: true }), 200)).added, splitRows.length + 1);
+  assert.deepEqual(await responseStatus(await post("batch/commit", pending), 200), { added: 0, skipped: splitRows.length + 1, repeated: true });
+  assert.equal(faux.state.callCount, 2, "the batch APIs don't call a model");
 });
 
 test("Accounts PDF binds the outbound OpenAI URL and model even with catalog overrides", integration, async t => {

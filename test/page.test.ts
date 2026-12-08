@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, type JsonObject } from "@earendil-works/pi-ai";
+import { contentText, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, type FauxResponseFactory, type JsonObject } from "@earendil-works/pi-ai";
 import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -15,7 +15,7 @@ import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
 import { messageText, piRunApiPath, upgradeEntryKind, type PiRunSnapshot } from "../src/protocol.ts";
 import { brandStylePath } from "../src/web/brand.ts";
-import { complete, hasPoppler, splitPdf, splitRows } from "./fixtures/accounts-pdf.ts";
+import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fauxPages, pagesBrowserFixture } from "./fixtures/pages.ts";
 import { archivedPiRun, checkout, fauxConfig, fixture, realConfig, until } from "./helpers.ts";
@@ -2190,7 +2190,7 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await set("import-account", "Example checking");
   await set("import-currency", "GBP");
   await upload("\uFEFF" + header + '2026-01-04,"<b>Example & Market</b>, Till 2",Card,-1.10,m1\r\n' +
-    '2026-01-05T18:00,"<b>Example & Market</b>, till 2",Card,-2.30,m2\r\n');
+    '2026-01-05T18:00,"<b>Example & Market</b>,\r\n\t till 2",Card,-2.30,m2\r\n');
   await hasText("#preview-summary", "2 new (0 automatic)");
   assert.equal(await evaluate("document.querySelector('#preview-rows b') === null"), true, "statement text stays literal");
   await noScroll();
@@ -2201,6 +2201,9 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await tap(".ledger-card button");
   await hasText("#edit-original", "2026-01-05T18:00");
   await wait("!document.getElementById('edit-fields').hidden");
+  assert.equal(await evaluate("document.querySelector('#edit-merchant').value"), "<b>Example & Market</b>, till 2");
+  await hasText("#edit-original .bank-details", ",\r\n\t till 2");
+  assert.equal(await evaluate("document.querySelectorAll('#edit-fields input:checked').length"), 0, "the suggestion selects neither a rule nor backfill");
   await set("edit-kind", "expense");
   await set("edit-category", "Household");
   await set("edit-subcategory", "Other");
@@ -2216,6 +2219,10 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await tap("#ledger-form button");
   await hasText(".ledger-card:nth-child(1)", "Category: Household · Operator-approved");
   await hasText(".ledger-card:nth-child(2)", "Subcategory: Other · Automatic");
+  await tap(".ledger-card button");
+  await wait("!document.getElementById('edit-fields').hidden");
+  assert.equal(await evaluate("document.querySelector('#edit-merchant').value"), "Example Market", "opening an approved row preserves the saved merchant");
+  await tap("#cancel-edit");
   await set("ledger-to", "2026-01-04");
   await tap("#ledger-form button");
   await wait("document.querySelectorAll('.ledger-card').length === 1");
@@ -2223,8 +2230,9 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await hasText(".rule-card", "Active · Example checking · GBP · money out");
 
   await tap(".accounts-header a[href='#import']");
+  const pharmacy = "Example pharmacy " + "x".repeat(62);
   await upload(header + '2026-01-07,"<b>EXAMPLE & MARKET</b>, till 2",Card,-3.20,m3\r\n' +
-    '2026-01-05,Example pharmacy,Card,-5.00,h1\r\n');
+    `2026-01-05,"  Example pharmacy\n  ${"x".repeat(62)}🧪 Tail  ",Card,-5.00,h1\r\n`);
   await hasText("#preview-summary", "2 new (1 automatic)");
   await tap("#commit-import");
   await hasText("#import-status", "Imported 2 transactions");
@@ -2232,12 +2240,12 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await hasText("#ledger-status", "1 need review");
   assert.deepEqual(await evaluate("['ledger-account','ledger-currency','ledger-to'].map(id => document.getElementById(id).value)"), ["Example checking", "GBP", ""]);
   await tap(".ledger-card button");
-  await hasText("#edit-original", "Example pharmacy");
+  await hasText("#edit-original .bank-details", "🧪 Tail  ");
   await wait("!document.getElementById('edit-fields').hidden");
+  assert.equal(await evaluate("document.querySelector('#edit-merchant').value"), pharmacy, "discard the code point crossing 80 UTF-16 units");
   await set("edit-kind", "expense");
   await set("edit-category", "Health");
   await set("edit-subcategory", "Other");
-  await set("edit-merchant", "Example pharmacy");
   await tap("#edit-fields button[type=submit]");
   await hasText("#ledger-status", "0 need review");
 
@@ -2288,6 +2296,7 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await hasText("#notice", "Reload Accounts");
   assert.equal(await evaluate("document.querySelector('#import-status a') === null"), true, "a failed refresh does not offer an incorrectly scoped review link");
   assert.ok(requests.filter(url => /^https?:/.test(url)).every(url => url.startsWith(base + "/")), "Accounts needs only the existing private listener");
+  assert.ok(requests.every(url => !url.includes("/api/import/pdf")), "CSV-only previews do not touch PDF disclosure or extraction");
   assert.deepEqual(browser.errors, []);
 });
 
@@ -2367,6 +2376,142 @@ test("Accounts PDF on a phone discloses the model and shows every candidate befo
   await tap("#preview-import");
   await wait("document.getElementById('import-status').textContent.includes('That account already uses GBP')");
   assert.equal(faux.state.callCount, 1, "a known currency mismatch is rejected before another model call");
+  assert.deepEqual(browser.errors, []);
+});
+
+test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and stopping on a model switch", { skip: !chrome || !hasPoppler, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-accounts" }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(dir), { models });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const { id } = await host.newBranch("Synthetic batch");
+  const branch = (await host.conversation(String(id)))!;
+  await host.appCommand(branch, { connect: true, args: ["accounts"] });
+  await host.setModel({ provider: "faux", modelId: "faux-accounts" }, branch);
+  const pdf1 = join(dir, "01-synthetic.pdf"), csv = join(dir, "02-<b>synthetic.csv"), pdf2 = join(dir, "03-synthetic.pdf");
+  const bad = join(dir, "invalid.csv");
+  const extraRows = [["2026-02-10", "Cash", "Example separate statement row", "0", "2.00"]];
+  await writeFile(pdf1, splitPdf());
+  await writeFile(csv, "date,details,amount,transaction_id\n2026-02-09,Example last page row,-5.00,csv-id");
+  await writeFile(pdf2, syntheticPdf([textPage("Example separate statement row (GBP)", "2026-02-10   Cash   -2.00")]));
+  await writeFile(bad, "date,details,amount\n2026-02-01,Synthetic invalid amount,-1.2345");
+  const largeCsvs = Array.from({ length: 5 }, (_, i) => join(dir, `padded-${i}.csv`));
+  await Promise.all(largeCsvs.map(file => writeFile(file,
+    "date,details,amount,ignored\n2026-02-01,Synthetic padded row,1," + " ".repeat(450 * 1024))));
+  const base = `http://127.0.0.1:${api.port}/apps/accounts/`;
+  const ledger = async () => (await (await fetch(base + "api/ledger")).json()).rows.length;
+  const browser = await openBrowser(t);
+  await browser.viewport(375, 780);
+  const evaluate = browser.evaluate;
+  const tap = (selector: string) => evaluate<void>(click(selector));
+  const wait = (expression: string) => until(() => evaluate<boolean>(expression));
+  const choose = (files: string[]) => browser.chooseFiles(() => activate(browser, "#import-file"), files);
+  const disclosure = (model: string) => wait(`document.querySelector('#pdf-consent-text').textContent.includes('faux/${model} for 2 selected PDFs')`);
+  const observed: string[][] = [];
+  const responds = (rows: string[][]): FauxResponseFactory => ({ messages }, _options, _ctx, model) => {
+    observed.push([model.id, ...messages.filter(message => message.role === "user").map(message => contentText(message.content))]);
+    return fauxAssistantMessage(complete("GBP", rows));
+  };
+  const holdFirstPdf = async () => {
+    faux.setResponses([responds(splitRows)]);
+    await evaluate("window.holdReplyTo = 'pdf'");
+    await tap("#pdf-consent");
+    await tap("#preview-import");
+    await wait("typeof window.releaseReply === 'function'");
+  };
+  await browser.navigate(`${base}?branch=${id}#import`);
+  await wait("!document.getElementById('import').hidden");
+  await evaluate(`{
+    document.querySelector('#import-account').value = 'Example mixed';
+    document.querySelector('#import-currency').value = 'GBP';
+    const actual = window.fetch.bind(window);
+    window.pdfPosts = [];
+    window.batchCommits = 0;
+    window.fetch = async (url, options) => {
+      if (options?.method !== 'POST') return actual(url, options);
+      const endpoint = url.includes('/api/import/pdf?') ? 'pdf' : url.split('/').at(-1);
+      if (endpoint === 'pdf') window.pdfPosts.push([options.body.name, new Headers(options.headers).get('x-accounts-pdf-consent')]);
+      if (endpoint === 'commit') window.batchCommits++;
+      if (window.holdReplyTo !== endpoint) return actual(url, options);
+      window.holdReplyTo = null;
+      const reply = await actual(url, options);
+      window.heldAborted = options.signal.aborted;
+      options.signal.addEventListener('abort', () => { window.heldAborted = true; }, { once: true });
+      await new Promise(resolve => { window.releaseReply = resolve; });
+      window.releaseReply = null;
+      return reply;
+    };
+  }`);
+  const mixed = [pdf1, csv, pdf2];
+  await choose([pdf1, ...largeCsvs]);
+  await wait("document.querySelector('#pdf-consent-text').textContent.includes('1 selected PDF')");
+  await tap("#pdf-consent");
+  await tap("#preview-import");
+  await wait("document.querySelector('#import-status').textContent.includes('exceeds 2 MiB of combined CSV text')");
+  assert.equal(await evaluate("window.pdfPosts.length"), 0, "preflight CSV size before sending any PDF");
+  await choose(mixed);
+  await disclosure("faux-accounts");
+  await tap("#preview-import");
+  await wait("document.querySelector('#import-status').textContent.includes('Accept the disclosed model')");
+  assert.equal(await evaluate("window.pdfPosts.length"), 0);
+  await holdFirstPdf();
+  await wait("document.querySelector('#import-status').textContent.includes('File 1: 01-synthetic.pdf')");
+  await evaluate("document.querySelector('#import-form').dispatchEvent(new Event('submit', { cancelable: true }))");
+  await choose([csv, bad]);
+  assert.equal(await evaluate("window.heldAborted && !document.querySelector('#pdf-consent').checked"), true);
+  await evaluate("window.releaseReply()");
+  await tap("#preview-import");
+  await wait("document.querySelector('#preview-rows section:nth-child(2)')?.textContent.includes('invalid.csv')");
+  assert.match(await evaluate<string>("document.querySelector('#preview-rows section:nth-child(2)').textContent"), /at most 2 fractional digits/);
+  assert.match(await evaluate<string>("document.querySelector('#preview-summary').textContent"), /1 invalid/);
+  assert.equal(await evaluate("document.querySelector('#commit-import').hidden"), true);
+  assert.equal(faux.state.callCount, 1, "neither the cancelled preview nor the CSV-only selection starts another PDF");
+  assert.equal(await ledger(), 0);
+
+  await choose([csv]);
+  await evaluate("window.holdReplyTo = 'preview'");
+  await tap("#preview-import");
+  await wait("typeof window.releaseReply === 'function'");
+  await choose(mixed);
+  assert.equal(await evaluate("window.heldAborted"), true, "a changed selection aborts the batch preview POST too");
+  await evaluate("window.releaseReply()");
+  await disclosure("faux-accounts");
+  assert.equal(await evaluate("document.querySelector('#import-preview').hidden"), true, "a late preview cannot resurrect the stale selection");
+  await holdFirstPdf();
+  await host.setModel({ provider: "faux", modelId: "faux-1" }, branch);
+  await evaluate("window.releaseReply()");
+  await wait("document.querySelector('#import-status').textContent.includes('File 3: 03-synthetic.pdf — The selected PDF model changed')");
+  await disclosure("faux-1");
+  assert.equal(await evaluate("document.querySelector('#import-preview').hidden && !document.querySelector('#pdf-consent').checked"), true);
+  assert.equal(faux.state.callCount, 2, "the second PDF was not sent to the newly selected model");
+
+  faux.setResponses([responds(splitRows), responds(extraRows)]);
+  await tap("#pdf-consent");
+  await tap("#preview-import");
+  await wait("!document.querySelector('#import-preview').hidden");
+  assert.deepEqual(observed.map(([model]) => model), ["faux-accounts", "faux-accounts", "faux-1", "faux-1"]);
+  assert.match(observed[2][1], /Example last page row/);
+  assert.match(observed[3][1], /Example separate statement row/);
+  const posts = await evaluate<string[][]>("window.pdfPosts");
+  assert.deepEqual(posts.slice(-2).map(([file]) => file), ["01-synthetic.pdf", "03-synthetic.pdf"]);
+  assert.equal(posts.at(-1)![1], posts.at(-2)![1], "both PDFs used the same disclosed consent pin");
+  assert.equal(await evaluate("document.querySelectorAll('#pdf-rows li').length"), splitRows.length + extraRows.length);
+  assert.equal(await evaluate("document.querySelectorAll('#preview-rows section').length"), 3);
+  assert.equal(await evaluate("document.querySelector('#preview-rows h4 b') === null && document.querySelector('#preview-rows section:nth-child(2) h4').textContent.includes('<b>synthetic.csv')"), true);
+  assert.match(await evaluate<string>("document.querySelector('#preview-rows section:nth-child(2)').textContent"), /Possible overlaps · showing 1 of 1/);
+  assert.equal(await ledger(), 0);
+  await tap("#accept-overlap");
+  assert.equal(await evaluate("document.querySelector('#commit-import').disabled"), true);
+  await tap("#accept-pdf");
+  assert.equal(await evaluate("document.querySelector('#commit-import').textContent"), "Confirm all");
+  await evaluate("{ const button = document.querySelector('#commit-import'); button.click(); button.dispatchEvent(new MouseEvent('click')); }");
+  const added = splitRows.length + extraRows.length + 1;
+  await wait(`document.querySelector('#import-status').textContent.includes('Imported ${added} transactions')`);
+  assert.equal(await evaluate("window.batchCommits"), 1);
+  assert.equal(await ledger(), added);
   assert.deepEqual(browser.errors, []);
 });
 
