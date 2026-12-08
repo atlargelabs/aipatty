@@ -4,7 +4,7 @@ import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
@@ -68,6 +68,7 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
   const errors: string[] = [];
   const requested: string[] = [];
   const loaded = new Set<string>();
+  let fileChooser: number | undefined;
   socket.onmessage = event => {
     const message = JSON.parse(String(event.data));
     if (message.id !== undefined) {
@@ -77,6 +78,8 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       else waiter?.resolve(message.result);
     } else if (message.method === "Network.requestWillBeSent") {
       requested.push(message.params.request.url);
+    } else if (message.method === "Page.fileChooserOpened") {
+      fileChooser = message.params.backendNodeId;
     } else if (message.method === "Page.lifecycleEvent" && message.params.name === "load") {
       loaded.add(message.params.loaderId);
     } else if (message.method === "Runtime.exceptionThrown") {
@@ -116,6 +119,18 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       if (loaderId) await until(() => loaded.has(loaderId));
     },
     viewport: (width: number, height: number) => send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }),
+    async chooseFiles(clickAttach: () => Promise<void>, files: string[]) {
+      fileChooser = undefined;
+      await send("Page.setInterceptFileChooserDialog", { enabled: true });
+      await clickAttach();
+      const backendNodeId = await until(() => fileChooser);
+      await send("DOM.setFileInputFiles", { backendNodeId, files });
+    },
+    allowDownloads: (downloadPath: string) => send("Page.setDownloadBehavior", { behavior: "allow", downloadPath }),
+    async screenshot(path: string) {
+      const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }) as { data: string };
+      await writeFile(path, Buffer.from(data, "base64"));
+    },
     timezone: (timezoneId: string) => send("Emulation.setTimezoneOverride", { timezoneId }),
     emulateTouch: () => send("Emulation.setTouchEmulationEnabled", { enabled: true }),
     async touch(x: number, y: number) {
@@ -680,10 +695,12 @@ test("phone controls fit with long model and cost labels and leave room for chat
   await touchButton(browser, "#expand");
 
   await browser.viewport(568, 320);
-  assert.equal(await browser.evaluate(`(() => {
-    const box = selector => document.querySelector(selector).getBoundingClientRect();
-    return box('#model').top === box('#archive').top && box('#archive').height >= 44 && box('#transcript').height >= 100;
-  })()`), true, "even with Gym linked, there is space to read in landscape");
+  const landscape = await browser.evaluate<{ model: DOMRect; archive: DOMRect; log: DOMRect }>(`(() => {
+    const box = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
+    return { model: box('#model'), archive: box('#archive'), log: box('#transcript') };
+  })()`);
+  assert.ok(landscape.model.top === landscape.archive.top && landscape.archive.height >= 44 && landscape.log.height >= 100,
+    `even with Gym linked, there is space to read in landscape: ${JSON.stringify(landscape)}`);
 
   await browser.viewport(844, 390);
   assert.deepEqual(await browser.evaluate(`['#model', '#thinking'].map(selector => getComputedStyle(document.querySelector(selector)).fontSize)`),
@@ -1331,7 +1348,7 @@ test("composer Enter starts a new line on touch-first input and sends on desktop
   assert.deepEqual(browser.errors, []);
 });
 
-test("the three-color composer resizes in place and keeps Send and Abort independent", { skip: !chrome, timeout: 60_000 }, async t => {
+test("the four-button composer stays square, expands in place, and keeps Send and Abort independent", { skip: !chrome, timeout: 60_000 }, async t => {
   const faux = fauxProvider();
   const release = Promise.withResolvers<void>();
   faux.setResponses([fauxAssistantMessage("Draft received"), async (_context, options) => {
@@ -1365,7 +1382,7 @@ test("the three-color composer resizes in place and keeps Send and Abort indepen
   const focus = () => browser.evaluate("document.activeElement.id");
   const iconPath = () => browser.evaluate(`document.querySelector('#expand path').getAttribute('d')`);
   const assertActions = (label: string) =>
-    assertIconButtons(browser, "#actions button", ["Send", "Abort", label], ["submit", "button", "button"]);
+    assertIconButtons(browser, "#actions button", ["Send", "Abort", "Attach files", label], ["submit", "button", "button", "button"]);
   assert.equal(await browser.evaluate(`document.querySelector('#expand').getAttribute('aria-controls')`), "input");
   assert.equal(await expanded(), "false");
   assert.ok(await abortDisabled());
@@ -1373,31 +1390,40 @@ test("the three-color composer resizes in place and keeps Send and Abort indepen
   const expandPath = await iconPath();
 
   type Box = { left: number; top: number; right: number; bottom: number; width: number; height: number };
-  const layout = () => browser.evaluate<[Box, Box, Box, Box, Box]>(`['#input', '#send', '#abort', '#expand', '#transcript']
+  const layout = () => browser.evaluate<[Box, Box, Box, Box, Box, Box, Box]>(`['#input', '#send', '#abort', '#attach', '#expand', '#actions', '#transcript']
     .map(selector => document.querySelector(selector).getBoundingClientRect().toJSON())`);
+  const fills = () => browser.evaluate(`Array.from(document.querySelectorAll('#actions button'), button => getComputedStyle(button).backgroundColor)`);
+  const idleFills = await fills();
+  assert.deepEqual((idleFills as string[]).filter((_fill, i) => i !== 1), ["rgb(115, 216, 232)", "rgb(188, 226, 155)", "rgb(181, 164, 227)"]);
+  assert.equal(await browser.evaluate(`Array.from(document.querySelectorAll('#actions button')).every(button => {
+    const icon = button.querySelector('svg').getBoundingClientRect();
+    return icon.width === 22 && icon.height === 22 && getComputedStyle(button).color === 'rgb(22, 37, 29)';
+  })`), true, "all four 22px glyphs use Pine, including the idle Stop square");
   for (const [width, height] of [[1280, 720], [390, 780], [320, 540], [320, 400], [568, 320]]) {
     const desktop = width === 1280;
-    const landscapeFallback = width === 568;
     await browser.viewport(width, height);
     if (!desktop) await browser.emulateTouch();
-    const [input, send, abort, resize] = await layout();
-    for (const target of [send, abort, resize]) {
+    const [input, send, abort, attach, resize, cluster] = await layout();
+    for (const target of [send, abort, attach, resize]) {
       assert.ok(target.width >= 44 && target.height >= 44, `touch target at ${width}×${height}`);
       assert.ok(target.left >= 0 && target.right <= width && target.top >= 0 && target.bottom <= height);
     }
-    assert.equal(abort.top, resize.top);
-    assert.equal(abort.right, resize.left);
-    assert.equal(input.bottom, resize.bottom);
-    if (landscapeFallback) assert.equal(send.top, abort.top);
-    else {
-      assert.ok(send.bottom < abort.top);
-      assert.equal(send.width, abort.width + resize.width);
-    }
+    assert.equal(cluster.width, cluster.height);
+    assert.equal(send.right, abort.left);
+    assert.equal(attach.right, resize.left);
+    assert.equal(send.bottom, attach.top);
+    assert.equal(abort.bottom, resize.top);
+    assert.equal(send.left, attach.left);
+    assert.equal(abort.right, resize.right);
+    assert.equal(input.bottom, cluster.bottom);
 
     if (desktop) {
       // Native Tab order skips disabled Abort; keyboard activation keeps focus on the toggle.
       await browser.key("Tab");
       assert.equal(await focus(), "send");
+      await browser.key("Tab");
+      assert.equal(await focus(), "attach");
+      assert.equal(await browser.evaluate(`document.querySelector('#attach').matches(':focus-visible')`), true);
       await browser.key("Tab");
       assert.equal(await focus(), "expand");
       assert.equal(await browser.evaluate(`document.querySelector('#expand').matches(':focus-visible')`), true);
@@ -1410,10 +1436,10 @@ test("the three-color composer resizes in place and keeps Send and Abort indepen
     assert.equal(await expanded(), "true");
     assert.notEqual(await iconPath(), expandPath);
     await assertActions("Collapse message box");
-    const [larger, sendAfter, abortAfter, resizeAfter, transcript] = await layout();
+    const [larger, sendAfter, abortAfter, attachAfter, resizeAfter, clusterAfter, transcript] = await layout();
     assert.ok(larger.top < input.top && larger.bottom === input.bottom && larger.width === input.width,
       `textarea should grow upward at ${width}×${height}: ${JSON.stringify({ input, larger })}`);
-    assert.deepEqual([sendAfter, abortAfter, resizeAfter], [send, abort, resize]);
+    assert.deepEqual([sendAfter, abortAfter, attachAfter, resizeAfter, clusterAfter], [send, abort, attach, resize, cluster]);
     assert.ok(transcript.height >= (height <= 400 ? 48 : 96), `room to read at ${width}×${height}`);
     assert.ok(await abortDisabled());
 
@@ -1443,6 +1469,8 @@ test("the three-color composer resizes in place and keeps Send and Abort indepen
   const run = await host.submit((await host.conversation("root"))!, { type: "input", content: "Stop this run" });
   await until(() => faux.state.callCount === 2);
   await until(async () => !(await abortDisabled()));
+  assert.equal((await fills() as string[])[1], "rgb(227, 165, 184)");
+  assert.notEqual((idleFills as string[])[1], "rgb(227, 165, 184)");
   await touchButton(browser, toggle);
   assert.equal(await expanded(), "true");
   assert.equal(await abortDisabled(), false);
@@ -1450,6 +1478,120 @@ test("the three-color composer resizes in place and keeps Send and Abort indepen
   await until(abortDisabled);
   assert.equal((await run.wait(ctx)).status, "unanswered");
   assert.equal(await expanded(), "true");
+  assert.deepEqual(browser.errors, []);
+});
+
+test("the attachment picker keeps drafts and retries on their own branch; user cards survive reload", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const csv = join(dir, "sample-inventory.csv");
+  const discarded = join(dir, "remove-me.txt");
+  const notes = join(dir, "inventory-notes.txt");
+  await writeFile(csv, "item,quantity\napples,4\npears,7\n");
+  await writeFile(discarded, "Not part of the message.\n");
+  await writeFile(notes, "Quantities in this sample are illustrative.\n");
+  const models = createModels();
+  const faux = fauxProvider();
+  faux.setResponses([fauxAssistantMessage("I found two rows in the sample: 4 apples and 7 pears."), fauxAssistantMessage("I received the notes.")]);
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(dir), { models });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const project = await host.newBranch("Inventory review");
+  const reference = await host.newBranch("Reference");
+  const base = `http://127.0.0.1:${api.port}/`;
+  const url = `${base}#${project.id}`;
+  const browser = await openBrowser(t);
+  await browser.viewport(1152, 680);
+  await browser.navigate(url);
+  await waitFor(browser, "the inventory branch", state => state.current === project.title);
+  const pick = (...files: string[]) => browser.chooseFiles(() => activate(browser, "#attach"), files);
+  const draftText = (text: string) => browser.evaluate(`{
+    const input = document.querySelector('#input');
+    input.value = ${JSON.stringify(text)};
+    input.dispatchEvent(new Event('input'));
+  }`);
+  const draftFiles = () => browser.evaluate<string[]>(`[...document.querySelectorAll('#draft-files li span')].map(node => node.textContent)`);
+  const draftLength = () => browser.evaluate<number>(`document.querySelector('#input').value.length`);
+  const go = async (id: number, title: string) => {
+    await browser.evaluate(`document.querySelector('li[data-branch="${id}"] .branch-item').click()`);
+    await waitFor(browser, title, state => state.current === title);
+  };
+  await browser.evaluate(`(() => {
+    const fetchNormally = window.fetch;
+    window.fetch = async (url, options) => {
+      const response = await fetchNormally(url, options);
+      if (options?.headers?.['x-aipatty-filename'] === 'sample-inventory.csv') {
+        await new Promise(resolve => { window.releaseUpload = resolve; });
+      }
+      if (String(url).endsWith('/messages') && JSON.parse(options.body).attachments?.length) {
+        await new Promise(resolve => { window.releaseSend = resolve; });
+        throw new TypeError('Synthetic lost send acknowledgement');
+      }
+      return response;
+    };
+  })()`);
+  await draftText("Please check the sample inventory.");
+  await pick(csv, discarded);
+  await until(draftFiles, files => files.some(label => label.includes("remove-me.txt") && !label.includes("Uploading")));
+  assert.equal(await browser.evaluate("document.querySelector('#send').disabled"), true);
+  await activate(browser, '#draft-files button[title="Remove remove-me.txt"]');
+  await until(() => readdir(join(dir, "uploads", ".tmp")), files => files.length === 1);
+  await go(reference.id, reference.title);
+  assert.deepEqual(await draftFiles(), []);
+  assert.equal(await draftLength(), 0, "text about an attachment does not follow the branch switch");
+  await until(() => browser.evaluate("typeof window.releaseUpload === 'function'"));
+  await browser.evaluate("window.releaseUpload()");
+  await go(project.id, project.title);
+  await until(draftFiles, files => files.length === 1 && files[0] === "sample-inventory.csv · 31 B");
+  assert.equal(await browser.evaluate("document.querySelector('#input').value"), "Please check the sample inventory.");
+  await activate(browser, "#send");
+  await until(() => browser.evaluate("typeof window.releaseSend === 'function'"));
+  await waitFor(browser, "the accepted user message", state => state.messages.some(body => body.includes("Please check")));
+  await go(reference.id, reference.title);
+  await draftText("Draft on a different branch");
+  await browser.evaluate("window.releaseSend()");
+  assert.deepEqual(await draftFiles(), []);
+  assert.equal(await browser.evaluate("document.querySelector('#input').value"), "Draft on a different branch");
+  assert.equal(await browser.evaluate("document.querySelectorAll('#entries .sent-files:not([hidden])').length"), 0);
+  await go(project.id, project.title);
+  await until(() => browser.evaluate("document.querySelector('#draft-status').textContent.includes('lost send acknowledgement')"));
+  await browser.navigate("about:blank");
+  await browser.navigate(url);
+  await until(draftFiles, files => files.length === 1);
+  const sentFiles = () => browser.evaluate<string[]>(`[...document.querySelectorAll('#entries .user .sent-files button')].map(node => node.textContent)`);
+  assert.deepEqual(await until(sentFiles, files => files.length === 1), ["sample-inventory.csv · 31 B"]);
+  await activate(browser, "#send");
+  await until(draftFiles, files => files.length === 0);
+  assert.equal(faux.state.callCount, 1, "the retry after a lost response did not start another user turn");
+  assert.deepEqual(await sentFiles(), ["sample-inventory.csv · 31 B"]);
+  assert.equal(await draftLength(), 0);
+  const downloads = join(dir, "downloads");
+  await browser.allowDownloads(downloads);
+  await activate(browser, '.sent-files button[title="Download sample-inventory.csv"]');
+  assert.equal(await until(() => readFile(join(downloads, "sample-inventory.csv"), "utf8").catch(() => "")), await readFile(csv, "utf8"));
+  assert.equal(await browser.evaluate("location.href"), url);
+
+  await pick(notes);
+  await until(draftFiles, files => files.length === 1 && !files[0].includes("Uploading"));
+  // Optional PR evidence; captures only fixture content and never uses a real conversation.
+  if (process.env.ATTACHMENT_SCREENSHOTS) {
+    await draftText("Notes for the next pass.");
+    await browser.evaluate("document.fonts.ready.then(() => document.activeElement.blur())");
+    await browser.screenshot(join(process.env.ATTACHMENT_SCREENSHOTS, "chat-attachments-desktop.png"));
+    await browser.viewport(390, 720);
+    await browser.emulateTouch();
+    await browser.screenshot(join(process.env.ATTACHMENT_SCREENSHOTS, "chat-attachments-phone.png"));
+    await draftText("");
+  }
+  await browser.viewport(568, 320);
+  await browser.emulateTouch();
+  await touchButton(browser, "#send");
+  await until(sentFiles, files => files.length === 2);
+  await waitFor(browser, "the file-only reply", state => state.messages.includes("I received the notes."));
+  assert.deepEqual(await browser.evaluate(`Array.from(document.querySelectorAll('#entries .user')).map(node => [
+    node.querySelector('.card-body').textContent, node.querySelector('.sent-files button')?.title,
+  ])`), [["Please check the sample inventory.\n", "Download sample-inventory.csv"], ["", "Download inventory-notes.txt"]]);
+  assert.equal(await browser.evaluate("document.querySelectorAll('#entries .assistant .sent-files:not([hidden])').length"), 0);
   assert.deepEqual(browser.errors, []);
 });
 

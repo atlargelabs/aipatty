@@ -143,6 +143,36 @@ node src/cli.ts health          # compare the commit with the expected release S
 Chat, Gym and the Pages library serve their bundled Source Code Pro fonts from the same listener. No system
 font installation or access to a font CDN is needed.
 
+## Chat attachments
+
+No extra service or configuration is needed. The server writes file bytes under `--data-dir` (`$ROOT/data`
+with `--install-dir`), never into a release or working checkout. `uploads/.tmp/` holds in-progress and staged
+files. Once a submission is placed, its files move to `uploads/<durable-entry-id>/`. The upload directories
+and files are private (`0700`/`0600`); filenames on disk are opaque. The display name and byte count are in
+the conversation database, not part of the path. A paused host or browser reload does not lose admitted files.
+
+Uploads are limited to 16 MiB per file and a one-minute receive window, with up to six files and 48 MiB per
+message. Staging (including active uploads and queued messages) is limited to **12 files / 64 MiB per branch**
+and **64 files / 256 MiB for the host**. A stream without `Content-Length` reserves one full file's allowance
+until it completes. Remove a draft file to free its space, or wait for admitted messages to be placed. Unadmitted
+files expire 24 hours after upload and are cleaned by the running host or on its next start. Interrupted uploads
+are discarded; files whose upload reply never reached the browser may remain until expiry. A send rejected
+before admission leaves the draft files available for retry. A queued message that is withdrawn by Abort or a
+failed turn never gets a final directory; reselect its files to send them again. Archiving discards unsent drafts
+but does not cancel admitted work or remove files on placed messages.
+
+Placed files have no automatic expiry and remain downloadable on their message, including in descendants
+that actually inherited it. Downloads use the normal private chat listener, stream as attachments, and are not
+public links or inline previews. Recent attachment entry IDs are advertised to the agent, which can call
+`message_attachments` for paths visible in its branch, then use its existing local file tools. The lookup sends
+metadata, not file contents; if you ask the agent to read a file, data it chooses to read or summarize may go to
+the configured model. The server does not scan files for malware, extract documents or run their contents.
+
+The automatic **upgrade backup is SQLite only**, not uploaded bytes. For an operational backup, stop the host
+and copy `aipatty.sqlite` together with the entire `uploads/` tree (including `.tmp` for any queued files) to
+the same private backup. Restore them as a pair with the host stopped. Do not treat an `uploads/` directory
+or a database backup by itself as a complete attachment backup.
+
 ## Optional tailnet browser access
 
 Use [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) for a private HTTPS bookmark on a
@@ -302,7 +332,7 @@ Everything the upgrade keeps is in `$ROOT/upgrade/`:
 | --- | --- |
 | `upgrade.log` | What the supervisor did, with times. |
 | `server.log` | The output of the servers the supervisor started. |
-| `backup.sqlite` | The conversation database as the old release left it at the last switch (not app or Pages data). Replaced by the next upgrade. |
+| `backup.sqlite` | The conversation database as the old release left it at the last switch (not uploads, app or Pages data). Replaced by the next upgrade. |
 | `pending.json` | Present only between the switch and the new release passing its health check. |
 | `result.json` | An outcome waiting for a running server to post it. |
 

@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from "node:http";
 import { stripTypeScriptTypes } from "node:module";
 import type { Duplex } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import WebSocket, { WebSocketServer } from "ws";
 import { LOOPBACK } from "./config.ts";
 import type { AgentHost } from "./host.ts";
@@ -13,7 +14,9 @@ import { isPagesPath } from "./pages/index.ts";
 import { pagesLibraryApi } from "./pages/shared.ts";
 import { appCommand, appEntryKind, messageText, piRunApiPath, piRunId, shutdownHeader, streamState, streamUpdate, upgradeCommand, type StreamFrame } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
+import { attachmentEntry, uploadIds, uploadName } from "./uploads.ts";
 import { brandAssets, brandHeaders } from "./web/brand.ts";
+import { attachmentHeader, attachmentNameHeader, attachmentTimeoutMs, entryAttachments } from "./web/shared.ts";
 
 const defaultPage = 50;
 const maxPage = 100;
@@ -65,15 +68,74 @@ function positiveInt(value: string | null, field: string, max = Number.MAX_SAFE_
   return number;
 }
 
-function messageDraft({ content, requestId, whenBusy }: Record<string, unknown>): InputSubmissionDraft {
-  if (typeof content !== "string" || !content.trim()) throw new HttpError(400, "Expected non-empty content");
+function messageDraft({ content, requestId, whenBusy }: Record<string, unknown>, hasFiles: boolean): InputSubmissionDraft {
+  if (typeof content !== "string" || (!content.trim() && !hasFiles)) throw new HttpError(400, "Expected content or attachments");
   if (requestId !== undefined && (typeof requestId !== "string" || !requestId.trim() || requestId.length > 256)) {
     throw new HttpError(400, "requestId must be a non-empty string of at most 256 characters");
   }
   if (whenBusy !== undefined && whenBusy !== "followUp" && whenBusy !== "steer") {
     throw new HttpError(400, 'whenBusy must be "followUp" or "steer"');
   }
-  return { type: "input", content, requestId, whenBusy };
+  return { type: "input", content: content.trim() ? content : "", requestId, whenBusy };
+}
+
+async function handleAttachments(
+  agent: AgentHost, req: IncomingMessage, res: ServerResponse, branchId: string,
+  draftId?: string, messageId?: string, fileId?: string,
+) {
+  for (const [name, value] of Object.entries(pageHeaders)) res.setHeader(name, value);
+  res.setHeader("Cache-Control", "no-store");
+  requireMethod(req, res, fileId ? "GET" : draftId ? "DELETE" : "POST");
+  const marker = req.headersDistinct[attachmentHeader];
+  if (marker?.length !== 1 || marker[0] !== "1") throw new HttpError(403, "Missing attachment request header");
+  const branch = await agent.conversation(branchId);
+  if (!branch) throw new HttpError(404, "Conversation not found");
+  if (fileId) {
+    const entry = await attachmentEntry(branch, positiveInt(messageId!, "entry ID") as EntryId, ctx);
+    const file = entry && entryAttachments(entry).find(item => item.id === fileId);
+    if (!entry || !file) throw new HttpError(404, "Attachment not found in this branch");
+    const { handle } = await agent.uploads.open(entry.id, file).catch(error => {
+      console.error("Could not download attachment:", error);
+      throw new HttpError(503, "Attachment unavailable on the host");
+    });
+    try {
+      // RFC 8187; the fallback is constant and even quotes/percent escapes never reach an unquoted header field.
+      const encodedName = encodeURIComponent(file.name).replace(/['()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": file.size,
+        "Content-Disposition": `attachment; filename="attachment"; filename*=UTF-8''${encodedName}`,
+      });
+      await pipeline(handle.createReadStream({ autoClose: false }), res);
+    } finally {
+      await handle.close();
+    }
+    return;
+  }
+  if (draftId) {
+    await agent.uploads.discard(branch.id, draftId);
+    res.writeHead(204).end();
+    return;
+  }
+  const types = req.headersDistinct["content-type"];
+  if (types?.length !== 1 || types[0] !== "application/octet-stream" || req.headers["content-encoding"] !== undefined) {
+    throw new HttpError(415, "Expected unencoded application/octet-stream");
+  }
+  const names = req.headersDistinct[attachmentNameHeader];
+  const name = uploadName(names?.length === 1 ? names[0] : undefined);
+  const length = req.headers["content-length"];
+  const controller = new AbortController();
+  const onClose = () => controller.abort();
+  res.once("close", onClose);
+  const deadline = setTimeout(() => { controller.abort(); req.destroy(); }, attachmentTimeoutMs).unref();
+  try {
+    const file = await agent.uploads.stage(branch.id, name, length === undefined ? undefined : Number(length),
+      req.iterator({ destroyOnReturn: false }), controller.signal);
+    sendJson(res, 201, file);
+  } finally {
+    clearTimeout(deadline);
+    res.off("close", onClose);
+  }
 }
 
 async function conversationPage(conversation: Conversation, params: URLSearchParams) {
@@ -197,6 +259,12 @@ async function handleHttp(
     sendJson(res, 200, await agent.modelStatus(root));
     return;
   }
+  const attachments = /^\/api\/conversations\/(root|[1-9]\d*)\/attachments(?:\/([a-f0-9]{32})|\/([1-9]\d*)\/([a-f0-9]{32}))?$/.exec(pathname);
+  if (attachments) {
+    if (req.url !== pathname) throw new HttpError(404, "Not found");
+    await handleAttachments(agent, req, res, attachments[1], attachments[2], attachments[3], attachments[4]);
+    return;
+  }
   const route = /^\/api\/conversations\/([^/]+)(?:\/(messages|abort|fork|archive|title|model|thinking|search))?$/.exec(pathname);
   if (!route) throw new HttpError(404, "Not found");
   const [, id, action] = route;
@@ -208,20 +276,23 @@ async function handleHttp(
 
   if (action === "messages") {
     const body = await jsonBody(req);
-    if (typeof body.content === "string" && body.content.trim() === upgradeCommand) {
+    const files = uploadIds(body.attachments);
+    const isUpgrade = typeof body.content === "string" && body.content.trim() === upgradeCommand;
+    const command = appCommand(body.content);
+    if (files.length && (isUpgrade || command)) throw new HttpError(400, "Send this command without attachments");
+    if (isUpgrade) {
       // The operator's command, not a message: no model turn runs for it.
       if (!upgrade) throw new HttpError(409, "This server cannot upgrade itself");
       await upgrade(conversation);
       sendJson(res, 202, { upgrade: "started" });
       return;
     }
-    const draft = messageDraft(body);
-    const command = appCommand(body.content);
+    const draft = messageDraft(body, files.length > 0);
     if (command) {
       sendJson(res, 202, { notice: await agent.appCommand(conversation, command) });
       return;
     }
-    const submission = await agent.submit(conversation, draft);
+    const submission = await agent.submit(conversation, draft, undefined, files);
     sendJson(res, 202, { submissionId: submission.id });
   } else if (action === "abort") {
     await agent.abort(conversation);

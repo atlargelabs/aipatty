@@ -6,6 +6,7 @@ const paths = {
   trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13m-8 3v6m4-6v6",
   play: "M6 3v18l15-9Z",
   stop: "M5 5h14v14H5Z",
+  attach: "m20.5 11.5-8.8 8.8a5 5 0 0 1-7.1-7.1l9.4-9.4a3.5 3.5 0 0 1 5 5l-9.3 9.3a2 2 0 0 1-2.8-2.8l8.7-8.7",
   expand: "M14 4h6v6m0-6-6 6M4 14v6h6m-6 0 6-6",
   collapse: "M20 4l-6 6m0-6v6h6M4 20l6-6m-6 0h6v6",
 };

@@ -37,8 +37,8 @@ no daemon and no service registration.
   last-known-good release for rollback.
   - `$ROOT/work/`: working directory of aipatty's own tools, for inspection and scratch, not PR work.
   - `$ROOT/runs/`: disposable workspaces for [`pi` runs](#pi-runs).
-  - `$ROOT/data/`: the conversation SQLite database, logs, `apps/<id>/` data, and `pages.sqlite`
-    (app and Pages data are not in the upgrade backup), and later MCP configuration and sign-ins.
+  - `$ROOT/data/`: the conversation SQLite database, logs, `uploads/`, `apps/<id>/` data, and `pages.sqlite`
+    (only the conversation database is in the upgrade backup), and later MCP configuration and sign-ins.
   - `$ROOT/upgrade/`: the database backup of the last upgrade, its pending record, and the logs of the supervisor
     and of the servers it starts.
   - `$ROOT/pi/`: shared Pi sign-in, model cache, delegates settings and jobs.
@@ -193,6 +193,9 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   transcript is drawn by [the card pipeline](WEB-CARDS.md), an ordered list of pure steps that later features add to.
   A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math.
   Markdown can link to external HTTP(S) URLs and canonical `/pages/<id>/` paths without embedding them.
+  Browser file uploads stage under `uploads/.tmp/` and are bound to their submission in the same Durable
+  transaction as admission. Files promote to the globally unique entry ID on placement; download and the agent's
+  local path lookup check the message's branch ancestry. See [retention and limits](INSTALL.md#chat-attachments).
   Live previews and tool output stay plain text, except when a connected app's step asks for Markdown.
   Successful `publish_page` results use a dedicated sandboxed preview, not an app-provided card format.
 - **CLI:** the same API from a terminal.

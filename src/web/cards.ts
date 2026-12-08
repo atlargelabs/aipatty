@@ -10,7 +10,7 @@
  */
 import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { EntryRecord, LiveState, RunFailure, ToolSlot } from "@earendil-works/pi-durable";
-import { operatorNotice } from "./shared.ts";
+import { entryAttachments, operatorNotice } from "./shared.ts";
 
 /** What the pipeline reads: the selected branch's loaded entries, oldest first, and its live state. */
 export interface AgentData {
@@ -186,7 +186,7 @@ function callText(call: Pick<ToolCall, "name" | "arguments">): string {
  * joining, so that every later step works on one precard at a time:
  *
  * - an entry becomes a card per message, and an assistant message a card per run of text and per tool call, in
- *   the order they were written. Thinking is left out, as is a user or system message with no text;
+ *   the order they were written. Thinking is left out, as is a user or system message with no text or files;
  * - a tool result is given the call it answers, when that call is loaded;
  * - the live state adds, after the last entry: the answer being written, each unfinished tool call of the current
  *   round, and the failure of the newest run. A finished call has no live card: its result is in the transcript.
@@ -220,7 +220,9 @@ export function initial(data: AgentData, pane?: PaneRef): Derived {
       const label = heading(message.role);
       if (message.role !== "assistant") {
         const text = plainText(message.content);
-        if (text) precards.push({ ...settled, kind: "prose", key, label, text, message });
+        if (text || (message.role === "user" && entryAttachments(entry).length)) {
+          precards.push({ ...settled, kind: "prose", key, label, text, message });
+        }
         return;
       }
       const ids = new Set<string>();
