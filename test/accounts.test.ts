@@ -153,10 +153,10 @@ test("Accounts batch rejects any invalid file, stable-ID conflict or capacity ov
 
   const db = new DatabaseSync(join(dir, "accounts.sqlite"));
   try {
-    db.exec(`INSERT INTO accounts VALUES (1, 'Synthetic filler', 'synthetic filler', 'GBP');
-      WITH RECURSIVE entries(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM entries WHERE n < ${maxLedger - 1})
+    db.exec("INSERT INTO accounts VALUES (1, 'Synthetic filler', 'synthetic filler', 'GBP')");
+    db.prepare(`WITH RECURSIVE entries(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM entries WHERE n < ?)
       INSERT INTO transactions (id, account_id, datetime, day, details, payment_type, descriptor_key, amount_in, amount_out, kind, provenance)
-      SELECT n, 1, '2026-01-01', '2026-01-01', 'Fixture', '', 'fixture', 1, 0, 'unassigned', 'review' FROM entries;`);
+      SELECT n, 1, '2026-01-01', '2026-01-01', 'Fixture', '', 'fixture', 1, 0, 'unassigned', 'review' FROM entries`).run(maxLedger - 1);
   } finally { db.close(); }
   assert.ok(store.previewBatchImport({ ...args, files: [one] }).token);
   const over = store.previewBatchImport(corrected);

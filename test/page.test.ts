@@ -2398,6 +2398,9 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   await writeFile(csv, "date,details,amount,transaction_id\n2026-02-09,Example last page row,-5.00,csv-id");
   await writeFile(pdf2, syntheticPdf([textPage("Example separate statement row (GBP)", "2026-02-10   Cash   -2.00")]));
   await writeFile(bad, "date,details,amount\n2026-02-01,Synthetic invalid amount,-1.2345");
+  const largeCsvs = Array.from({ length: 5 }, (_, i) => join(dir, `padded-${i}.csv`));
+  await Promise.all(largeCsvs.map(file => writeFile(file,
+    "date,details,amount,ignored\n2026-02-01,Synthetic padded row,1," + " ".repeat(450 * 1024))));
   const base = `http://127.0.0.1:${api.port}/apps/accounts/`;
   const ledger = async () => (await (await fetch(base + "api/ledger")).json()).rows.length;
   const browser = await openBrowser(t);
@@ -2414,10 +2417,10 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   };
   const holdFirstPdf = async () => {
     faux.setResponses([responds(splitRows)]);
-    await evaluate("window.holdPdfReply = true");
+    await evaluate("window.holdReplyTo = 'pdf'");
     await tap("#pdf-consent");
     await tap("#preview-import");
-    await wait("typeof window.releasePdfReply === 'function'");
+    await wait("typeof window.releaseReply === 'function'");
   };
   await browser.navigate(`${base}?branch=${id}#import`);
   await wait("!document.getElementById('import').hidden");
@@ -2428,22 +2431,27 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
     window.pdfPosts = [];
     window.batchCommits = 0;
     window.fetch = async (url, options) => {
-      if (options?.method === 'POST' && url.includes('/api/import/pdf?')) {
-        window.pdfPosts.push([options.body.name, new Headers(options.headers).get('x-accounts-pdf-consent')]);
-        const reply = await actual(url, options);
-        if (window.holdPdfReply) {
-          window.holdPdfReply = false;
-          options.signal.addEventListener('abort', () => { window.pdfAborted = true; }, { once: true });
-          await new Promise(resolve => { window.releasePdfReply = resolve; });
-          window.releasePdfReply = null;
-        }
-        return reply;
-      }
-      if (options?.method === 'POST' && url.endsWith('/api/import/batch/commit')) window.batchCommits++;
-      return actual(url, options);
+      if (options?.method !== 'POST') return actual(url, options);
+      const endpoint = url.includes('/api/import/pdf?') ? 'pdf' : url.split('/').at(-1);
+      if (endpoint === 'pdf') window.pdfPosts.push([options.body.name, new Headers(options.headers).get('x-accounts-pdf-consent')]);
+      if (endpoint === 'commit') window.batchCommits++;
+      if (window.holdReplyTo !== endpoint) return actual(url, options);
+      window.holdReplyTo = null;
+      const reply = await actual(url, options);
+      window.heldAborted = options.signal.aborted;
+      options.signal.addEventListener('abort', () => { window.heldAborted = true; }, { once: true });
+      await new Promise(resolve => { window.releaseReply = resolve; });
+      window.releaseReply = null;
+      return reply;
     };
   }`);
   const mixed = [pdf1, csv, pdf2];
+  await choose([pdf1, ...largeCsvs]);
+  await wait("document.querySelector('#pdf-consent-text').textContent.includes('1 selected PDF')");
+  await tap("#pdf-consent");
+  await tap("#preview-import");
+  await wait("document.querySelector('#import-status').textContent.includes('exceeds 2 MiB of combined CSV text')");
+  assert.equal(await evaluate("window.pdfPosts.length"), 0, "preflight CSV size before sending any PDF");
   await choose(mixed);
   await disclosure("faux-accounts");
   await tap("#preview-import");
@@ -2453,20 +2461,28 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   await wait("document.querySelector('#import-status').textContent.includes('File 1: 01-synthetic.pdf')");
   await evaluate("document.querySelector('#import-form').dispatchEvent(new Event('submit', { cancelable: true }))");
   await choose([csv, bad]);
-  assert.equal(await evaluate("window.pdfAborted && !document.querySelector('#pdf-consent').checked"), true);
-  await evaluate("window.releasePdfReply()");
+  assert.equal(await evaluate("window.heldAborted && !document.querySelector('#pdf-consent').checked"), true);
+  await evaluate("window.releaseReply()");
   await tap("#preview-import");
   await wait("document.querySelector('#preview-rows section:nth-child(2)')?.textContent.includes('invalid.csv')");
   assert.match(await evaluate<string>("document.querySelector('#preview-rows section:nth-child(2)').textContent"), /at most 2 fractional digits/);
+  assert.match(await evaluate<string>("document.querySelector('#preview-summary').textContent"), /1 invalid/);
   assert.equal(await evaluate("document.querySelector('#commit-import').hidden"), true);
   assert.equal(faux.state.callCount, 1, "neither the cancelled preview nor the CSV-only selection starts another PDF");
   assert.equal(await ledger(), 0);
 
+  await choose([csv]);
+  await evaluate("window.holdReplyTo = 'preview'");
+  await tap("#preview-import");
+  await wait("typeof window.releaseReply === 'function'");
   await choose(mixed);
+  assert.equal(await evaluate("window.heldAborted"), true, "a changed selection aborts the batch preview POST too");
+  await evaluate("window.releaseReply()");
   await disclosure("faux-accounts");
+  assert.equal(await evaluate("document.querySelector('#import-preview').hidden"), true, "a late preview cannot resurrect the stale selection");
   await holdFirstPdf();
   await host.setModel({ provider: "faux", modelId: "faux-1" }, branch);
-  await evaluate("window.releasePdfReply()");
+  await evaluate("window.releaseReply()");
   await wait("document.querySelector('#import-status').textContent.includes('File 3: 03-synthetic.pdf — The selected PDF model changed')");
   await disclosure("faux-1");
   assert.equal(await evaluate("document.querySelector('#import-preview').hidden && !document.querySelector('#pdf-consent').checked"), true);

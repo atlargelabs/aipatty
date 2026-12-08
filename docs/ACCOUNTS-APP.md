@@ -23,7 +23,8 @@ read-only tools to that branch; it doesn't make the page private from other clie
    Retrying the same confirmation after a lost response is safe. Open **Ledger → Needs review** to classify new rows.
 
 Select at most 10 files, with a combined limit of 2 MiB of UTF-8 CSV text, counting both CSVs and the canonical CSV
-produced by PDF extraction. Per-file limits still apply. The preview uses the order shown, which is the order returned
+produced by PDF extraction. Accounts checks CSV encoding and size before beginning PDF extraction. Per-file limits
+still apply. The preview uses the order shown, which is the order returned
 by your browser's file picker.
 
 ### Searchable PDF (optional)

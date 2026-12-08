@@ -181,7 +181,7 @@ function previewRows(rows, currency) {
   return list;
 }
 function renderPreview(data, files, extracted) {
-  const total = { rowCount: 0, additions: 0, automatic: 0, skips: 0, overlaps: 0 };
+  const total = { rowCount: 0, additions: 0, automatic: 0, skips: 0, overlaps: 0, invalid: 0, conflicts: 0 };
   for (const file of data.files) for (const field of Object.keys(total)) total[field] += file[field];
   const counts = file => {
     const problems = file.invalid || file.conflicts ? `, ${file.invalid} invalid and ${file.conflicts} conflicting` : "";
@@ -236,7 +236,12 @@ $("import-form").addEventListener("submit", async event => {
   const selection = { account: importAccount.value, currency: importCurrency.value };
   const csvTexts = [], extracted = [];
   const encoder = new TextEncoder(), decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0, current = "", pdf = false;
+  let bytes = 0, current = "", extracting = false;
+  function keepCsv(index, csv) {
+    bytes += encoder.encode(csv).byteLength;
+    if (bytes > setup.maxBatchCsvBytes) throw new Error(`The batch exceeds ${setup.maxBatchCsvBytes / 1024 / 1024} MiB of combined CSV text. Choose fewer files.`);
+    csvTexts[index] = csv;
+  }
   try {
     if (!files.length || files.length > setup.maxBatchFiles) throw new Error(`Choose 1 to ${setup.maxBatchFiles} statement files.`);
     if (hasPdf && !accepted) {
@@ -244,49 +249,48 @@ $("import-form").addEventListener("submit", async event => {
       if (signal.aborted || !pdfModel) return;
       throw new Error("Accept the disclosed model before extracting PDF text, or choose CSV.");
     }
-    files.forEach((file, index) => {
-      const label = fileLabel(file, index);
-      if (isPdf(file)) {
-        if (file.size > accepted.maxPdfBytes) throw new Error(`${label} — Choose a PDF up to ${accepted.maxPdfBytes / 1024 / 1024} MiB.`);
-      } else if (file.size > setup.maxCsvBytes) {
-        throw new Error(`${label} — Choose a UTF-8 CSV up to ${setup.maxCsvBytes / 1024} KiB.`);
-      }
-    });
+    // Reject locally detectable size and encoding errors before sending any PDF text off-host.
     for (const [index, file] of files.entries()) {
       current = fileLabel(file, index);
-      pdf = isPdf(file);
-      setStatus("import-status", `${current} — ${pdf ? "Extracting PDF transactions for review…" : "Reading CSV…"}`);
-      let csv;
-      if (pdf) {
-        const result = await request("import/pdf", { branch, currency: selection.currency }, {
-          method: "POST", body: file, headers: {
-            "Content-Type": "application/pdf", [accepted.consentHeader]: accepted.consent,
-            [accepted.accountHeader]: encodeURIComponent(selection.account),
-          },
-          signal: AbortSignal.any([signal, AbortSignal.timeout(accepted.timeoutMs + 5_000)]),
-        });
-        csv = result.csv;
-        extracted[index] = result.rows;
-      } else {
-        try { csv = decoder.decode(await file.arrayBuffer()); }
-        catch { throw new Error("Could not read the file as UTF-8. Export or save it as UTF-8 CSV and try again."); }
+      if (isPdf(file)) {
+        if (file.size > accepted.maxPdfBytes) throw new Error(`Choose a PDF up to ${accepted.maxPdfBytes / 1024 / 1024} MiB.`);
+        continue;
       }
+      if (file.size > setup.maxCsvBytes) throw new Error(`Choose a UTF-8 CSV up to ${setup.maxCsvBytes / 1024} KiB.`);
+      setStatus("import-status", `${current} — Reading CSV…`);
+      let csv;
+      try { csv = decoder.decode(await file.arrayBuffer()); }
+      catch { throw new Error("Could not read the file as UTF-8. Export or save it as UTF-8 CSV and try again."); }
       if (signal.aborted) return;
-      bytes += encoder.encode(csv).byteLength;
-      if (bytes > setup.maxBatchCsvBytes) throw new Error(`The batch exceeds ${setup.maxBatchCsvBytes / 1024 / 1024} MiB of combined CSV text. Choose fewer files.`);
-      csvTexts.push(csv);
+      keepCsv(index, csv);
+    }
+    for (const [index, file] of files.entries()) {
+      if (!isPdf(file)) continue;
+      current = fileLabel(file, index);
+      extracting = true;
+      setStatus("import-status", `${current} — Extracting PDF transactions for review…`);
+      const { csv, rows } = await request("import/pdf", { branch, currency: selection.currency }, {
+        method: "POST", body: file, headers: {
+          "Content-Type": "application/pdf", [accepted.consentHeader]: accepted.consent,
+          [accepted.accountHeader]: encodeURIComponent(selection.account),
+        },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(accepted.timeoutMs + 5_000)]),
+      });
+      if (signal.aborted) return;
+      keepCsv(index, csv);
+      extracted[index] = rows;
     }
     current = "";
     setStatus("import-status", "Validating the batch…");
-    const data = await api("import/batch/preview", null, "POST", { ...selection, files: csvTexts });
+    const data = await api("import/batch/preview", null, "POST", { ...selection, files: csvTexts }, signal);
     if (signal.aborted) return;
     if (renderPreview(data, files, extracted)) upload = { account: data.account, currency: data.currency, files: csvTexts, token: data.token };
     setStatus("import-status", "");
   } catch (error) {
     if (signal.aborted) return;
-    const message = current && pdf && error instanceof TypeError ? "Could not complete the PDF request. Try again or use a CSV." : error.message;
+    const message = current && extracting && error instanceof TypeError ? "Could not complete the PDF request. Try again or use a CSV." : error.message;
     setStatus("import-status", current ? `${current} — ${message} No files were imported.` : message, true);
-    if (current && pdf) void loadPdfModel(); // A retry must disclose the current model again.
+    if (current && extracting) void loadPdfModel(); // A retry must disclose the current model again.
   } finally {
     if (!signal.aborted) {
       previewWork = undefined;
