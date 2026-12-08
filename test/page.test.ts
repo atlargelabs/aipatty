@@ -12,8 +12,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { startApi } from "../src/api.ts";
 import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
-import { pagePath, pagesLibraryApi, pagesPath, publishPageTool } from "../src/pages/shared.ts";
-import { piRunApiPath, upgradeEntryKind, type PiRunSnapshot } from "../src/protocol.ts";
+import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
+import { messageText, piRunApiPath, upgradeEntryKind, type PiRunSnapshot } from "../src/protocol.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fauxPages, pagesBrowserFixture } from "./fixtures/pages.ts";
 import { archivedPiRun, checkout, fauxConfig, fixture, realConfig, until } from "./helpers.ts";
@@ -55,10 +55,9 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
   const portFile = join(profile, "DevToolsActivePort");
   // The first launch on a cold machine, such as a CI runner, can take longer than the default wait.
   const port = await until(async () => (await readFile(portFile, "utf8").catch(() => "")).split("\n")[0], Boolean, 40_000);
-  const target = await until<{ type: string; webSocketDebuggerUrl: string } | undefined>(async () => {
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json() as { type: string; webSocketDebuggerUrl: string }[];
-    return targets.find(candidate => candidate.type === "page");
-  });
+  const targets = async () => (await (await fetch(`http://127.0.0.1:${port}/json`)).json()) as
+    { type: string; url: string; webSocketDebuggerUrl: string }[];
+  const target = await until(async () => (await targets()).find(candidate => candidate.type === "page"));
 
   const socket = new WebSocket(target!.webSocketDebuggerUrl);
   t.after(() => socket.close());
@@ -94,8 +93,8 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
     pending.set(id, { resolve, reject });
     socket.send(JSON.stringify({ id, method, params }));
   });
-  const evaluate = async <T>(expression: string): Promise<T> => {
-    const result = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }) as {
+  const evaluate = async <T>(expression: string, userGesture = false): Promise<T> => {
+    const result = await send("Runtime.evaluate", { expression, userGesture, returnByValue: true, awaitPromise: true }) as {
       result: { value: T }; exceptionDetails?: { text: string };
     };
     if (result.exceptionDetails) throw new Error(`In the page: ${result.exceptionDetails.text}`);
@@ -107,6 +106,7 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
   return {
     errors,
     evaluate,
+    async tabs() { return (await targets()).filter(target => target.type === "page").map(target => target.url); },
     async watchRequests() { await send("Network.enable"); return requested; },
     async onNewDocument(source: string) {
       const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", { source }) as { identifier: string };
@@ -725,7 +725,8 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
   const branch = await host.newBranch("Published from another branch");
   const { page } = await faux.publish(host, String(branch.id), { title: "Gym Analytics mockup", html: "<!doctype html><h1>Gym Analytics</h1>" });
   const managed = pagePath(page.id);
-  const missingId = "0f63e5c0a6ba46b1c7edc3722adda197";
+  const absolute = base + managed;
+  const missingId = "a".repeat(32);
   const missing = pagePath(missingId);
   const source = [
     "## Heading", "", "A **strong** and *emphasized* `word`.", "Next line.", "",
@@ -737,7 +738,17 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
     `[internal](${base}/api/shutdown) [alias](http://localhost:${api.port}/api/shutdown) [serve](${serve}/api/shutdown)`,
     "[credentials](https://someone@example.org/)", "",
     `[Open the interactive Gym Analytics mockup](${managed}) [Not published](${missing})`, "",
-    `[query](${managed}?x=1) [anchor](${managed}#1) [absolute](${base}${managed})`,
+    `[absolute](${absolute}) [angle](<${absolute}>) <${absolute}> [reference][managed] [external page](https://example.org${managed})`, "",
+    `[managed]: ${absolute} "Page title"`, "",
+    `${absolute} \`[code](${absolute})\``, "", // Bare URLs and links in code stay plain.
+    `[query](${managed}?x=1) [anchor](${managed}#1) [absolute query](${absolute}?) [absolute anchor](${absolute}#)`,
+    `[alias page](http://localhost:${api.port}${managed}) [serve page](${serve}${managed})`,
+    `[wrong scheme](${absolute.replace("http:", "https:")}) [wrong port](http://127.0.0.1${managed})`,
+    `[userinfo](${absolute.replace("://", "://@")}) [absolute library](${base}/pages/) [absolute asset](${base}/pages/preview.js)`,
+    `[encoded slash](${base}/pages%2F${page.id}/) [encoded id](${base}/pages/%61${missingId.slice(1)}/)`,
+    `[dot segment](${base}/pages/%2e/${page.id}/) [absolute traversal](${base}/pages/../pages/${page.id}/)`,
+    `[backslash repair](${base}\\pages\\${page.id}/) [escaped slash](${base}/pages\\/${page.id}/)`,
+    `[encoded Markdown entity](${absolute.replace(":", "&#58;")}) [absolute space](<${absolute} >)`,
     `[no slash](${managed.slice(0, -1)}) [uppercase](${pagePath(missingId.toUpperCase())}) [short](/pages/abc/)`,
     `[percent](/pages/%30${missingId.slice(1)}/) [backslash](/pages\\${page.id}/) [traversal](/pages/../pages/${page.id}/)`,
     `[other authority](//operator.example.invalid${managed}) [space](<${managed} >)`,
@@ -808,7 +819,9 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
       links: [["site", "https://example.org/path", "_blank", "noopener noreferrer"],
         ["http://example.com/", "http://example.com/", "_blank", "noopener noreferrer"],
         ["Open the interactive Gym Analytics mockup", managed, "_blank", "noopener noreferrer"],
-        ["Not published", missing, "_blank", "noopener noreferrer"]],
+        ["Not published", missing, "_blank", "noopener noreferrer"],
+        ...["absolute", "angle", absolute, "reference"].map(label => [label, managed, "_blank", "noopener noreferrer"]),
+        ["external page", `https://example.org${managed}`, "_blank", "noopener noreferrer"]],
       unsafe: false, raw: true, imagePlaceholder: true,
     });
   }
@@ -846,6 +859,12 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
     })`);
   assert.deepEqual(liveColors, savedColors);
   assert.deepEqual([liveBorder, savedBorder], ["dashed", "solid"]);
+  const clickPageLink = (label: string) => browser.evaluate(`[...document.querySelectorAll('#entries .user a[href]')]
+    .find(a => a.textContent === ${JSON.stringify(label)}).click()`, true);
+  for (const [index, label] of ["Open the interactive Gym Analytics mockup", "absolute"].entries()) {
+    await clickPageLink(label);
+    await until(async () => (await browser.tabs()).filter(url => url === absolute).length === index + 1);
+  }
   assert.deepEqual(browser.errors, []);
 });
 
@@ -1796,7 +1815,7 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
     });
     await tx.appendEntry(root.id, { kind: "test", model: [
       fauxAssistantMessage(`<iframe src="${jsPath}"></iframe> ${JSON.stringify(jsPage)}`),
-      result("formatter_probe", { ...jsPage, mode: "static" }, "Other tool has valid-looking page details"),
+      result("formatter_probe", { ...jsPage, mode: "static", [publishedPagesField]: [jsPage] }, "Other tool has valid-looking page details"),
       result(publishPageTool, jsPage, "Failed publish with valid-looking details", true),
       result(publishPageTool, { title, src: jsPath }, "Publish with invalid details"),
     ] });
@@ -1927,6 +1946,83 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   assert.equal(await browser.evaluate(`document.querySelector('${jsFrame}') === null && !document.querySelector('${preview} button')`), true);
   assert.equal(fixtureSite.reports.length, 2);
   await intact();
+});
+
+test("a saved codemode batch previews only its successful Pages and runs each interactive page on demand", { skip: !chrome, timeout: 60_000 }, async t => {
+  const faux = fauxPages();
+  const host = await openHost(fauxConfig(await fixture(t)), { models: faux.models });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}`;
+  const fixtureSite = await pagesBrowserFixture(t, (await host.newBranch("Empty script probe")).id);
+  const publish = (title: string, interactive: boolean) => `tools.publish_page(${JSON.stringify({
+    title, interactive, html: fixtureSite.html(interactive ? "interactive" : "static"),
+  })})`;
+  const browser = await openBrowser(t);
+  const requested = await browser.watchRequests();
+  const wait = (expression: string) => until(() => browser.evaluate<boolean>(expression));
+  const preview = '[data-format="page-preview"]';
+  const previews = `document.querySelectorAll(${JSON.stringify(preview)})`;
+  await browser.navigate(base);
+  const { result } = await faux.runCode(host, "root", `
+    const first = await ${publish("First script page", true)};
+    await ${publish("Static script page", false)};
+    await ${publish("Another script page", true)};
+    const pageId = first.slice(-33, -1);
+    await tools.publish_page({ pageId, title: "Renamed script page" });
+    try { await tools.publish_page({ pageId, interactive: false, title: "Rejected edit" }); } catch (error) { console.log(String(error)); }
+    console.log("Unrelated script output");
+    throw new Error("Fixture failed after publishing");
+  `);
+  assert.ok(result?.role === "toolResult" && result.isError, result && messageText(result));
+  const [first, staticPage, other] = (result.details as { [publishedPagesField]: PageDetails[] })[publishedPagesField];
+  const [firstPath, staticPath, otherPath] = [first, staticPage, other].map(page => pagePath(page.id));
+  const frame = (path: string) => `iframe[src="${path}"]`;
+  await wait(`${previews}.length === 3 && [...${previews}].every(group => group.querySelector('a'))`);
+  assert.deepEqual(await browser.evaluate(`Array.from(${previews}, group => [group.querySelector('strong').textContent,
+    group.querySelector('a').getAttribute('href'), group.querySelector('button')?.textContent || null,
+    group.querySelector('iframe')?.getAttribute('sandbox') ?? null])`), [
+    ["Renamed script page · JavaScript", firstPath, "Run inline", null],
+    ["Static script page · Static HTML", staticPath, null, ""],
+    ["Another script page · JavaScript", otherPath, "Run inline", null],
+  ]);
+  const output = await browser.evaluate<string>("document.querySelector('.tool-error .page-preview-output').textContent");
+  assert.match(output, /Cannot change.*execution mode.*Unrelated script output.*Fixture failed after publishing/s);
+  assert.ok(output.includes("publish_page (error)"), "keep the codemode error and child diagnostics");
+  await browser.evaluate(`document.querySelector(${JSON.stringify(frame(staticPath))}).scrollIntoView()`);
+  await until(() => fixtureSite.requests.includes("/static-render.svg"));
+  assert.ok(!fixtureSite.requests.some(path => path.endsWith("-script.svg")));
+  assert.ok(!requested.includes(base + firstPath) && !requested.includes(base + otherPath));
+
+  await browser.evaluate(`${previews}[0].querySelector('button').click()`);
+  await until(() => fixtureSite.reports.length === 1);
+  assert.equal(await browser.evaluate(`window.kept = document.querySelector(${JSON.stringify(frame(firstPath))}).contentWindow;
+    document.querySelector(${JSON.stringify(frame(firstPath))}).getAttribute('sandbox')`), "allow-scripts");
+  assert.ok(!requested.includes(base + otherPath), "the other interactive preview still needs its own click");
+
+  const fakeLink = `[Fake preview](${firstPath})`;
+  await faux.runCode(host, "root", `console.log(${JSON.stringify(fakeLink)}); return ${JSON.stringify({
+    [publishedPagesField]: [{ ...first, mode: "static" }],
+  })};`);
+  const lastResult = `[...document.querySelectorAll('.toolResult .card-body')].at(-1)`;
+  await wait(`${lastResult}.textContent.includes('Fake preview')`);
+  assert.deepEqual(await browser.evaluate(`[${previews}.length, ${lastResult}.childElementCount,
+    window.kept === document.querySelector(${JSON.stringify(frame(firstPath))}).contentWindow]`), [3, 0, true]);
+  const checks = requested.filter(url => url === base + pagesLibraryApi).length;
+  await browser.evaluate("window.dispatchEvent(new Event('focus'))");
+  await until(() => requested.filter(url => url === base + pagesLibraryApi).length > checks);
+  assert.equal(requested.filter(url => url === base + firstPath).length, 1, "redraws and checks do not rerun inline JS");
+
+  await browser.navigate("about:blank");
+  await browser.navigate(base);
+  await wait(`${previews}.length === 3 && [...${previews}].filter(group => group.querySelector('button')).length === 2`);
+  assert.equal(await browser.evaluate(`document.querySelectorAll('iframe').length`), 1, "a reload restores previews, not JS consent");
+  assert.equal(fixtureSite.reports.length, 1);
+  await browser.evaluate(`${previews}[2].querySelector('a').click()`, true);
+  await until(async () => (await browser.tabs()).includes(base + otherPath));
+  await until(() => fixtureSite.reports.length === 2);
+  assert.equal((fixtureSite.reports[1] as { embedded: boolean }).embedded, false);
+  assert.deepEqual(browser.errors, []);
 });
 
 test("app load and step failures fall back without leaking async results to another branch", { skip: !chrome, timeout: 60_000 }, async t => {

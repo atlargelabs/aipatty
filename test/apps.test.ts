@@ -58,6 +58,7 @@ test("apps opt branches into tools, discovery and instructions, including forks 
     const text = getCurrentSystemPrompt(request.messages);
     const instructions = [...text.matchAll(/Instruction for fixture (\w+)\./g)].map(match => match[1]);
     assert.deepEqual(instructions, expected);
+    assert.match(text, /Markdown links for external URLs.*\[Descriptive title\]\(\/pages\/<page-id>\/\).*backticks.*Run inline/);
     const names = getCurrentTools(request.messages).map(tool => tool.name);
     for (const builtIn of ["bash", "pi", "codemode", "tool_search", publishPageTool]) assert.ok(names.includes(builtIn), builtIn);
     assert.deepEqual(names.filter(name => name.endsWith("_probe")), expected.map(id => id + "_probe"));

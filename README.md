@@ -140,9 +140,11 @@ or `$$...$$` for display math. For multiline display, put the delimiters on thei
 block from surrounding prose with blank lines. To show literal delimiters, use a code span or escape each
 `$` or `\`. Dollar math gives Markdown links and code spans precedence; if a formula is ambiguous, prefer
 `\(...\)`. Single newlines in prose are preserved, and wide equations, tables, and code blocks scroll
-horizontally. Links open in a new tab and can be absolute HTTP(S) URLs outside aipatty's hosts or relative links
-of the exact form `/pages/<id>/` (32 lowercase hex characters, no query or fragment). Raw HTML is shown as text,
-and images are not loaded. Live previews (including partial tool arguments), tool cards, system
+horizontally. Links open in a new tab. Use ordinary Markdown links for external HTTP(S) URLs and
+`[Descriptive title](/pages/<id>/)` for managed Pages; don't wrap clickable links in backticks. An absolute
+Pages URL also works if its browser origin (scheme, hostname and port) matches chat's. Either form needs the
+exact `/pages/<id>/` path (32 lowercase hex characters, no query or fragment). Raw HTML is shown as text,
+and images are not loaded. Live previews (including partial tool arguments), ordinary tool output, system
 messages, notices, and the Pi run pane stay plain text. A [connected app](docs/CONNECTED-APPS.md) can have its
 own tools' results rendered as Markdown, as Gym does.
 
@@ -322,8 +324,12 @@ The **Pages** link in chat opens the instance's library: new links go to **Unsor
 sections, move or reorder links, and confirm deletion there. The library never runs page code. See
 [installation notes](docs/INSTALL.md#pages) for backups.
 
-Static pages preview in chat automatically. JavaScript pages require **Run inline** or **Open full page**.
-Both views sandbox the page away from chat, its storage, and its API. Use inline styles and, when requested,
+Successful publishes and edits preview in chat whether aipatty calls `publish_page` directly or from a codemode
+script. A script's result keeps its output and shows a preview for each distinct page it successfully published
+or edited, even if the script later reports an error. Older script results don't acquire previews retroactively.
+Static previews load automatically; JavaScript previews run only after you click that preview's **Run inline**.
+**Open full page** opens the page in a new tab. Both views sandbox the page away from chat, its storage, and its
+API. Use inline styles and, when requested,
 inline JavaScript. External requests come from your browser: APIs must accept an opaque (`null`) origin and
 satisfy browser CORS and mixed-content rules. This is browser isolation, not a network firewall; do not bundle
 credentials or data you would not send to an external site. Deletion removes the page and link, not old chat

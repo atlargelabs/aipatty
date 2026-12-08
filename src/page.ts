@@ -6,6 +6,7 @@
  * shell around it and the code that puts its cards on screen.
  */
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { pagePathPattern, pagesPath, pagesPreviewScript } from "./pages/shared.ts";
@@ -489,8 +490,28 @@ const markdown = markdownit({ html: false, breaks: true });
 const appHostnames = ${JSON.stringify(appHostnames.map(host => host.replace(/\.$/, "")))};
 // Inline the route pattern so chat startup doesn't depend on Pages assets being served.
 const pagePathPattern = ${pagePathPattern};
+function sameOriginPagePath(href) {
+  // Check the literal path, not URL.pathname, which repairs some noncanonical inputs.
+  // The authority cannot contain userinfo, escapes, backslashes or whitespace.
+  const raw = /^https?:\\/\\/[^/\\\\?#@%\\s\\x00-\\x1f\\x7f]+(\\/.*)$/i.exec(href);
+  if (!raw || !pagePathPattern.test(raw[1])) return;
+  try { if (new URL(href).origin === location.origin) return raw[1]; }
+  catch { /* Not an absolute Pages URL. */ }
+}
+const parseLinkDestination = markdown.helpers.parseLinkDestination;
+markdown.helpers = { ...markdown.helpers, parseLinkDestination(source, start, max) {
+  const parsed = parseLinkDestination(source, start, max);
+  // Inline links and references unescape Markdown before normalizeLink; don't add an exception for those spellings.
+  if (parsed.ok && sameOriginPagePath(parsed.str)) {
+    const raw = source.slice(start, parsed.pos);
+    if ((raw.startsWith("<") ? raw.slice(1, -1) : raw) !== parsed.str) return { ...parsed, ok: false };
+  }
+  return parsed;
+} };
 const normalizeLink = markdown.normalizeLink.bind(markdown);
 markdown.normalizeLink = href => {
+  const page = sameOriginPagePath(href);
+  if (page) return page;
   const normalized = normalizeLink(href);
   // Don't let normalization (e.g. trimming spaces) turn a noncanonical destination into a Pages link.
   return pagePathPattern.test(normalized) ? href : normalized;
@@ -737,7 +758,7 @@ function keepAtBottom(change) {
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
-${pagesAvailable ? "const drawPagePreview = pagePreviews(keepAtBottom);" : ""}
+${pagesAvailable ? `const drawPagePreview = pagePreviews(keepAtBottom, ${JSON.stringify(CODEMODE_TOOL_NAME)});` : ""}
 
 /** Change the transcript above what is shown, and keep what is shown where it is. */
 function keepBelow(change) {
