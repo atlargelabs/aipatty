@@ -37,8 +37,8 @@ no daemon and no service registration.
   last-known-good release for rollback.
   - `$ROOT/work/`: working directory of aipatty's own tools, for inspection and scratch, not PR work.
   - `$ROOT/runs/`: disposable workspaces for [`pi` runs](#pi-runs).
-  - `$ROOT/data/`: the conversation SQLite database, logs, `apps/<id>/` data, and `pages.sqlite`
-    (app and Pages data are not in the upgrade backup), and later MCP configuration and sign-ins.
+  - `$ROOT/data/`: the conversation SQLite database, logs, `uploads/`, `apps/<id>/` data, and `pages.sqlite`
+    (only the conversation database is in the upgrade backup), and later MCP configuration and sign-ins.
   - `$ROOT/upgrade/`: the database backup of the last upgrade, its pending record, and the logs of the supervisor
     and of the servers it starts.
   - `$ROOT/pi/`: shared Pi sign-in, model cache, delegates settings and jobs.
@@ -210,6 +210,10 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   user requests another theme. The server stores and serves the submitted bytes, without CSS injection or a
   rewrite of old or custom HTML. The sandbox allows only the exact packaged brand stylesheet and font URLs
   for external CSS and fonts; all other page capabilities and preview consent are unchanged.
+- **Chat attachments:** browser file uploads stage under `uploads/.tmp/` and are bound to their submission in
+  the same Durable transaction as admission. Files promote to the globally unique entry ID on placement;
+  download and the agent's local path lookup check the message's branch ancestry.
+  See [retention and limits](INSTALL.md#chat-attachments).
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
   must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match,

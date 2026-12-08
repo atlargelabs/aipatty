@@ -8,8 +8,7 @@ import { thinkingLevels, type BranchInfo } from "./branches.ts";
 import type { AgentHost } from "./host.ts";
 import { messageText } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
-
-
+import { entryAttachments } from "./web/shared.ts";
 
 const maxReadEntries = 50;
 const maxEntryText = 4_000;
@@ -103,8 +102,10 @@ export function treeExtension(getHost: () => AgentHost) {
       for (const entry of entries) {
         for (const message of entry.model ?? []) {
           let body = messageText(message);
-          if (!body) continue;
+          const files = message.role === "user" ? entryAttachments(entry).length : 0;
+          if (!body && !files) continue;
           if (body.length > maxEntryText) body = `${body.slice(0, maxEntryText)}… (${body.length - maxEntryText} more characters)`;
+          if (files) body += `${body ? " " : ""}[${files} attached ${files === 1 ? "file" : "files"}]`;
           lines.push(`[${entry.id}] ${message.role}: ${body}`);
         }
       }

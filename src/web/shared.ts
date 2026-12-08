@@ -7,6 +7,30 @@ import type { EntryRecord } from "@earendil-works/pi-durable";
 /** The kind of a transcript entry about an upgrade: `data.text` is shown to people and is not model context. */
 export const upgradeEntryKind = "aipatty.upgrade";
 export const appEntryKind = "aipatty.app";
+export const attachmentEntryKind = "aipatty.attachments";
+
+const MiB = 1024 * 1024;
+export const attachmentLimits = { fileBytes: 16 * MiB, messageBytes: 48 * MiB, messageFiles: 6 } as const;
+export const attachmentId = /^[a-f0-9]{32}$/;
+// Not CORS-safelisted. A cross-origin, opaque sandbox cannot send it, even on GET.
+export const attachmentHeader = "x-aipatty-attachment";
+export const attachmentNameHeader = "x-aipatty-filename";
+export const attachmentTimeoutMs = 60_000;
+
+export type Attachment = { id: string; name: string; size: number };
+
+export function isAttachment(value: unknown): value is Attachment {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { id, name, size } = value as Partial<Attachment>;
+  return typeof id === "string" && attachmentId.test(id) && typeof name === "string"
+    && typeof size === "number" && Number.isSafeInteger(size) && size >= 0;
+}
+
+export function entryAttachments(entry: Pick<EntryRecord, "kind" | "data">): readonly Attachment[] {
+  const { kind, data } = entry;
+  if (kind !== attachmentEntryKind || !data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(data.files)) return [];
+  return data.files.filter(isAttachment);
+}
 
 /** Operator notices are visible in the transcript, not in model context. */
 export function operatorNotice(entry: Pick<EntryRecord, "kind" | "data">): { label: string; text: string } | undefined {
@@ -21,6 +45,7 @@ export function isOwnMessage(entry: EntryRecord, branchId: number): boolean {
   return entry.conversationId === branchId && entry.kind !== "pi.compaction" && entry.kind !== "pi.reset"
     && (entry.model ?? []).some(message => {
       if (message.role !== "user" && message.role !== "assistant") return false;
+      if (message.role === "user" && entryAttachments(entry).length) return true;
       if (typeof message.content === "string") return !!message.content.trim();
       return message.content.some(block => (block.type === "text" && !!block.text.trim())
         || (message.role === "user" && block.type === "image"));

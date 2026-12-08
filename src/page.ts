@@ -31,7 +31,7 @@ export const pageAssets: ReadonlyMap<string, PageAsset> = new Map<string, PageAs
 
 /** Browser modules by URL: our own with types removed, plus pinned standalone ESM bundles. */
 export const pageModules: Readonly<Record<string, string>> = {
-  ...Object.fromEntries(["branch-tree", "cards", "icons", "math", "shared", "steps"].map(name => [
+  ...Object.fromEntries(["attachments", "branch-tree", "cards", "icons", "math", "shared", "steps"].map(name => [
     `/web/${name}.ts`, stripTypeScriptTypes(readFileSync(new URL(`./web/${name}.ts`, import.meta.url), "utf8")),
   ])),
   [markdownScriptPath]: readFileSync(new URL(import.meta.resolve("markdown-it/browser")), "utf8"),
@@ -85,10 +85,16 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
       <div id="live"></div>
     </section>
     <form id="composer">
-      <textarea id="input" rows="1" placeholder="Message" aria-label="Message" required></textarea>
+      <div id="draft">
+        <textarea id="input" rows="1" placeholder="Message" aria-label="Message"></textarea>
+        <input id="file-picker" type="file" multiple hidden>
+        <ul id="draft-files" aria-label="Draft attachments" hidden></ul>
+        <div id="draft-status" role="status" hidden></div>
+      </div>
       <div id="actions">
-        <button id="send" type="submit"></button>
+        <button id="send" type="submit" disabled></button>
         <button id="abort" type="button" disabled></button>
+        <button id="attach" type="button" disabled></button>
         <button id="expand" type="button" aria-expanded="false" aria-controls="input"></button>
       </div>
     </form>
@@ -112,11 +118,12 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
 
 export const pageJs = (appHostnames: readonly string[], pagesAvailable: boolean) => `import markdownit from ${JSON.stringify(markdownScriptPath)};
 import katex from ${JSON.stringify(katexScriptPath)};
+import { attachmentComposer, downloadAttachment, fileSize, requestId } from "/web/attachments.ts";
 import { createBranchTree } from "/web/branch-tree.ts";
 import { derive, scopeAppStep } from "/web/cards.ts";
 import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
-import { isOwnMessage, piRunApiPath } from "/web/shared.ts";
+import { entryAttachments, isOwnMessage, piRunApiPath } from "/web/shared.ts";
 import { builtInSteps, runIdOf } from "/web/steps.ts";
 ${pagesAvailable ? `import { pagePreviews } from "${pagesPreviewScript}";` : ""}
 
@@ -148,9 +155,10 @@ async function api(path, options = {}) {
   return value;
 }
 
-function notice(text) {
+function notice(text, copyDraft = false) {
   $("notice").textContent = text || "";
   $("notice").hidden = !text;
+  $("notice").classList.toggle("copy-draft", copyDraft);
 }
 
 function guard(fn) {
@@ -551,16 +559,14 @@ const formats = {
   markdown: mathMarkdown(markdown, katex),
 };
 
-function sendMessage(branch, content) {
-  // Unlike randomUUID, getRandomValues does not need a secure context.
-  const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
-  return api("/api/conversations/" + branch + "/messages", { method: "POST", body: { content, requestId, whenBusy: "followUp" } });
+function sendMessage(branch, message, signal) {
+  return api("/api/conversations/" + branch + "/messages", { method: "POST", body: { ...message, whenBusy: "followUp" }, signal });
 }
 
 // Carry out a button's action against the selected branch. These are all the actions there are (see Action in
 // src/web/cards.ts).
 async function act(action, button) {
-  if (action.type === "send") await sendMessage(app.branch, action.content);
+  if (action.type === "send") await sendMessage(app.branch, { content: action.content, requestId: requestId() });
   else if (action.type === "abort") await api("/api/conversations/" + app.branch + "/abort", { method: "POST" });
   else if (action.type === "fork") await forkAt(action.at);
   else if (action.type === "openPane") {
@@ -612,6 +618,30 @@ function drawCard(node, precard) {
     head.replaceChildren(head.firstChild, ...precard.links.map(linkNode), ...precard.buttons.map(buttonNode));
   }
   head.hidden = !precard.label && !precard.links.length && !precard.buttons.length;
+  const attached = precard.kind === "prose" && precard.message.role === "user" ? entryAttachments(precard.entry) : [];
+  let files = node.children[2];
+  const renderedFiles = attached.length ? JSON.stringify(attached) : "";
+  if (!renderedFiles) files?.remove();
+  else if (files?.dataset.items !== renderedFiles) {
+    if (!files) {
+      files = document.createElement("ul");
+      files.className = "sent-files";
+      files.setAttribute("aria-label", "Message attachments");
+      node.append(files);
+    }
+    files.dataset.items = renderedFiles;
+    files.replaceChildren(...attached.map(file => {
+      const li = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = file.name + " · " + fileSize(file.size);
+      button.title = "Download " + file.name;
+      button.setAttribute("aria-label", button.title);
+      button.addEventListener("click", guard(() => downloadAttachment(precard.branch, precard.entry.id, file)));
+      li.append(button);
+      return li;
+    }));
+  }
   ${pagesAvailable ? "if (drawPagePreview(body, precard)) return;" : ""}
   const format = Object.hasOwn(formats, precard.format) ? precard.format : "text";
   if (body.dataset.format !== format || bodyText.get(body) !== precard.text) {
@@ -841,6 +871,7 @@ async function selectBranch(id) {
   appKey = null;
   setAppSteps([]);
   app.branch = id;
+  composer.select(id);
   streamBusy = undefined;
   loadedMessageId = 0;
   app.entries = [];
@@ -854,9 +885,20 @@ async function selectBranch(id) {
   connect(id);
 }
 
+function reportArchive({ text, hadFiles }, copyDraft) {
+  const archived = hadFiles ? "Branch archived. Unsent files were discarded." : "Branch archived.";
+  if (text.trim() && copyDraft) {
+    notice(archived + " The current composer is unchanged. Copy any draft text you want to keep from below:\\n\\n" + text, true);
+  } else if (text.trim()) notice(archived + (hadFiles ? " Your draft text was kept;" : " Your draft was kept;")
+    + " sending it now goes to the root branch.");
+  else if (hadFiles) notice(archived);
+}
+
 async function leaveArchivedBranch() {
+  const rootHasDraft = composer.hasScopedDraft(rootId);
+  const discarded = composer.discard(app.branch);
   await selectBranch(rootId);
-  if ($("input").value.trim()) notice("Branch archived. Your draft was kept; sending it now goes to the root branch.");
+  reportArchive(discarded, rootHasDraft);
 }
 
 async function forkAt(at) {
@@ -891,6 +933,7 @@ $("skip-to-chat").addEventListener("click", event => {
 const expand = $("expand");
 drawButtonIcon($("send"), "play", "Send");
 drawButtonIcon($("abort"), "stop", "Abort");
+drawButtonIcon($("attach"), "attach", "Attach files");
 drawButtonIcon(expand, "expand", "Expand message box");
 expand.addEventListener("pointerdown", event => {
   // A tap during editing keeps the input focused; don't focus it when the keyboard is closed.
@@ -902,22 +945,13 @@ expand.addEventListener("click", () => {
   drawButtonIcon(expand, expanded ? "collapse" : "expand", expanded ? "Collapse message box" : "Expand message box");
 });
 
-let draftRevision = 0;
-$("input").addEventListener("input", () => { draftRevision++; });
+const composer = attachmentComposer({
+  input: $("input"), picker: $("file-picker"), attach: $("attach"), send: $("send"),
+  chips: $("draft-files"), status: $("draft-status"), reflow: keepChatPlace, post: sendMessage,
+});
 $("composer").addEventListener("submit", guard(async event => {
   event.preventDefault();
-  const send = $("send");
-  const branch = app.branch;
-  const revision = draftRevision;
-  const content = $("input").value;
-  if (send.disabled || branch === null || !content.trim()) return;
-  send.disabled = true;
-  try {
-    await sendMessage(branch, content);
-    if (branch === app.branch && revision === draftRevision) $("input").value = "";
-  } finally {
-    send.disabled = false;
-  }
+  await composer.submit();
 }));
 $("input").addEventListener("keydown", event => {
   if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
@@ -946,9 +980,12 @@ $("archive").addEventListener("click", guard(async () => {
   const branch = current();
   if (!branch || branch.id === rootId) return;
   const { id, title } = branch;
-  if (!confirm("Archive “" + title + "” (#" + id + ")? It will be removed from the sidebar, but its history and forks will be kept.")) return;
+  const conflict = $("input").value.trim() && composer.hasScopedDraft(rootId)
+    ? "\\n\\nThe root branch has its own draft. This branch's unsent text will be shown in a notice to copy, not added to that draft." : "";
+  if (!confirm("Archive “" + title + "” (#" + id + ")? It will be removed from the sidebar, but its history and forks will be kept." + conflict)) return;
   await api("/api/conversations/" + id + "/archive", { method: "POST" });
   if (app.branch === id) await leaveArchivedBranch();
+  else reportArchive(composer.discard(id), true);
   await refreshBranches();
 }));
 $("search").addEventListener("click", guard(async () => {

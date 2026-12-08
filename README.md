@@ -130,8 +130,9 @@ the masthead's branch ID and title are Phosphor while running, as are running br
 Archiving the selected branch returns the page to Main. In the message box, Enter sends on desktop and inserts a
 newline when the primary pointer is coarse and cannot hover (touch-first).
 Shift+Enter inserts a newline in either case. Use the cyan play button (**Send**) or ⌘/Ctrl+Enter (without Shift
-or Alt) to send. The dusty rose square (**Abort**) stops an active run. The violet corner arrows
-(**Expand/Collapse message box**) resize the draft box without changing its text.
+or Alt) to send. The dusty rose square (**Abort**) stops an active run. The green paperclip (**Attach files**)
+opens the file picker, and the violet arrows (**Expand/Collapse message box**) resize the draft without changing
+its text. The four controls form one square.
 
 The transcript shows a card for each message, and for an assistant message one for each run of text and each
 tool call, in the order they were written. Labels and accents distinguish user, assistant, tool call and result
@@ -168,6 +169,21 @@ Refused requests have no run. A finished run opens at the bottom too and remains
 deleted if its archive is retained. Output depends on the available logs and is a bounded excerpt, not a complete
 transcript. It can contain sensitive information printed by the run. Anyone allowed to reach aipatty, including
 through Tailscale Serve if enabled, can read these archives.
+
+### Message attachments
+
+Select one or more files with the paperclip. The files appear below the draft with their names and sizes. Wait
+for uploads to finish, then send with or without text. Remove a file with its **×** button. Drafts with files
+stay on their original branch; the same tab can recover finished uploads after a reload. If a send's reply is
+lost, send the unchanged draft again to retry without creating a duplicate message.
+
+Files appear as download buttons on the **User** message that carries them, including in forks that inherited
+that message. The agent can ask `message_attachments` for local paths by transcript entry ID and read them when
+needed. Uploading does not run files, render previews, or automatically send their bytes to a model. The CLI
+still sends text only, and `/upgrade`, `/connect` and `/disconnect` must be sent without files.
+
+Limits: **16 MiB per file, six files and 48 MiB per message**. CSV, images, PDFs and other binary files can all
+be attached. Unsent uploads expire after 24 hours. See [storage, quotas and backup](docs/INSTALL.md#chat-attachments).
 
 ## Install
 
@@ -396,10 +412,17 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
 - `PUT /api/conversations/:id/thinking` with `{ level }`
 - `GET /api/conversations/:id/search?q=&limit=&before=`: `{ matches: [{ entryId, role, excerpt }], before }`,
   newest first; pass `before` back for the next page
-- `POST /api/conversations/:id/messages` with `{ content, requestId?, whenBusy?: "followUp" | "steer" }`. The
-  content `/upgrade` starts an [upgrade](#upgrade) instead: `202 { "upgrade": "started" }`, or 409 when the server
+- `POST /api/conversations/:id/messages` with `{ content, requestId?, whenBusy?: "followUp" | "steer", attachments? }`.
+  `attachments` is an array of staged IDs for this branch. With files, `requestId` is required, `content` can be
+  an empty string, and operator commands are rejected before taking effect. The normal `202 { submissionId }`
+  acknowledges admission, not placement. Reuse the request ID only to retry the same send. The content `/upgrade` starts an [upgrade](#upgrade) instead: `202 { "upgrade": "started" }`, or 409 when the server
   is busy or not a managed install. `/connect`, `/connect <id>` and `/disconnect <id>` return `202 { notice }`
   without a model turn. App mutations are refused with 409 while the branch is busy.
+- `/api/conversations/:id/attachments` requires `X-Aipatty-Attachment: 1` and does not enable CORS.
+  `POST` takes a raw `application/octet-stream` body and `X-Aipatty-Filename` (a percent-encoded UTF-8 label),
+  returning `201 { id, name, size }`. `DELETE /attachments/:fileId` discards an unadmitted upload from this
+  branch. `GET /attachments/:entryId/:fileId` returns only the file as an attachment and only if that entry
+  belongs to the branch's history. No endpoint lists files on disk.
 - `POST /api/conversations/:id/abort` (returns once the conversation is idle)
 - `WS /api/conversations/:id/stream` sends one `state` frame (the newest 50 entries and the live state), then an
   `update` frame per change: the live state plus any `appended` entries, without the window. An `apps` list is

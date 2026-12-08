@@ -27,6 +27,7 @@ import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, usageCost, type AppCommand } from "./protocol.ts";
 import { treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
+import { Uploads, uploadsExtension } from "./uploads.ts";
 
 /** Reviewed modules only; not runtime configuration. */
 const connectedApps: readonly ConnectedApp[] = [gymApp, accountsApp];
@@ -50,6 +51,7 @@ export interface ModelStatus {
 
 export interface AgentHost {
   harness: Harness;
+  uploads: Uploads;
   /** Instance-wide, absent only if Pages failed to open at startup. */
   pages?: Pages;
   app(id: string): OpenApp | undefined;
@@ -88,7 +90,7 @@ export interface AgentHost {
   search(conversation: Conversation, query: string, options?: { limit?: number; before?: number }):
     Promise<{ matches: SearchMatch[]; before: number | null }>;
   totalCost(): Promise<number>;
-  submit(conversation: Conversation, draft: InputSubmissionDraft, context?: Context): Promise<Submission>;
+  submit(conversation: Conversation, draft: InputSubmissionDraft, context?: Context, files?: readonly string[]): Promise<Submission>;
   /** Withdraw queued inputs and abort the running turn; resolves once the conversation is idle. */
   abort(conversation: Conversation): Promise<void>;
   /** Throw 409 unless scheduling runs: a wait or an abort would resume work blocked on an unavailable model. */
@@ -172,6 +174,8 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
   registry.install(createCodemodeExtension({ sandbox }));
   registry.install(createToolSearchExtension());
   registry.install(piExtension(() => runs));
+  let uploads: Uploads;
+  registry.install(uploadsExtension(() => uploads, (id, context) => harness.conversation(id, context)));
   // The tools need the host, which needs the open Harness: they reach it through this binding.
   let host: AgentHost | undefined;
   registry.install(treeExtension(() => {
@@ -307,6 +311,8 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
         if (conversation && (await status(conversation)).modelStatus === "unavailable") blocked.add(id);
       }
     }
+    uploads = new Uploads(config.dataDir, harness);
+    await uploads.start();
     if (!blocked.size) harness.resume();
     // Branches recovered while others were still blocked: their aborted work settles once scheduling resumes.
     const recovered: Conversation[] = [];
@@ -400,6 +406,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       harness,
       runs,
       pages,
+      uploads,
       app: id => apps.get(id)?.opened,
       async appProblems() {
         const attached = await Promise.all((await branchRecords()).map(({ id }) => markers(id)));
@@ -446,6 +453,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       async close() {
         // First, so interrupted runs are left for the next start to report, not settled as aborts.
         await runs.close();
+        await uploads.stop();
         await harness.close(ctx);
         await closed;
       },
@@ -489,6 +497,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
           await target.configure({ model: next, thinkingLevel }, ctx);
           if (!recovering) return;
           blocked.delete(target.id);
+          uploads.kick();
           recovered.push(target);
           if (blocked.size) return;
           harness.resume();
@@ -531,6 +540,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       async archive(target) {
         if (target.id === ROOT_CONVERSATION_ID) throw new HttpError(400, "The root branch cannot be archived");
         await target.commit(async tx => { (await tx.doc(BranchDoc, target.id)).archived = true; }, ctx);
+        uploads.kick();
       },
       async fork(from, { title, at, before }, context = ctx) {
         context.abortSignal?.throwIfAborted();
@@ -584,11 +594,14 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
         return { matches, before: null };
       },
       totalCost,
-      submit(target, draft, context) {
+      submit(target, draft, context, files) {
         return onBranch(target, () => exclusive(async () => {
           if (upgrading) throw new HttpError(409, "An upgrade is in progress; send again when it has finished");
           await assertAvailable(target);
-          const submission = await target.submit(draft, ctx);
+          const submission = files?.length
+            ? (await harness.submission(await uploads.admit(target, draft, files, ctx), ctx))!
+            : await target.submit(draft, ctx);
+          if (files?.length) uploads.kick();
           logFailure(submission);
           return submission;
         }, context));
@@ -603,6 +616,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
             await target.abort(ctx);
           } finally {
             aborting.delete(target.id);
+            uploads.kick();
           }
         });
       },
