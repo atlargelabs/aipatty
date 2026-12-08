@@ -70,6 +70,11 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   assert.equal((await raw(font, { Host: "other.example.ts.net:8443", Origin: "null" })).status, 403);
   assert.equal((await raw("/web/./fonts/SourceCodePro-Regular.ttf", { Origin: "null" })).status, 403);
   assert.equal((await request(font, { headers: { Origin: "https://elsewhere.example" } })).status, 403);
+  for (const [header, value] of [["Cookie", "session=fixture"], ["Authorization", "Bearer fixture"]]) {
+    const response = await request(font, { headers: { Origin: "null", [header]: value } });
+    assert.equal(response.status, 403, header);
+    assert.equal(response.headers.get("access-control-allow-origin"), null, header);
+  }
   assert.equal((await request(font, { method: "OPTIONS", headers: { Origin: "null" } })).status, 403);
   assert.equal((await request("/web/fonts/SourceCodePro-LICENSE.txt")).status, 404);
   const independent = String((await host.newBranch("Independent branch")).id);

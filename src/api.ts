@@ -91,8 +91,9 @@ async function handleHttp(
   agent: AgentHost, health: Health, req: IncomingMessage, res: ServerResponse,
   tailscale?: URL, shutdown?: (res: ServerResponse) => void, upgrade?: (conversation: Conversation) => Promise<void>,
 ) {
-  // Fonts are fetched with anonymous CORS from the sandbox. Match only the fixed, unnormalized asset URLs.
-  const sandboxFont = req.method === "GET" && brandFontPaths.includes(req.url ?? "");
+  // Fonts use anonymous CORS from the sandbox: exact asset URLs only, with no credentials.
+  const sandboxFont = req.method === "GET" && brandFontPaths.includes(req.url ?? "")
+    && req.headers.cookie === undefined && req.headers.authorization === undefined;
   const { url: { pathname, searchParams }, origin } = requestUrl(req, tailscale, sandboxFont);
   const rawPath = req.url!.split("?", 1)[0];
   if (isPagesPath(pathname) || isPagesPath(rawPath)) {
