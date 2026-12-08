@@ -295,6 +295,17 @@ not an access-control boundary. The Gym database is separate from the conversati
 upgrade backup. A restart that changes a branch's app configuration can stop its interrupted turn with a
 notice to resend.
 
+## Connected apps: Accounts
+
+Open `/apps/accounts/` on the private aipatty listener, or send `/connect accounts` while idle and tap **Accounts**
+above that branch's chat. Import a bank CSV with a preview, review the ledger, and optionally teach exact-in-account
+rules for future imports. The overview separates income, spending after refunds, savings and unassigned money, one
+currency at a time. Every category has an explicit **Other**; an unknown category stays in review.
+
+See the [Accounts guide](docs/ACCOUNTS-APP.md) for the CSV format, manual Taildrop flow, overlap checks, and private
+backups. There is no bank connection or automatic upload. Page operations stay local; if you query Accounts in chat,
+the model provider may receive the requested summary. The ledger is not in the `/upgrade` backup.
+
 ## Pages
 
 Ask aipatty in any branch to publish standalone HTML. No setup, app connection, new port, or restart is needed.

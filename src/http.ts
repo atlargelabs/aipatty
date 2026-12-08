@@ -21,8 +21,8 @@ export function sendJson(res: ServerResponse, status: number, value: unknown): v
 
 const maxBody = 64 * 1024;
 
-export async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  if (Number(req.headers["content-length"]) > maxBody) throw new HttpError(413, "Request body too large");
+export async function jsonBody(req: IncomingMessage, maxBytes = maxBody): Promise<Record<string, unknown>> {
+  if (Number(req.headers["content-length"]) > maxBytes) throw new HttpError(413, "Request body too large");
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new HttpError(415, "Expected application/json");
   }
@@ -30,7 +30,7 @@ export async function jsonBody(req: IncomingMessage): Promise<Record<string, unk
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > maxBody) throw new HttpError(413, "Request body too large");
+    if (size > maxBytes) throw new HttpError(413, "Request body too large");
     chunks.push(chunk);
   }
   let value: unknown;

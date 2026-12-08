@@ -1902,6 +1902,156 @@ test("app load and step failures fall back without leaking async results to anot
   assert.deepEqual(browser.errors, []);
 });
 
+test("Accounts on a phone imports, learns from selected rows, and charts a later statement", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const side = await host.newBranch("Example finance");
+  const base = `http://127.0.0.1:${api.port}`;
+  const browser = await openBrowser(t);
+  await browser.viewport(375, 780);
+  const requests = await browser.watchRequests();
+  const evaluate = browser.evaluate;
+  const wait = async (expression: string) => {
+    try { await until(() => evaluate<boolean>(expression)); }
+    catch (error) {
+      throw new Error(`Accounts page did not reach ${expression}: ${await evaluate("location.pathname + ': ' + (document.getElementById('startup')?.innerText ?? document.title)")}; ${browser.errors.join("; ")}`, { cause: error });
+    }
+  };
+  const tap = (selector: string) => evaluate(click(selector));
+  const hasText = (selector: string, text: string) => wait(`document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(text)})`);
+  const set = (id: string, value: string) => evaluate(`{
+    const input = document.getElementById(${JSON.stringify(id)});
+    input.value = ${JSON.stringify(value)};
+    for (const kind of ['input', 'change']) input.dispatchEvent(new Event(kind, { bubbles: true }));
+  }`);
+  const upload = async (csv: string) => {
+    await evaluate(`{
+      const files = new DataTransfer();
+      files.items.add(new File([${JSON.stringify(csv)}], 'example.csv', { type: 'text/csv' }));
+      const field = document.getElementById('import-file');
+      field.files = files.files;
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    }`);
+    await tap("#preview-import");
+    await wait("!document.getElementById('import-preview').hidden");
+  };
+  const noScroll = async () => assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+  const header = "date,details,payment_type,amount,transaction_id\r\n";
+  await browser.navigate(`${base}/#${side.id}`);
+  await waitFor(browser, "the example finance branch", state => state.title === "Example finance");
+  await compose(browser, "/connect accounts");
+  await wait(`document.querySelector('#card-header a[href="/apps/accounts/?branch=${side.id}"]') !== null`);
+  await tap("#card-header a");
+  await wait("document.getElementById('no-accounts')?.hidden === false");
+  await assertBranding(browser, "Accounts", "Accounts · aipatty");
+  assert.equal(await evaluate("document.getElementById('chat-link').getAttribute('href')"), `/#${side.id}`);
+
+  await tap("#no-accounts a");
+  await set("import-account", "Example checking");
+  await set("import-currency", "GBP");
+  await upload("\uFEFF" + header + '2026-01-04,"<b>Example & Market</b>, Till 2",Card,-1.10,m1\r\n' +
+    '2026-01-05T18:00,"<b>Example & Market</b>, till 2",Card,-2.30,m2\r\n');
+  await hasText("#preview-summary", "2 new (0 automatic)");
+  assert.equal(await evaluate("document.querySelector('#preview-rows b') === null"), true, "statement text stays literal");
+  await noScroll();
+  await tap("#commit-import");
+  await hasText("#import-status", "Imported 2 transactions");
+  await tap("#import-status a");
+  await hasText("#ledger-status", "2 need review");
+  await tap(".ledger-card button");
+  await hasText("#edit-original", "2026-01-05T18:00");
+  await wait("!document.getElementById('edit-fields').hidden");
+  await set("edit-kind", "expense");
+  await set("edit-category", "Household");
+  await set("edit-subcategory", "Other");
+  await set("edit-merchant", "Example Market");
+  await tap("#match-heading");
+  await tap("#match-rows input");
+  await tap("#save-rule");
+  await hasText("#edit-effect", "1 other selected rows");
+  await tap("#edit-fields button[type=submit]");
+  await hasText("#notice", "1 other rows updated. Rule saved and enabled.");
+  await hasText("#ledger-status", "0 need review");
+  await set("ledger-queue", "all");
+  await tap("#ledger-form button");
+  await hasText(".ledger-card:nth-child(1)", "Category: Household · Operator-approved");
+  await hasText(".ledger-card:nth-child(2)", "Subcategory: Other · Automatic");
+  await set("ledger-to", "2026-01-04");
+  await tap("#ledger-form button");
+  await wait("document.querySelectorAll('.ledger-card').length === 1");
+  await tap(".accounts-header a[href='#rules']");
+  await hasText(".rule-card", "Active · Example checking · GBP · money out");
+
+  await tap(".accounts-header a[href='#import']");
+  await upload(header + '2026-01-07,"<b>EXAMPLE & MARKET</b>, till 2",Card,-3.20,m3\r\n' +
+    '2026-01-05,Example pharmacy,Card,-5.00,h1\r\n');
+  await hasText("#preview-summary", "2 new (1 automatic)");
+  await tap("#commit-import");
+  await hasText("#import-status", "Imported 2 transactions");
+  await tap("#import-status a");
+  await hasText("#ledger-status", "1 need review");
+  assert.deepEqual(await evaluate("['ledger-account','ledger-currency','ledger-to'].map(id => document.getElementById(id).value)"), ["Example checking", "GBP", ""]);
+  await tap(".ledger-card button");
+  await hasText("#edit-original", "Example pharmacy");
+  await wait("!document.getElementById('edit-fields').hidden");
+  await set("edit-kind", "expense");
+  await set("edit-category", "Health");
+  await set("edit-subcategory", "Other");
+  await set("edit-merchant", "Example pharmacy");
+  await tap("#edit-fields button[type=submit]");
+  await hasText("#ledger-status", "0 need review");
+
+  await tap(".accounts-header a[href='#dashboard']");
+  await hasText("#totals", "11.60 GBP");
+  await hasText(".block-svg rect title", "Household · 6.60 GBP");
+  await hasText(".block-legend button", "Household");
+  await tap(".block-legend button");
+  await hasText(".block-legend button", "Other");
+  await tap(".block-legend button");
+  await hasText(".block-legend", "Example Market");
+  await wait("document.querySelectorAll('#trend-chart .trend-svg circle').length === 2");
+  await set("scope-from", "2026-01-04");
+  await set("scope-to", "2026-01-07");
+  await tap("#scope-form button");
+  await set("trend-period", "week");
+  await set("trend-dimension", "subcategory");
+  await tap("#trend-form button");
+  await wait("document.querySelectorAll('#trend-chart polyline').length === 2");
+  await hasText("#trend-chart", "Health / Other");
+  await hasText("#trend-chart", "Household / Other");
+  await hasText("#trend-chart", "2025-12-29");
+  await tap("#series-controls input:checked");
+  await wait("document.querySelectorAll('#trend-chart polyline').length === 1");
+  await set("trend-category", "Household");
+  await set("trend-subcategory", "Other");
+  await set("trend-merchant", "EXAMPLE MARKET");
+  await tap("#trend-form button");
+  await hasText("#trend-chart .period-detail", "5.50 GBP");
+  await noScroll();
+  await browser.viewport(1280, 900);
+  await noScroll();
+  await tap("#review-summary a");
+  await wait("location.hash === '#ledger'");
+  assert.deepEqual(await evaluate("['ledger-currency','ledger-account','ledger-from','ledger-to'].map(id => document.getElementById(id).value)"), ["GBP", "", "2026-01-04", "2026-01-07"]);
+
+  await tap(".accounts-header a[href='#import']");
+  await set("import-account", "Example second account");
+  await upload(header + "2026-01-08,Example cafe,Card,-2.20,c1\r\n");
+  await evaluate(`{
+    const fetchActual = window.fetch.bind(window);
+    window.fetch = (url, ...args) => url === '/apps/accounts/api/setup'
+      ? Promise.resolve(new Response('{"error":"Synthetic refresh failure"}', { status: 503 }))
+      : fetchActual(url, ...args);
+  }`);
+  await tap("#commit-import");
+  await hasText("#import-status", "Imported 1 transactions");
+  await hasText("#notice", "Reload Accounts");
+  assert.equal(await evaluate("document.querySelector('#import-status a') === null"), true, "a failed refresh does not offer an incorrectly scoped review link");
+  assert.ok(requests.filter(url => /^https?:/.test(url)).every(url => url.startsWith(base + "/")), "Accounts needs only the existing private listener");
+  assert.deepEqual(browser.errors, []);
+});
+
 test("Gym phone logging and a Faux coaching turn share the same actual workouts", { skip: !chrome, timeout: 60_000 }, async t => {
   const dir = await fixture(t);
   const faux = fauxProvider();

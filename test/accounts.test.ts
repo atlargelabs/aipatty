@@ -1,0 +1,303 @@
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
+import assert from "node:assert/strict";
+import { stat } from "node:fs/promises";
+import { get } from "node:http";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { startApi } from "../src/api.ts";
+import { maxCsvBytes, maxImportRows, parseCsv } from "../src/apps/accounts/csv.ts";
+import { taxonomy, type Fields } from "../src/apps/accounts/model.ts";
+import { blocks, totals, trend } from "../src/apps/accounts/report.ts";
+import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
+import { openHost } from "../src/host.ts";
+import { messageText } from "../src/protocol.ts";
+import { fauxConfig, fixture } from "./helpers.ts";
+
+const header = "date,details,payment_type,amount,transaction_id\n";
+const input = (rows: string, account = "Example current", currency = "GBP") => ({ account, currency, csv: header + rows });
+const expense = (category = "Household", subcategory = "Groceries", merchant = "Example Market") =>
+  ({ kind: "expense", category, subcategory, merchant } as const);
+
+function commit(store: AccountsStore, args: ReturnType<typeof input>, acceptOverlap = false) {
+  const preview = store.previewImport(args);
+  assert.deepEqual(preview.errors, []);
+  return store.commitImport({ ...args, token: preview.token, acceptOverlap });
+}
+async function open(t: TestContext) {
+  const store = openAccountsStore(await fixture(t));
+  t.after(store.close);
+  return store;
+}
+
+test("Accounts CSV preserves original data and date precision; parses exact currency minor units", () => {
+  const { rows, errors } = parseCsv('\uFEFFTransaction Date,Payment Details,Type,Credit,Debit,Bank Transaction ID,Ignored\r\n' +
+    '2024-02-29,"Store, ""Main""\r\n  branch",Card,,12.30,a-1,unused\r\n' +
+    '2024-03-01T23:22:15.10-05:00,  Cash detail  ,Credit,13.04,0,a-2,unused\r', "GBP");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows, [
+    { line: 2, datetime: "2024-02-29", day: "2024-02-29", statementTime: null,
+      details: 'Store, "Main"\r\n  branch', paymentType: "Card", amountIn: 0, amountOut: 1230, sourceId: "a-1" },
+    { line: 4, datetime: "2024-03-01T23:22:15.10-05:00", day: "2024-03-01", statementTime: "232215100000000",
+      details: "  Cash detail  ", paymentType: "Credit", amountIn: 1304, amountOut: 0, sourceId: "a-2" },
+  ]);
+  const parsed = (value: string) => parseCsv(header + "2026-01-01,Example,Card," + value + ",", "JPY");
+  assert.equal(parsed("-100").rows[0].amountOut, 100);
+  assert.match(parsed("10.0").errors[0], /at most 0 fractional digits/);
+  assert.equal(parseCsv(header + "2026-01-01,Example,Card,+7.012,", "KWD").rows[0].amountIn, 7012);
+  const invalid = parseCsv(header + "2025-02-29,Example,Card,-1.00,\n01/02/2026,Example,Card,3.10,\n" +
+    "2026-02-14T26:10,Example,Card,3.10,\n2026-02-14,Example,Card,3.123,\n2026-01-01,Example,Card,-0,\n2026-02-14,Too few", "GBP");
+  assert.equal(invalid.invalid, 6);
+  assert.deepEqual(invalid.errors.map(error => error.match(/^Line \d+/)?.[0]), ["Line 2", "Line 3", "Line 4", "Line 5", "Line 6", "Line 7"]);
+  assert.match(parseCsv("date,details,amount_in,amount_out\n2026-02-07,Example,+1,3", "GBP").errors[0], /non-negative/);
+  assert.match(parseCsv("date,details,amount_in,amount_out\n2026-02-07,Example,1,3", "GBP").errors[0], /not both/);
+  assert.match(parseCsv("date,details,amount,currency\n2026-02-07,Example,-3,USD", "GBP").errors[0], /must be GBP/);
+  assert.throws(() => parseCsv('date,details,amount\n2026-02-07,"unclosed,-2', "GBP"), /line 2.*not closed/);
+  assert.throws(() => parseCsv("date,datetime,details,amount\n2026-02-07,2026-02-07,Same date,-2", "GBP"), /only one column for datetime/);
+  assert.throws(() => parseCsv(input("2026-02-07,Example,Card,-2,\n".repeat(maxImportRows + 1)).csv, "GBP"), /data rows/);
+  assert.throws(() => parseCsv("X".repeat(maxCsvBytes + 1), "GBP"), /at most.*KiB/);
+});
+
+test("Accounts previews atomically; stable IDs and explicit no-ID overlaps preserve legitimate duplicates", async t => {
+  const store = await open(t);
+  const one = "2026-04-03,Example kiosk,Card,-2.05,\n";
+  const twice = input(one.repeat(2));
+  assert.equal(store.previewImport(twice).additions, 2);
+  assert.equal(store.ledger({}).rows.length, 0);
+  assert.throws(() => store.commitImport(twice), /preview is no longer current/);
+  const broken = input(one + "2026-04-05,Example input,Card,-5.009,\n");
+  assert.equal(store.previewImport(broken).invalid, 1);
+  assert.throws(() => store.commitImport(broken), /Fix the invalid/);
+  assert.deepEqual(store.accounts(), []);
+  assert.deepEqual(commit(store, twice), { added: 2, skipped: 0, repeated: false });
+  const copy = { ...twice, csv: "\uFEFF" + twice.csv.replaceAll("\n", "\r\n") };
+  assert.deepEqual(commit(store, copy), { added: 0, skipped: 2, repeated: true });
+
+  const overlap = input(one + "2026-04-04,Something new,Card,-5.01,\n");
+  const preview = store.previewImport(overlap);
+  assert.deepEqual([preview.additions, preview.overlaps, preview.flagged[0].line], [2, 1, 2]);
+  assert.throws(() => store.commitImport({ ...overlap, token: preview.token }), /explicitly confirm/);
+  assert.equal(commit(store, overlap, true).added, 2);
+  assert.equal(commit(store, overlap).added, 0);
+
+  const known = "2026-04-05,Identical purchase,Card,-1.02,bank-1\n";
+  assert.equal(commit(store, input(known.repeat(2) + known.replace("bank-1", "bank-2"))).added, 2);
+  const old = store.ledger({}).rows.find(row => row.sourceId === "bank-1")!;
+  store.edit(old.id, { ...expense(), token: store.editPreview(old.id).token });
+  const next = known + known.replace("bank-1", "bank-3");
+  const retry = input(next, "  EXAMPLE CURRENT  ");
+  const request = { ...retry, token: store.previewImport(retry).token };
+  assert.deepEqual(store.commitImport(request), { added: 1, skipped: 1, repeated: false });
+  assert.deepEqual(store.commitImport(request), { added: 0, skipped: 2, repeated: true }, "a retry with the original preview token is a no-op");
+  assert.equal(store.editPreview(old.id).row.provenance, "approved");
+  const conflict = input(one + next.replaceAll("-1.02", "-1.03"));
+  assert.equal(store.previewImport(conflict).conflicts, 2);
+  assert.throws(() => store.commitImport(conflict), /conflicting/);
+  assert.equal(store.editPreview(old.id).row.amountOut, 102);
+  assert.equal(store.previewImport(input(one.trimEnd() + "bank-new\n")).overlaps, 1, "an ID cannot disambiguate a prior row without one");
+  assert.equal(store.previewImport(input(next, "Example other", "USD")).additions, 2, "IDs are scoped to one account");
+  assert.throws(() => store.previewImport(input(next, "Example current", "USD")), /already uses GBP/);
+  assert.equal(store.ledger({}).rows.length, 7);
+  const differentIds = input(known + known.replace("bank-1", " bank-1"), "Example other");
+  assert.equal(commit(store, differentIds).added, 2);
+  assert.deepEqual(store.ledger({ account: "Example other" }).rows.map(row => row.sourceId).sort(), [" bank-1", "bank-1"]);
+});
+
+test("Accounts import is atomic even when SQLite aborts halfway through a write", async t => {
+  const dir = await fixture(t);
+  const store = openAccountsStore(dir);
+  t.after(store.close);
+  const db = new DatabaseSync(join(dir, "accounts.sqlite"));
+  try {
+    db.exec(`CREATE TRIGGER reject_fixture_row BEFORE INSERT ON transactions
+      WHEN NEW.source_id = 'reject' BEGIN SELECT RAISE(ROLLBACK, 'synthetic ledger write failure'); END;`);
+  } finally { db.close(); }
+  const rows = input("2026-04-03,Example shop,Card,-1.00,ok\n2026-04-04,Example shop,Card,-2.01,reject\n");
+  assert.throws(() => commit(store, rows), /synthetic ledger write failure/);
+  assert.deepEqual(store.accounts(), []);
+  assert.deepEqual(store.ledger({}).rows, []);
+});
+
+test("Accounts recent rows sort by printed time without altering their original precision", async t => {
+  const store = await open(t);
+  const expected = ["2026-02-07T10:15:59.1+01:00", "2026-02-07T10:15:59.09Z", "2026-02-07T10:15:59Z", "2026-02-07T10:15Z", "2026-02-07"];
+  commit(store, input(expected.toReversed().map((date, i) => `${date},Fixture purchase,Debit,-1.01,x-${i}\n`).join("")));
+  assert.deepEqual(store.ledger({}).rows.map(row => row.datetime), expected);
+  assert.deepEqual(store.transactionSummaries({ currency: "GBP" }).transactions.map(row => row.datetime), expected);
+});
+
+test("Accounts rules are exact, direction- and account-scoped; backfill and pause survive reopening", async t => {
+  const dir = await fixture(t);
+  let store = openAccountsStore(dir);
+  t.after(() => store.close());
+  commit(store, input('2026-04-01,"Example   Market",Card,-1.00,human\n2026-04-02,Example Market,Card,-2.00,old\n' +
+    '2026-04-03,example market,Card,-3.03,held\n2026-04-04,Example Market,Card,-4.04,seed\n' +
+    '2026-04-04,Example Market Reference,Card,-4.00,other\n2026-04-04,Example Market,Card,1.00,return\n'));
+  commit(store, input("2026-04-04,Example Market,Card,-4.04,other-account\n", "Example savings"));
+  const find = (id: string) => store.ledger({}).rows.find(row => row.sourceId === id)!;
+  const seed = find("seed").id;
+  const approve = find("human").id;
+  store.edit(approve, { ...expense("Personal", "Other", "Human exception"), token: store.editPreview(approve).token });
+  let preview = store.editPreview(seed);
+  assert.deepEqual([preview.eligible, preview.protected, preview.automatic], [2, 1, 0]);
+  assert.throws(() => store.edit(seed, { ...expense(), token: preview.token, past: [approve], saveRule: true }), /eligible/);
+  assert.equal(find("seed").provenance, "review");
+  assert.deepEqual(store.rules(undefined).rows, []);
+  assert.throws(() => store.edit(seed, { ...expense("Personal", "Groceries"), token: preview.token }), /belonging/);
+  store.edit(seed, { ...expense(), token: preview.token, past: [find("old").id], saveRule: true });
+  assert.equal(find("seed").provenance, "approved");
+  assert.equal(find("old").provenance, "automatic");
+  assert.equal(find("held").provenance, "review");
+  const enabled = input("2026-04-06,  eXaMpLe market  ,Card,-7.09,new\n2026-04-06,Example Market,Credit,5.00,different-direction\n");
+  assert.equal(store.previewImport(enabled).automatic, 1);
+  commit(store, enabled);
+  const paused = input("2026-04-07,Example Market,Card,-8.90,paused\n");
+  const stale = store.previewImport(paused);
+  const ruleId = store.editPreview(seed).rule!.id;
+  store.pauseRule(ruleId, { paused: true });
+  assert.throws(() => store.commitImport({ ...paused, token: stale.token }), /no longer current/);
+  assert.equal(store.previewImport(paused).automatic, 0);
+  commit(store, paused);
+
+  store.close();
+  store = openAccountsStore(dir);
+  preview = store.editPreview(seed);
+  assert.deepEqual([preview.eligible, preview.automatic, preview.rule?.paused], [4, 2, 1]);
+  store.pauseRule(ruleId, { paused: false });
+  assert.throws(() => store.edit(seed, { ...expense(), token: preview.token, saveRule: true }), /preview has changed/);
+  const result = store.edit(seed, { ...expense("Household", "Other", "Market corrected"), token: store.editPreview(seed).token, past: "all", saveRule: true });
+  assert.equal(result.updated, 4);
+  assert.equal(store.editPreview(seed).rule?.id, ruleId, "the same rule is corrected, not duplicated");
+  commit(store, input("2026-04-08,Example Market,Card,-2.35,future\n"));
+  for (const id of ["old", "held", "new", "paused", "future"]) {
+    const row = find(id);
+    assert.deepEqual([row.category, row.subcategory, row.merchant, row.provenance], ["Household", "Other", "Market corrected", "automatic"]);
+  }
+  for (const id of ["other", "return", "different-direction", "other-account"]) assert.equal(find(id).provenance, "review");
+  assert.equal(find("human").merchant, "Human exception");
+  assert.equal(find("human").details, "Example   Market");
+  assert.equal(find("new").details, "  eXaMpLe market  ");
+});
+
+test("Accounts reports use statement dates and integer currency totals; kinds and group pairs stay distinct", async t => {
+  for (const subcategories of Object.values(taxonomy)) assert.equal(subcategories.filter(value => value === "Other").length, 1);
+  const store = await open(t);
+  const entries: [string, string, string, Partial<Fields>][] = [
+    ["2025-12-31T23:30:00-05:00", "shirts", "-3.10", expense("Personal", "Clothing", "Example store")],
+    ["2026-01-04", "kids clothes", "-8.21", expense("Kids", "Clothing", "Example store")],
+    ["2026-01-05", "refund", "2.02", { ...expense("Kids", "Clothing", "example STORE"), kind: "refund" }],
+    ["2026-01-05", "fees", "-1.01", expense("Financial", "Other", "Example bank")],
+    ["2026-01-05", "unallocated rebate", "0.57", { kind: "refund" }],
+    ["2026-01-05", "travel credit", "4.52", { ...expense("Travel", "Other", "Example travel"), kind: "refund" }],
+    ["2026-01-06", "income", "100.00", { kind: "income", category: "Income", subcategory: "Other" }],
+    ["2026-01-06", "savings counterpart", "-40.00", { kind: "transfer" }],
+    ["2026-01-06", "repayment sent", "-80.00", { kind: "transfer" }],
+    ["2026-01-06", "repayment received", "80.00", { kind: "transfer" }],
+    ["2026-01-06", "unknown out", "-17.70", { kind: "unassigned" }],
+    ["2026-01-06", "unknown in", "12.34", { kind: "unassigned" }],
+  ];
+  function add(account: string, list: typeof entries, currency = "GBP") {
+    commit(store, input(list.map(([day, details, amount], i) => `${day},${details},Synthetic,${amount},id-${i}\n`).join(""), account, currency));
+    const rows = store.ledger({ account }).rows;
+    list.forEach(([, , , fields], index) => {
+      const row = rows.find(row => row.sourceId === `id-${index}`)!;
+      store.edit(row.id, { ...fields, token: store.editPreview(row.id).token });
+    });
+  }
+  add("Example current", entries);
+  add("Example savings", [["2026-01-06", "deposit", "40.00", { kind: "savings" }], ["2026-01-07", "withdrawal", "-5.00", { kind: "savings" }]]);
+  add("Example yen", [["2026-01-06", "income", "10000", { kind: "income", category: "Income", subcategory: "Bonus" }]], "JPY");
+  const rows = store.reportRows({ currency: "GBP" });
+  assert.deepEqual(totals(rows), { transactions: 14, needsReview: 3, income: 10000, expenses: 1232, refunds: 711, spending: 521,
+    unallocatedSpending: -57, unallocatedCount: 1, savingsIn: 4000, savingsOut: 500, savingsNet: 3500,
+    transfers: 3, unassigned: 2, unassignedIn: 1234, unassignedOut: 1770 });
+  assert.equal(totals(store.reportRows({ currency: "JPY" })).income, 10000);
+  assert.throws(() => store.reportRows({}), /supported currency/);
+  assert.equal(blocks(rows, {}).entries.find(entry => entry.category === "Travel")?.net, -452);
+  assert.equal(blocks(rows, { category: "Kids", subcategory: "Clothing" }).entries[0].net, 619);
+  assert.equal(store.ledger({ queue: "review" }).rows.length, 3);
+  const weekly = trend(rows, { period: "week", dimension: "subcategory", merchant: "EXAMPLE store" });
+  assert.deepEqual(weekly.buckets, ["2025-12-29", "2026-01-05"]);
+  assert.deepEqual(weekly.series.map(line => [line.label, line.values]), [["Kids / Clothing", [821, -202]], ["Personal / Clothing", [310, 0]]]);
+  for (const period of ["year", "month"]) {
+    const grouping = trend(rows, { period, dimension: "merchant", merchant: "example store" });
+    assert.deepEqual(grouping.buckets, [period === "year" ? "2025-01-01" : "2025-12-01", "2026-01-01"]);
+    assert.deepEqual(grouping.series[0].values, [310, 619]);
+  }
+  const daily = trend(store.reportRows({ currency: "GBP", from: "2026-01-03", to: "2026-01-06" }),
+    { period: "day", from: "2026-01-03", to: "2026-01-06", category: "Kids", subcategory: "Clothing" });
+  assert.deepEqual(daily.series[0].values, [0, 821, -202, 0]);
+  assert.equal(trend(rows, { period: "day", from: "2024-01-01" }).limited, true);
+});
+
+test("Accounts uses private host routes and attaches only bounded, read-only summaries to a connected branch", { timeout: 20_000 }, async t => {
+  const dir = await fixture(t);
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(dir), { models });
+  const api = await startApi(host, { ok: true, commit: "test", startedAt: "now", version: "0" }, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}`;
+  const page = await fetch(base + "/apps/accounts/");
+  assert.equal(page.status, 200, "page access does not require a branch connection");
+  assert.equal(page.headers.get("cache-control"), "no-store");
+  assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'self'; style-src 'self'; connect-src 'self'/);
+  const badHost = await new Promise<number | undefined>((resolve, reject) => {
+    get(base + "/apps/accounts/api/ledger", { headers: { Host: `outside.example:${api.port}` } }, response => {
+      response.resume(); resolve(response.statusCode);
+    }).on("error", reject);
+  });
+  assert.equal(badHost, 403);
+  const post = (path: string, body: unknown, origin = base) => fetch(base + "/apps/accounts/api/" + path,
+    { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const rows = input(Array.from({ length: 12 }, (_, i) => `2026-02-07,Original details ${i},Payment marker,-1.01,bank-private-${i}\n`).join(""));
+  assert.equal((await post("import/preview", rows, "https://outside.example")).status, 403);
+  const draft = await (await post("import/preview", rows)).json() as { token: string; additions: number };
+  assert.equal(draft.additions, 12);
+  assert.equal((await post("import/commit", { ...rows, token: draft.token })).status, 200);
+  const actual = await fetch(base + "/apps/accounts/api/ledger");
+  assert.equal(actual.headers.get("cache-control"), "no-store");
+  assert.match(await actual.text(), /Original details/);
+  assert.equal((await stat(join(dir, "apps", "accounts"))).mode & 0o777, 0o700);
+
+  const reply = fauxAssistantMessage("Done.");
+  const root = (await host.conversation("root"))!;
+  const side = await host.newBranch("Finance example");
+  const conversation = (await host.conversation(String(side.id)))!;
+  const turn = async (branch: typeof root) => assert.equal((await (await host.submit(branch, { type: "input", content: "Synthetic Accounts check" })).wait(ctx)).status, "done");
+  let seen: string[] = [], system = "";
+  const observe = (request: Parameters<typeof getCurrentTools>[0]) => {
+    seen = getCurrentTools(request).map(tool => tool.name).filter(name => name.startsWith("accounts_"));
+    system = getCurrentSystemPrompt(request);
+    return reply;
+  };
+  faux.setResponses([request => observe(request.messages)]);
+  await turn(root);
+  assert.deepEqual(seen, []);
+  assert.doesNotMatch(system, /Accounts is a private finance ledger/);
+  const command = await fetch(`${base}/api/conversations/${side.id}/messages`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: "/connect accounts" }),
+  });
+  assert.equal(command.status, 202);
+  assert.deepEqual(await host.branchApps(conversation), ["accounts"]);
+  faux.setResponses([fauxAssistantMessage([
+    fauxToolCall("accounts_totals", { currency: "GBP", from: "2026-02-07", to: "2026-02-07" }, { id: "total" }),
+    fauxToolCall("accounts_transactions", { currency: "GBP" }, { id: "summary" }),
+  ], { stopReason: "toolUse" }), request => observe(request.messages)]);
+  await turn(conversation);
+  assert.deepEqual(seen.sort(), ["accounts_totals", "accounts_transactions"]);
+  assert.match(system, /selected model provider may receive/);
+  const results = (await conversation.entries({}, 30, undefined, ctx)).items.flatMap(entry => entry.model ?? []).filter(message => message.role === "toolResult");
+  const report = (id: string) => {
+    const result = results.find(message => message.toolCallId === id)!;
+    assert.equal(result.isError, false, messageText(result));
+    const text = messageText(result);
+    assert.doesNotMatch(text, /Original details|Payment marker|bank-private/);
+    return JSON.parse(text);
+  };
+  assert.deepEqual([report("total").minorDigits, report("total").unassignedOut], [2, 1212]);
+  assert.equal(report("summary").transactions.length, 10);
+  assert.equal(report("summary").more, true);
+});
