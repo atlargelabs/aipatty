@@ -262,7 +262,9 @@ database and needs no such step.
 Pages is available in every branch without setup or `/connect`. Open **Pages** in chat or visit `/pages` on the
 same hostname and port as chat. At startup the server opens or creates `pages.sqlite` in its data directory
 (`$ROOT/data` in a normal managed install, `$ROOT/faux` in Faux mode, or the directory passed as `--data-dir`).
-If the database cannot be opened, chat still runs; check server output for the Pages startup error.
+If the database cannot be opened, chat still runs; check server output for the Pages startup error. Share the
+canonical relative `/pages/<id>/` link in Markdown so it works from either the SSH-forwarded or tailnet chat URL.
+Full managed Pages URLs in saved Markdown must match the browser's current origin.
 
 `pages.sqlite` stays outside the release and survives ordinary restarts and upgrades. The upgrade backup does
 **not** include it. To back it up, stop the server and copy the file to a private location after the process

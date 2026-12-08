@@ -1,5 +1,5 @@
 import type { Precard } from "../web/cards.ts";
-import { pagePath, pagesLibraryApi, publishPageTool, readPageDetails, type PageDetails, type PageSection } from "./shared.ts";
+import { pagePath, pagesLibraryApi, publishedPagesField, publishPageTool, readPageDetails, type PageDetails, type PageSection } from "./shared.ts";
 
 type Availability = "available" | "missing";
 interface Preview {
@@ -55,8 +55,10 @@ function update(preview: Preview, preserveScroll: PreserveScroll, status?: Avail
   }
 }
 
-export function pagePreviews(preserveScroll: PreserveScroll) {
+export function pagePreviews(preserveScroll: PreserveScroll, codemodeTool: string) {
   const previews = new WeakMap<HTMLElement, Preview>();
+  // A settled result is immutable. Keep its preview DOM (including running frames) on stream redraws.
+  const drawn = new WeakSet<HTMLElement>();
   let queued = false;
   let revision = 0;
   function checkPreviews() {
@@ -66,7 +68,7 @@ export function pagePreviews(preserveScroll: PreserveScroll) {
     queueMicrotask(async () => {
       queued = false;
       const current = ++revision;
-      const shown = [...document.querySelectorAll<HTMLElement>('.card-body[data-format="page-preview"]')];
+      const shown = [...document.querySelectorAll<HTMLElement>('[data-format="page-preview"]')];
       if (!shown.length) return;
       let ids: Set<string> | undefined;
       try {
@@ -90,13 +92,7 @@ export function pagePreviews(preserveScroll: PreserveScroll) {
   window.addEventListener("focus", checkPreviews);
   window.addEventListener("pageshow", event => { if (event.persisted) checkPreviews(); });
 
-  /** This is deliberately not a card format: an app step's format/text cannot create an iframe. */
-  return function drawPagePreview(body: HTMLElement, precard: Precard): boolean {
-    const page = precard.kind === "toolResult" && precard.message.toolName === publishPageTool && precard.message.isError === false
-      ? readPageDetails(precard.message.details) : undefined;
-    if (!page) return false;
-    const existing = previews.get(body);
-    if (existing?.page.id === page.id && body.dataset.format === "page-preview") return true;
+  function drawPreview(body: HTMLElement, page: PageDetails) {
     const heading = document.createElement("strong");
     heading.textContent = `${page.title} · ${page.mode === "static" ? "Static HTML" : "JavaScript"}`;
     const controls = document.createElement("div");
@@ -107,6 +103,34 @@ export function pagePreviews(preserveScroll: PreserveScroll) {
     body.dataset.format = "page-preview";
     body.replaceChildren(heading, controls, message);
     previews.set(body, { page, controls, message, body });
+  }
+
+  /** This is deliberately not a card format: an app step's format/text cannot create an iframe. */
+  return function drawPagePreview(body: HTMLElement, precard: Precard): boolean {
+    if (precard.kind !== "toolResult") return false;
+    if (drawn.has(body)) return true;
+    const { toolName, details, isError } = precard.message;
+    if (toolName === publishPageTool && isError === false) {
+      const page = readPageDetails(details);
+      if (!page) return false;
+      drawPreview(body, page);
+    } else if (toolName === codemodeTool) {
+      const receipts = (details as { [publishedPagesField]?: unknown } | undefined)?.[publishedPagesField];
+      if (!Array.isArray(receipts)) return false;
+      const pages = receipts.map(readPageDetails).filter(page => page !== undefined);
+      if (!pages.length) return false;
+      const output = document.createElement("div");
+      output.className = "page-preview-output";
+      output.textContent = precard.text;
+      body.classList.add("page-preview-batch");
+      body.replaceChildren(output);
+      for (const page of pages) {
+        const group = document.createElement("div");
+        drawPreview(group, page);
+        body.append(group);
+      }
+    } else return false;
+    drawn.add(body);
     checkPreviews();
     return true;
   };

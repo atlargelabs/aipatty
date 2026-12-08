@@ -1,5 +1,6 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, type Tool } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools, type Tool } from "@earendil-works/pi-ai";
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -17,9 +18,11 @@ export function fauxPages() {
   let next = 0;
   async function turn(host: AgentHost, branch: string, call?: ReturnType<typeof fauxToolCall>) {
     let tools: Tool[] | undefined;
+    let prompt = "";
     const reply = fauxAssistantMessage("Faux Pages turn finished.");
     faux.setResponses([request => {
       tools = getCurrentTools(request.messages);
+      prompt = getCurrentSystemPrompt(request.messages);
       return call ? fauxAssistantMessage(call, { stopReason: "toolUse" }) : reply;
     }, ...(call ? [reply] : [])]);
     const conversation = (await host.conversation(branch))!;
@@ -27,21 +30,24 @@ export function fauxPages() {
     assert.ok(tools);
     const result = call && (await conversation.entries({}, 10, undefined, ctx)).items.flatMap(entry => entry.model ?? [])
       .find(message => message.role === "toolResult" && message.toolCallId === call.id);
-    return { tools, result };
+    return { tools, result, prompt };
   }
   const runPublish = (host: AgentHost, branch: string, args: Parameters<typeof fauxToolCall>[1]) =>
     turn(host, branch, fauxToolCall(publishPageTool, args, { id: `publish-fixture-${++next}` }));
+  const runCode = (host: AgentHost, branch: string, code: string) =>
+    turn(host, branch, fauxToolCall(CODEMODE_TOOL_NAME, { code }, { id: `codemode-fixture-${++next}` }));
   async function publish(host: AgentHost, branch: string, args: Parameters<typeof fauxToolCall>[1]) {
     const { tools, result } = await runPublish(host, branch, args);
     const declaration = tools.find(tool => tool.name === publishPageTool);
     assert.match(declaration?.description ?? "", /standalone HTML.*pageId.*sandboxed/);
+    assert.match(declaration?.description ?? "", /\/pages\/<page-id>\/.*Markdown link, not in backticks.*load automatically.*Run inline/);
     assert.ok(result?.role === "toolResult" && !result.isError, result && messageText(result));
     assert.equal(result.toolName, publishPageTool);
     const page = readPageDetails(result.details);
     assert.ok(page);
     return { page, text: messageText(result) };
   }
-  return { models, turn, runPublish, publish };
+  return { models, turn, runPublish, runCode, publish };
 }
 
 /** A different loopback origin with a public, synthetic API. It accepts only sandboxed CORS requests. */

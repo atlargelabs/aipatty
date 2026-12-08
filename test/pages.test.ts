@@ -1,3 +1,5 @@
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { CODEMODE_TOOL_NAME, type CodemodeToolDetails } from "@earendil-works/pi-durable/codemode";
 import assert from "node:assert/strict";
 import { mkdir, stat } from "node:fs/promises";
 import { get } from "node:http";
@@ -5,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startApi } from "../src/api.ts";
 import { openHost } from "../src/host.ts";
-import { pagePath, pagesLibraryApi, pagesPath, pagesPreviewScript, publishPageTool, type PageDetails, type PageSection } from "../src/pages/shared.ts";
+import { pagePath, pagesLibraryApi, pagesPath, pagesPreviewScript, publishedPagesField, publishPageTool, type PageDetails, type PageSection } from "../src/pages/shared.ts";
 import { maxHtmlBytes } from "../src/pages/store.ts";
 import { messageText, type ConversationPage } from "../src/protocol.ts";
 import { fauxPages } from "./fixtures/pages.ts";
@@ -173,6 +175,34 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   assert.deepEqual(original.details, first.page);
 });
 
+test("codemode stores successful Pages receipts in the transcript across a host restart", { timeout: 30_000 }, async t => {
+  const config = fauxConfig(await fixture(t));
+  const faux = fauxPages();
+  const open = () => openHost(config, { models: faux.models });
+  let host = await open();
+  t.after(() => host.close());
+  const { result } = await faux.runCode(host, "root", `
+    console.log(await tools.publish_page({ title: "Fixture from a script", html: "<p>Saved</p>" }));
+    try { await tools.publish_page({ title: "Missing HTML" }); } catch (error) { console.log(String(error)); }
+    console.log("Other script output");
+  `);
+  assert.ok(result?.role === "toolResult" && !result.isError, result && messageText(result));
+  assert.equal(result.toolName, CODEMODE_TOOL_NAME);
+  const details = result.details as CodemodeToolDetails & { [publishedPagesField]: PageDetails[] };
+  assert.deepEqual(details.calls.map(call => [call.name, call.status]), [[publishPageTool, "ok"], [publishPageTool, "error"]]);
+  const [page] = details[publishedPagesField];
+  assert.deepEqual(details[publishedPagesField], [{ id: page.id, title: "Fixture from a script", mode: "static" }]);
+  assert.ok(messageText(result).includes(pagePath(page.id)));
+  assert.match(messageText(result), /both title and html.*Other script output/s);
+
+  await host.close();
+  host = await open();
+  const root = (await host.conversation("root"))!;
+  const saved = (await root.entries({}, 10, undefined, ctx)).items.flatMap(entry => entry.model ?? [])
+    .find(message => message.role === "toolResult" && message.toolCallId === result.toolCallId);
+  assert.deepEqual(saved, result);
+});
+
 test("an unopenable Pages database leaves chat running", async t => {
   const dir = await fixture(t);
   const db = join(dir, "pages.sqlite");
@@ -193,6 +223,7 @@ test("an unopenable Pages database leaves chat running", async t => {
   assert.doesNotMatch(await chat.text(), /href="\/pages"/);
   assert.doesNotMatch(chat.headers.get("content-security-policy")!, /frame-src/);
   assert.doesNotMatch(await (await fetch(base + "/app.js")).text(), /\/pages\/(?:preview\.js|shared\.ts)/);
-  const { tools } = await faux.turn(host, "root");
+  const { tools, prompt } = await faux.turn(host, "root");
   assert.ok(!tools.some(tool => tool.name === publishPageTool));
+  assert.doesNotMatch(prompt, /<aipatty-pages>/);
 });

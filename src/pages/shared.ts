@@ -3,6 +3,8 @@ export const pagesPath = "/pages";
 export const pagesLibraryApi = `${pagesPath}/library.json`;
 export const pagesPreviewScript = `${pagesPath}/preview.js`;
 export const publishPageTool = "publish_page";
+// Host-owned field on settled codemode results, never read from the script's output or return value.
+export const publishedPagesField = "aipattyPublishedPages";
 export const maxPageTitle = 100;
 export const maxSectionName = 60;
 const pageIdSource = "[0-9a-f]{32}";

@@ -1,4 +1,5 @@
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, hook, NestedCallDoc, ToolTask } from "@earendil-works/pi-durable";
+import { CODEMODE_TOOL_NAME, type CodemodeNestedCall } from "@earendil-works/pi-durable/codemode";
 import { bool, compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -7,8 +8,43 @@ import { join } from "node:path";
 import { HttpError, jsonBody, pageHeaders, requireMethod, sendJson } from "../http.ts";
 import { brandHeaders } from "../web/brand.ts";
 import { libraryCss, libraryHtml, libraryScriptPath, libraryStylePath } from "./library.ts";
-import { maxPageTitle, pageIdPattern, pagePath, pagePathPattern, pagesLibraryApi, pagesPath, pagesPreviewScript, publishPageTool } from "./shared.ts";
+import { maxPageTitle, pageIdPattern, pagePath, pagePathPattern, pagesLibraryApi, pagesPath, pagesPreviewScript, publishedPagesField, publishPageTool, readPageDetails, type PageDetails } from "./shared.ts";
 import { maxHtmlBytes, openPagesStore } from "./store.ts";
+
+const afterCodemode = hook(ToolTask, {
+  async afterTool(call, written, api, context) {
+    if (call.name !== CODEMODE_TOOL_NAME || call.parent) return;
+    const { details } = written;
+    if (!details || typeof details !== "object" || Array.isArray(details) || !Array.isArray(details.calls)) return;
+    // Codemode's final call rows are host-produced and in script order, even if the script threw.
+    // Read only committed, successful direct children while their task-scoped receipts still exist.
+    const pages = new Map<string, PageDetails>();
+    let missingReceipt = false;
+    for (const child of details.calls as CodemodeNestedCall[]) {
+      if (child.name !== publishPageTool || child.status !== "ok") continue;
+      try {
+        const nested = await api.snapshot(NestedCallDoc, api.taskId, `c${child.id}`, context);
+        const page = nested?.result?.isError === false && readPageDetails(nested.result.details);
+        if (page) {
+          pages.set(page.id, page); // Keep the first position and the latest successful details for this ID.
+          continue;
+        }
+      } catch (error) {
+        if (context.abortSignal?.aborted) break;
+        console.error("Could not read a codemode Pages receipt:", error);
+      }
+      missingReceipt = true;
+    }
+    if (!pages.size && !missingReceipt) return;
+    return {
+      ...written,
+      details: pages.size ? { ...details, [publishedPagesField]: [...pages.values()] } : details,
+      diagnostics: missingReceipt ? [...(written.diagnostics ?? []), {
+        severity: "warn", message: "Could not verify all Pages preview receipts. Look for the saved pages in the Pages library.",
+      }] : written.diagnostics,
+    };
+  },
+});
 
 export function isPagesPath(path: string): boolean {
   return path === pagesPath || path.startsWith(`${pagesPath}/`);
@@ -46,10 +82,17 @@ function openPagesAt(path: string) {
   const editArguments = compile(parameters);
   const extension = defineExtension({
     name: "aipatty-pages",
+    hooks: [afterCodemode],
+    sections: [{
+      key: "aipatty-pages",
+      render: () => "Use ordinary Markdown links for external URLs and [Descriptive title](/pages/<page-id>/) for managed Pages. "
+        + "Do not wrap clickable links in backticks. Static previews load automatically; interactive previews require Run inline.",
+    }],
     tools: [defineTool({
       name: publishPageTool,
       description: "Publish or update a standalone HTML page and return its link and chat preview. Omit pageId to create a new page "
         + "with title and html. Supply pageId and at least one of title or html to update the same URL, keeping any omitted field. "
+        + "Share the returned /pages/<page-id>/ path as a Markdown link, not in backticks. Static previews load automatically; interactive previews require Run inline. "
         + "Prefer static HTML. Pages are sandboxed; external data is requested by the user's browser, not by aipatty. Do not bundle credentials.",
       parameters,
       replay: "unsafe", // An interrupted call may already have created its page.
