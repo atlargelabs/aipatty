@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { stat } from "node:fs/promises";
 import { get } from "node:http";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
 import { maxCsvBytes, maxImportRows, parseCsv } from "../src/apps/accounts/csv.ts";
@@ -101,6 +102,21 @@ test("Accounts previews atomically; stable IDs and explicit no-ID overlaps prese
   const differentIds = input(known + known.replace("bank-1", " bank-1"), "Example other");
   assert.equal(commit(store, differentIds).added, 2);
   assert.deepEqual(store.ledger({ account: "Example other" }).rows.map(row => row.sourceId).sort(), [" bank-1", "bank-1"]);
+});
+
+test("Accounts import is atomic even when SQLite aborts halfway through a write", async t => {
+  const dir = await fixture(t);
+  const store = openAccountsStore(dir);
+  t.after(store.close);
+  const db = new DatabaseSync(join(dir, "accounts.sqlite"));
+  try {
+    db.exec(`CREATE TRIGGER reject_fixture_row BEFORE INSERT ON transactions
+      WHEN NEW.source_id = 'reject' BEGIN SELECT RAISE(ROLLBACK, 'synthetic ledger write failure'); END;`);
+  } finally { db.close(); }
+  const rows = input("2026-04-03,Example shop,Card,-1.00,ok\n2026-04-04,Example shop,Card,-2.01,reject\n");
+  assert.throws(() => commit(store, rows), /synthetic ledger write failure/);
+  assert.deepEqual(store.accounts(), []);
+  assert.deepEqual(store.ledger({}).rows, []);
 });
 
 test("Accounts recent rows sort by printed time without altering their original precision", async t => {

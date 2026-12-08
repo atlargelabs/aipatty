@@ -1908,6 +1908,7 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
 
   await tap(".accounts-header a[href='#dashboard']");
   await hasText("#totals", "11.60 GBP");
+  await hasText(".block-svg rect title", "Household · 6.60 GBP");
   await hasText(".block-legend button", "Household");
   await tap(".block-legend button");
   await hasText(".block-legend button", "Other");

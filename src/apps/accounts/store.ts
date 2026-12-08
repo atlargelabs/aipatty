@@ -91,7 +91,10 @@ export function openAccountsStore(dir: string) {
       const result = run();
       db.exec("COMMIT");
       return result;
-    } catch (error) { db.exec("ROLLBACK"); throw error; }
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   function accounts() {

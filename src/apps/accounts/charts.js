@@ -40,7 +40,7 @@ function breakdownChart(data, price, drill) {
     if (!size) continue;
     const width = size / total * 800;
     const rect = graphic("rect", { x, y: 0, width, height: 150, fill: part.color, stroke: "#fcfdfa", "stroke-width": 2 });
-    rect.append(graphic("title", label));
+    rect.append(graphic("title", {}, label));
     if (next) { rect.classList.add("drill"); rect.addEventListener("click", () => drill(part)); }
     svg.append(rect);
     if (width >= 110) {
