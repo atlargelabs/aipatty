@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
-import { maxCsvBytes, maxImportRows, parseCsv } from "../src/apps/accounts/csv.ts";
-import { taxonomy, type Fields } from "../src/apps/accounts/model.ts";
+import { maxBatchCsvBytes, maxBatchFiles, maxCsvBytes, maxImportRows, parseCsv } from "../src/apps/accounts/csv.ts";
+import { maxLedger, taxonomy, type Fields } from "../src/apps/accounts/model.ts";
 import { blocks, totals, trend } from "../src/apps/accounts/report.ts";
 import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
 import { openHost } from "../src/host.ts";
@@ -104,7 +104,97 @@ test("Accounts previews atomically; stable IDs and explicit no-ID overlaps prese
   assert.deepEqual(store.ledger({ account: "Example other" }).rows.map(row => row.sourceId).sort(), [" bank-1", "bank-1"]);
 });
 
-test("Accounts import is atomic even when SQLite aborts halfway through a write", async t => {
+test("Accounts batch plans in order, preserves file-level retries and reviews cross-file overlaps", async t => {
+  const store = await open(t);
+  const kiosk = "2026-04-03,Example kiosk,Card,-2.05,\n";
+  const cafe = "2026-04-03,Example cafe,Card,-1.02,cafe-1\n";
+  const first = header + kiosk.repeat(2) + cafe;
+  const second = header + cafe + cafe.replace("cafe-1", "cafe-2") + kiosk.trimEnd() + "kiosk-1\n";
+  const args = { account: "Example current", currency: "GBP", files: [first, second, "\uFEFF" + first.replaceAll("\n", "\r\n")] };
+  const preview = store.previewBatchImport(args);
+  assert.deepEqual(preview.files.map(file => [file.additions, file.skips, file.overlaps, file.repeated]),
+    [[3, 0, 0, false], [2, 1, 1, false], [0, 3, 0, true]]);
+  assert.equal(preview.files[1].flagged[0].sourceId, "kiosk-1");
+  const reordered = { ...args, files: [second, first, first] };
+  assert.deepEqual(store.previewBatchImport(reordered).files.map(file => file.overlaps), [0, 2, 0]);
+  const pending = { ...args, token: preview.token };
+  assert.throws(() => store.commitBatchImport({ ...reordered, token: preview.token, acceptOverlap: true }), /no longer current/);
+  assert.throws(() => store.commitBatchImport(pending), /explicitly confirm/);
+  assert.deepEqual(store.accounts(), []);
+  assert.deepEqual(store.ledger({}).rows, []);
+  assert.deepEqual(store.commitBatchImport({ ...pending, acceptOverlap: true }), { added: 5, skipped: 4, repeated: false });
+  assert.deepEqual(store.commitBatchImport(pending), { added: 0, skipped: 9, repeated: true }, "a lost response can be retried");
+  for (const csv of [first, second]) {
+    assert.equal(store.commitImport({ ...args, csv }).repeated, true, "each file remains idempotent in the single-file API");
+  }
+  assert.equal(store.ledger({}).rows.length, 5);
+});
+
+test("Accounts batch rejects any invalid file, stable-ID conflict or capacity overflow", async t => {
+  const dir = await fixture(t);
+  const store = openAccountsStore(dir);
+  t.after(store.close);
+  const one = header + "2026-04-03,Example kiosk,Card,-1.00,stable\n";
+  const other = header + "2026-04-05,Example cafe,Card,-1.00,other\n";
+  const args = { account: "Example batch", currency: "GBP", files: [one, "invalid header", other, one.replace("-1.00", "-2.00")] };
+  const preview = store.previewBatchImport(args);
+  assert.equal(preview.token, null);
+  assert.deepEqual(preview.files.map(file => file.errors.length), [0, 1, 0, 1]);
+  assert.match(preview.files[1].errors[0], /Include datetime/);
+  assert.equal(preview.files[3].conflicts, 1);
+  assert.throws(() => store.commitBatchImport({ ...args, token: preview.token }), /Fix or remove invalid/);
+  assert.deepEqual(store.accounts(), []);
+  const corrected = { ...args, files: [one, other] };
+  assert.ok(store.previewBatchImport(corrected).token);
+  assert.throws(() => store.previewBatchImport({ ...args, files: Array(maxBatchFiles + 1).fill(one) }), /Supply 1 to/);
+  const unicode = "é".repeat(maxBatchCsvBytes / 4);
+  assert.throws(() => store.previewBatchImport({ ...args, files: [unicode, unicode, one] }), /combined|per batch/);
+  assert.match(store.previewBatchImport({ ...args, files: [one, "x".repeat(maxCsvBytes + 1)] }).files[1].errors[0], /at most.*KiB/);
+
+  const db = new DatabaseSync(join(dir, "accounts.sqlite"));
+  try {
+    db.exec(`INSERT INTO accounts VALUES (1, 'Synthetic filler', 'synthetic filler', 'GBP');
+      WITH RECURSIVE entries(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM entries WHERE n < ${maxLedger - 1})
+      INSERT INTO transactions (id, account_id, datetime, day, details, payment_type, descriptor_key, amount_in, amount_out, kind, provenance)
+      SELECT n, 1, '2026-01-01', '2026-01-01', 'Fixture', '', 'fixture', 1, 0, 'unassigned', 'review' FROM entries;`);
+  } finally { db.close(); }
+  assert.ok(store.previewBatchImport({ ...args, files: [one] }).token);
+  const over = store.previewBatchImport(corrected);
+  assert.equal(over.token, null);
+  assert.match(over.files[1].errors[0], /ledger can hold/);
+  assert.throws(() => store.commitBatchImport({ ...corrected, token: over.token }), /Fix or remove invalid/);
+  assert.deepEqual(store.ledger({ account: args.account }).rows, []);
+});
+
+test("Accounts batch tokens reflect new ledger overlaps, stable-ID skips and rule decisions", async t => {
+  const store = await open(t);
+  const before = input("2026-04-01,Example fixture,Card,-2.05,\n");
+  const sameDay = input("2026-04-01,Example fixture,Card,-2.05,fixture-id\n");
+  const later = input("2026-04-03,Example fixture,Card,-3.01,later\n");
+  const args = { account: before.account, currency: before.currency, files: [sameDay.csv, later.csv] };
+  let plan = store.previewBatchImport(args);
+  commit(store, before);
+  assert.throws(() => store.commitBatchImport({ ...args, token: plan.token, acceptOverlap: true }), /no longer current/);
+  plan = store.previewBatchImport(args);
+  assert.equal(plan.files[0].overlaps, 1);
+  commit(store, { ...before, csv: before.csv.replace(",Card,", ",Debit,") }, true);
+  assert.throws(() => store.commitBatchImport({ ...args, token: plan.token, acceptOverlap: true }), /no longer current/,
+    "even an already-flagged row can get a new ledger match");
+  plan = store.previewBatchImport(args);
+  commit(store, sameDay, true);
+  assert.throws(() => store.commitBatchImport({ ...args, token: plan.token, acceptOverlap: true }), /no longer current/);
+  plan = store.previewBatchImport(args);
+  assert.equal(plan.files[0].skips, 1);
+  const seed = store.ledger({}).rows.find(row => row.sourceId === "fixture-id")!;
+  store.edit(seed.id, { ...expense(), token: store.editPreview(seed.id).token, saveRule: true });
+  assert.throws(() => store.commitBatchImport({ ...args, token: plan.token }), /no longer current/);
+  plan = store.previewBatchImport(args);
+  assert.equal(plan.files[1].automatic, 1);
+  store.edit(seed.id, { ...expense("Personal", "Other"), token: store.editPreview(seed.id).token });
+  assert.equal(store.commitBatchImport({ ...args, token: plan.token }).added, 1, "an edit that leaves plan decisions alone does not invalidate the plan");
+});
+
+test("Accounts single-file and batch imports roll back when SQLite aborts halfway through a write", async t => {
   const dir = await fixture(t);
   const store = openAccountsStore(dir);
   t.after(store.close);
@@ -115,8 +205,12 @@ test("Accounts import is atomic even when SQLite aborts halfway through a write"
   } finally { db.close(); }
   const rows = input("2026-04-03,Example shop,Card,-1.00,ok\n2026-04-04,Example shop,Card,-2.01,reject\n");
   assert.throws(() => commit(store, rows), /synthetic ledger write failure/);
+  const batch = { account: rows.account, currency: rows.currency, files: [header + "2026-04-03,Example shop,Card,-1.00,\n",
+    header + "2026-04-04,Example shop,Card,-2.01,reject\n"] };
+  assert.throws(() => store.commitBatchImport({ ...batch, token: store.previewBatchImport(batch).token }), /synthetic ledger write failure/);
   assert.deepEqual(store.accounts(), []);
   assert.deepEqual(store.ledger({}).rows, []);
+  assert.equal(store.previewBatchImport(batch).files[0].additions, 1, "the first file digest was rolled back too");
 });
 
 test("Accounts recent rows sort by printed time without altering their original precision", async t => {
@@ -259,7 +353,15 @@ test("Accounts uses private host routes and attaches only bounded, read-only sum
   assert.equal((await post("import/commit", { ...rows, token: draft.token })).status, 200);
   const actual = await fetch(base + "/apps/accounts/api/ledger");
   assert.equal(actual.headers.get("cache-control"), "no-store");
-  assert.match(await actual.text(), /Original details/);
+  const { rows: privateRows } = await actual.json();
+  const example = privateRows[0];
+  assert.match(example.details, /Original details/);
+  const editUrl = `${base}/apps/accounts/api/transactions/${example.id}`;
+  const { token } = await (await fetch(editUrl)).json();
+  assert.equal((await fetch(editUrl, { method: "PUT", headers: { Origin: base, "Content-Type": "application/json" },
+    body: JSON.stringify({ token, kind: "unassigned", merchant: example.details }) })).status, 200);
+  const saved = await (await fetch(editUrl)).json();
+  assert.equal(saved.row.merchant, example.details, "private editor can save the prefilled details");
   assert.equal((await stat(join(dir, "apps", "accounts"))).mode & 0o777, 0o700);
 
   const reply = fauxAssistantMessage("Done.");
@@ -298,6 +400,8 @@ test("Accounts uses private host routes and attaches only bounded, read-only sum
     return JSON.parse(text);
   };
   assert.deepEqual([report("total").minorDigits, report("total").unassignedOut], [2, 1212]);
-  assert.equal(report("summary").transactions.length, 10);
-  assert.equal(report("summary").more, true);
+  const summary = report("summary");
+  assert.equal(summary.transactions.length, 10);
+  assert.equal(summary.more, true);
+  assert.ok(summary.transactions.every((row: object) => !("merchant" in row)));
 });

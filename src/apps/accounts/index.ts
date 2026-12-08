@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { HttpError, jsonBody, requireMethod, sendJson } from "../../http.ts";
 import { brandHeaders } from "../../web/brand.ts";
 import type { ConnectedApp } from "../app.ts";
-import { maxCsvBytes, maxImportRows } from "./csv.ts";
+import { maxBatchCsvBytes, maxBatchFiles, maxCsvBytes, maxImportRows } from "./csv.ts";
 import { AccountsError, currencies, kinds, taxonomy } from "./model.ts";
 import { page } from "./page.ts";
 import { pdfImport } from "./pdf.ts";
@@ -13,6 +13,7 @@ import { instructions, accountsTools } from "./tools.ts";
 const assets = new Map(["accounts.css", "accounts.js", "charts.js", "view.js"].map(file => ["/" + file, new URL(file, import.meta.url)]));
 // A control byte can grow to six bytes when enclosed in JSON (in addition to the metadata).
 const maxImportBody = maxCsvBytes * 6 + 4096;
+const maxBatchBody = maxBatchCsvBytes * 6 + 4096;
 
 export const accountsApp: ConnectedApp = {
   id: "accounts",
@@ -46,6 +47,12 @@ export const accountsApp: ConnectedApp = {
               sendJson(res, 200, path.endsWith("preview") ? store.previewImport(body) : store.commitImport(body));
               return;
             }
+            if (path === "/api/import/batch/preview" || path === "/api/import/batch/commit") {
+              requireMethod(req, res, "POST");
+              const body = await jsonBody(req, maxBatchBody);
+              sendJson(res, 200, path.endsWith("preview") ? store.previewBatchImport(body) : store.commitBatchImport(body));
+              return;
+            }
             const edit = /^\/api\/transactions\/([1-9]\d{0,4})$/u.exec(path);
             if (edit) {
               requireMethod(req, res, "GET", "PUT");
@@ -62,7 +69,7 @@ export const accountsApp: ConnectedApp = {
             requireMethod(req, res, "GET");
             switch (path) {
               case "/api/setup":
-                sendJson(res, 200, { accounts: store.accounts(), currencies, taxonomy, kinds, maxCsvBytes, maxImportRows });
+                sendJson(res, 200, { accounts: store.accounts(), currencies, taxonomy, kinds, maxCsvBytes, maxImportRows, maxBatchFiles, maxBatchCsvBytes });
                 return;
               case "/api/ledger":
                 sendJson(res, 200, store.ledger(query));

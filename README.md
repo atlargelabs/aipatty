@@ -320,14 +320,16 @@ notice to resend.
 ## Connected apps: Accounts
 
 Open `/apps/accounts/` on the private aipatty listener, or send `/connect accounts` while idle and tap **Accounts**
-above that branch's chat. Preview and confirm a bank CSV or searchable PDF, review the ledger, and optionally teach exact-in-account
+above that branch's chat. Preview CSVs and searchable PDFs together for one account and currency, then confirm the batch
+once. Review the ledger with an editable Merchant suggestion when no merchant is saved, and optionally teach exact-in-account
 rules for future imports. The overview separates income, spending after refunds, savings and unassigned money, one
 currency at a time. Every category has an explicit **Other**; an unknown category stays in review.
 
 See the [Accounts guide](docs/ACCOUNTS-APP.md) for import formats, provider consent, overlap checks, and private
 backups. CSV stays local. Optional PDF import uses Poppler on the host and sends extracted text (not the file) to the
 disclosed model only after you opt in. There is no bank connection or automatic upload. If you query Accounts in chat,
-the model provider may receive the requested summary. The ledger is not in the `/upgrade` backup.
+the model provider may receive the requested summary, without bank descriptions or merchant fields. The ledger is not
+in the `/upgrade` backup.
 
 ## Pages
 

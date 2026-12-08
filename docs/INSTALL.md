@@ -296,14 +296,14 @@ database and needs no such step.
 
 Once the running release includes Accounts, visit `/apps/accounts/` on aipatty's private host or send
 `/connect accounts` while the chosen branch is idle and follow its **Accounts** link. [The Accounts guide](ACCOUNTS-APP.md)
-describes how to preview a local CSV or searchable PDF from your browser, review it, and set up exact matching rules.
+describes how to preview a batch of local CSVs and searchable PDFs, confirm it in one action, and set up exact matching rules.
 There is no bank login, file watcher or arbitrary server file access.
 
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
 on Debian/Ubuntu). Check `pdftotext -v` on the service account's `PATH` in the environment used to start aipatty.
 Restart with that `PATH` if needed. Leave OpenAI SDK debug logging disabled (`OPENAI_LOG=off` or unset).
-PDF extraction uses the saved branch or root model and existing Pi sign-in, with a separate consent each time;
-the provider receives only extracted text and the extraction prompt, not the PDF. CSV and host startup do not
+PDF extraction uses the saved branch or root model and existing Pi sign-in, with explicit consent to the disclosed
+model for each batch. The provider receives only extracted text and the extraction prompt, not the PDF files. CSV and host startup do not
 need Poppler or model access. To run the synthetic PDF integration tests locally, use the same `pdftotext` on `PATH`;
 CI installs it explicitly. The tests use a fake model and no provider credentials.
 
