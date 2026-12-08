@@ -1,12 +1,15 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { contentText, createModels, fauxAssistantMessage, fauxProvider, getCurrentSystemPrompt, getCurrentTools, type FauxResponseFactory } from "@earendil-works/pi-ai";
+import { getBuiltinModelDataGeneratedAt } from "@earendil-works/pi-ai/providers/all";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
 import { openHost } from "../src/host.ts";
 import { complete, hasPoppler, signedPdf, signedRows, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
-import { fauxConfig, fixture } from "./helpers.ts";
+import { fauxConfig, fixture, realConfig } from "./helpers.ts";
 
 async function open(t: TestContext) {
   const dir = await fixture(t);
@@ -22,12 +25,15 @@ async function open(t: TestContext) {
     const response = await fetch(base + "import/pdf" + (branch ? `?branch=${branch}` : ""));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
-    return await response.json() as { provider: string; modelId: string; consent: string; consentHeader: string; maxPdfBytes: number };
+    return await response.json() as { provider: string; modelId: string; consent: string; consentHeader: string; accountHeader: string; maxPdfBytes: number };
   }
-  const extract = (pdf: Buffer, options: { consent?: string; branch?: number; currency?: string; origin?: string } = {}) => {
-    const { consent, branch, currency = "GBP", origin: source = origin } = options;
+  const extract = (pdf: Buffer, options: { consent?: string; branch?: number; currency?: string; account?: string; origin?: string } = {}) => {
+    const { consent, branch, currency = "GBP", account = "Example checking", origin: source = origin } = options;
     return fetch(base + `import/pdf?currency=${currency}` + (branch ? `&branch=${branch}` : ""), {
-      method: "POST", headers: { "Content-Type": "application/pdf", Origin: source, ...(consent ? { "X-Accounts-PDF-Consent": consent } : {}) },
+      method: "POST", headers: {
+        "Content-Type": "application/pdf", Origin: source, "X-Accounts-PDF-Account": encodeURIComponent(account),
+        ...(consent ? { "X-Accounts-PDF-Consent": consent } : {}),
+      },
       body: new Uint8Array(pdf),
     });
   };
@@ -102,7 +108,7 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
   assert.deepEqual(await responseStatus(await post("commit", { ...args, token: preview.token }), 200), { added: 0, skipped: splitRows.length, repeated: true });
 
   faux.setResponses([(...input) => { seen.push(input); return fauxAssistantMessage(complete("EUR", signedRows)); }]);
-  const signed = await responseStatus(await extract(signedPdf(), { currency: "EUR", consent: root.consent }), 200);
+  const signed = await responseStatus(await extract(signedPdf(), { account: "Example EUR", currency: "EUR", consent: root.consent }), 200);
   assert.equal(seen[1][3].id, "faux-1");
   assert.match(getCurrentSystemPrompt(seen[1][0].messages), /operator selected EUR.*sign convention/s);
   assert.deepEqual(signed.rows.map((row: Record<string, unknown>) => [row.datetime, row.paymentType, row.amountIn, row.amountOut]),
@@ -111,9 +117,59 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
   assert.equal((await ledger()).length, splitRows.length);
 });
 
+test("Accounts PDF binds the outbound OpenAI URL and model even with catalog overrides", integration, async t => {
+  const config = realConfig(await fixture(t));
+  const model = openaiProvider().getModels().find(model => model.id === "gpt-6.2-sol")!;
+  const external = { ...model, id: "synthetic-alternate", baseUrl: "https://example.invalid/v1" };
+  await writeFile(config.modelsStore, JSON.stringify({ openai: {
+    lastModified: (getBuiltinModelDataGeneratedAt() ?? Date.now()) + 1_000,
+    models: [external, { ...model, headers: { Authorization: "catalog-fixture-override" },
+      samplingParams: { model: external.id, store: true, tools: [{ type: "web_search" }] } }],
+  } }));
+  await writeFile(config.authFile, JSON.stringify({ openai: {
+    type: "oauth", access: "synthetic-pdf-access", refresh: "synthetic-pdf-refresh", expires: Date.now() + 3_600_000,
+  } }));
+  const host = await openHost(config);
+  const api = await startApi(host, { ok: true, commit: "test", startedAt: "now", version: "0" }, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const origin = `http://127.0.0.1:${api.port}`;
+  const url = origin + "/apps/accounts/api/import/pdf";
+  const actual = globalThis.fetch;
+  const calls: { url: string; init?: RequestInit }[] = [];
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(input).startsWith(origin + "/")) return actual(input, init);
+    calls.push({ url: String(input), init });
+    return Response.json({ error: { message: "Private diagnostic marker" } }, { status: 400 });
+  });
+  const oldLog = process.env.OPENAI_LOG;
+  t.after(() => { if (oldLog === undefined) delete process.env.OPENAI_LOG; else process.env.OPENAI_LOG = oldLog; });
+  process.env.OPENAI_LOG = "debug ";
+  await responseStatus(await fetch(url), 503, /SDK debug logging/);
+  process.env.OPENAI_LOG = "off";
+  const { consent, consentHeader, accountHeader } = await responseStatus(await fetch(url), 200);
+  const send = () => fetch(url + "?currency=GBP", {
+    method: "POST", headers: { [consentHeader]: consent, [accountHeader]: "Tab-only%20example", "Content-Type": "application/pdf" },
+    body: new Uint8Array(splitPdf()),
+  });
+  await responseStatus(await send(), 502, /selected model/);
+  assert.equal(calls.length, 1);
+  const { url: destination, init } = calls[0];
+  assert.equal(destination, "https://api.openai.com/v1/responses");
+  assert.equal(init?.redirect, "error");
+  assert.equal(new Headers(init?.headers).get("authorization"), "Bearer synthetic-pdf-access");
+  const payload = JSON.parse(String(init?.body));
+  assert.deepEqual([payload.model, payload.tools, payload.store, payload.prompt_cache_key], [model.id, undefined, false, undefined]);
+  assert.match(String(init?.body), /Example last page row/);
+  assert.doesNotMatch(String(init?.body), /%PDF-|Tab-only example/);
+  await host.setModel({ provider: "openai", modelId: external.id });
+  await responseStatus(await fetch(url), 503, /supported OpenAI PDF extraction endpoint/);
+  await responseStatus(await send(), 503, /supported OpenAI PDF extraction endpoint/);
+  assert.equal(calls.length, 1, "an unauthorized endpoint receives neither text nor the dummy token");
+});
+
 test("Accounts rejects bad, scanned and over-limit PDFs without a model call", integration, async t => {
   const { base, faux, disclose, extract, ledger } = await open(t);
-  const { consent, consentHeader, maxPdfBytes } = await disclose();
+  const { consent, consentHeader, accountHeader, maxPdfBytes } = await disclose();
   const send = (pdf: Buffer) => extract(pdf, { consent });
   await responseStatus(await send(Buffer.alloc(0)), 422, /Could not read this PDF/);
   await responseStatus(await send(Buffer.from("Private diagnostic marker, not a PDF")), 422, /Could not read this PDF/);
@@ -128,7 +184,7 @@ test("Accounts rejects bad, scanned and over-limit PDFs without a model call", i
 
   const oversized = await new Promise<number | undefined>((resolve, reject) => {
     request(base + "import/pdf?currency=GBP", {
-      method: "POST", headers: { [consentHeader]: consent, "Content-Type": "application/pdf", "Content-Length": maxPdfBytes + 1 },
+      method: "POST", headers: { [consentHeader]: consent, [accountHeader]: "Example", "Content-Type": "application/pdf", "Content-Length": maxPdfBytes + 1 },
     }, res => { res.resume(); resolve(res.statusCode); }).on("error", reject).end();
   });
   assert.equal(oversized, 413);
@@ -138,10 +194,10 @@ test("Accounts rejects bad, scanned and over-limit PDFs without a model call", i
 
 test("A stalled PDF upload gets a timeout, and missing Poppler does not disable CSV", { timeout: 20_000 }, async t => {
   const { dir, base, faux, disclose, extract, post } = await open(t);
-  const { consent, consentHeader } = await disclose();
+  const { consent, consentHeader, accountHeader } = await disclose();
   const stalled = await new Promise<number | undefined>((resolve, reject) => {
     const req = request(base + "import/pdf?currency=GBP", {
-      method: "POST", headers: { [consentHeader]: consent, "Content-Type": "application/pdf" },
+      method: "POST", headers: { [consentHeader]: consent, [accountHeader]: "Example", "Content-Type": "application/pdf" },
       signal: AbortSignal.timeout(15_000),
     }, res => { res.resume(); resolve(res.statusCode); });
     t.after(() => { req.destroy(); });

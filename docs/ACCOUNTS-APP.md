@@ -25,8 +25,9 @@ read-only tools to that branch; it doesn't make the page private from other clie
 
 [Install Poppler on the Accounts host](INSTALL.md#accounts). Select a PDF and check the disclosure naming the
 exact `provider/model` that will receive text. Accounts uses the connected branch's saved model, or the root
-model when you open Accounts directly. Opt in each time you submit a PDF. If the selection changed, Accounts
-asks you to accept the new model instead of sending to it automatically.
+model when you open Accounts directly. Production PDF extraction uses the official OpenAI Responses endpoint with
+the existing ChatGPT sign-in, not arbitrary model endpoints. Opt in each time you submit a PDF. If the selection
+changed, Accounts asks you to accept the new model instead of sending to it automatically.
 
 The PDF file itself is processed locally on the Accounts host. Only its extracted text (including private information
 printed on the statement), the selected currency and extraction instructions are sent in one standalone model request.

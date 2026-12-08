@@ -20,7 +20,7 @@ export const accountsApp: ConnectedApp = {
   instructions,
   open({ dataDir, chat }) {
     const store = openAccountsStore(dataDir);
-    const extractPdf = pdfImport(chat);
+    const extractPdf = pdfImport(chat, store.checkImportAccount);
     try {
       return {
         tools: accountsTools(store),

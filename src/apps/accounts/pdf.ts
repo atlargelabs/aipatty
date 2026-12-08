@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError, requireMethod, sendJson } from "../../http.ts";
 import type { AppChat } from "../app.ts";
 import { parseCsv } from "./csv.ts";
-import { currencies, currency, validDay, type Currency } from "./model.ts";
+import { currencies, validDay, type Currency } from "./model.ts";
 
 const maxPdfBytes = 5 * 1024 * 1024;
 const maxTextBytes = 96 * 1024;
@@ -18,6 +18,8 @@ const bodyIdleMs = 10_000;
 const parserTimeoutMs = 5_000;
 const timeoutMs = 90_000;
 const consentHeader = "x-accounts-pdf-consent";
+const accountHeader = "x-accounts-pdf-account";
+const openAiBase = "https://api.openai.com/v1";
 const useCsv = "Use the bank’s CSV export instead.";
 const unreadable = () => new HttpError(422, `Could not read this PDF. Choose a complete, searchable PDF that does not require a password. ${useCsv}`);
 const incomplete = () => new HttpError(422, `The model did not return a complete, valid statement. Check for unclear dates, currencies or amounts. ${useCsv}`);
@@ -122,7 +124,13 @@ function canonicalCsv(output: string, code: Currency) {
   }
 }
 
-async function boundedFetch(input: Parameters<typeof fetch>[0], init?: RequestInit) {
+async function boundedFetch(model: Model<Api>, signal: AbortSignal, input: Parameters<typeof fetch>[0], init?: RequestInit) {
+  signal.throwIfAborted();
+  // The adapter's effective URL can differ from the catalog (for example, an auth override).
+  if (model.provider !== "openai" || String(input) !== openAiBase + "/responses" || init?.method !== "POST" ||
+      typeof init.body !== "string" || JSON.parse(init.body)?.model !== model.id) {
+    throw new Error("PDF model request does not match the accepted destination and model");
+  }
   const response = await fetch(input, { ...init, redirect: "error" });
   if (!response.body) return response;
   let bytes = 0;
@@ -137,15 +145,15 @@ async function boundedFetch(input: Parameters<typeof fetch>[0], init?: RequestIn
 }
 
 async function extract(chat: AppChat, model: Model<Api>, text: string, code: Currency, signal: AbortSignal) {
-  // The SDK's debug mode can log request/response bodies; it has no per-call logger option.
-  if (process.env.OPENAI_LOG === "debug") throw new HttpError(503, "Turn off OpenAI SDK debug logging (OPENAI_LOG=off) before using PDF import, or use a CSV.");
+  // Catalog tuning can override arbitrary response payload keys and auth headers. This is a standalone extraction.
+  const { samplingParams: _sampling, samplingParamsByThinkingLevel: _effort, headers: _headers, ...requestModel } = model;
   const collect = async () => {
     signal.throwIfAborted();
-    const stream = chat.stream(model, {
+    const stream = chat.stream(requestModel, {
       systemPrompt: instructions(code), messages: [{ role: "user", content: text, timestamp: Date.now() }],
     }, {
       signal, timeoutMs, cacheRetention: "none", disableContinuation: true, maxRetries: 0,
-      maxTokens: Math.min(maxTokens, model.maxTokens), fetch: boundedFetch,
+      maxTokens: Math.min(maxTokens, model.maxTokens), fetch: (input, init) => boundedFetch(model, signal, input, init),
     });
     let bytes = 0;
     for await (const event of stream) {
@@ -166,12 +174,19 @@ async function extract(chat: AppChat, model: Model<Api>, text: string, code: Cur
 }
 
 /** No ledger, uploads store or conversation writes. Keep only one PDF job in flight on this host. */
-export function pdfImport(chat: AppChat) {
+export function pdfImport(chat: AppChat, checkAccount: (name: string, currency: string | null) => { selectedCurrency: Currency }) {
   let busy = false;
   async function selected(branch: string | null) {
     const model = await chat.model(branch);
     if (!model) throw new HttpError(503, `No available PDF model for this page. Set a chat model in the connected branch or open Accounts directly to use the root model. ${useCsv}`);
     const { provider, id: modelId } = model;
+    if (provider !== "faux" && (provider !== "openai" || model.api !== "openai-responses" || model.baseUrl !== openAiBase)) {
+      throw new HttpError(503, `The selected model does not use the supported OpenAI PDF extraction endpoint. Choose an OpenAI model or use a CSV.`);
+    }
+    // The SDK trims this value and can log bodies in debug mode, with no per-call logger option.
+    if (provider === "openai" && process.env.OPENAI_LOG?.trim() === "debug") {
+      throw new HttpError(503, "Turn off OpenAI SDK debug logging (OPENAI_LOG=off) before using PDF import, or use a CSV.");
+    }
     const consent = encodeURIComponent(JSON.stringify([provider, modelId]));
     return { model, provider, modelId, consent };
   }
@@ -180,7 +195,7 @@ export function pdfImport(chat: AppChat) {
     const branch = params.get("branch");
     if (req.method === "GET") {
       const { provider, modelId, consent } = await untilAbort(AbortSignal.timeout(parserTimeoutMs), () => selected(branch));
-      sendJson(res, 200, { provider, modelId, consent, consentHeader, maxPdfBytes, timeoutMs });
+      sendJson(res, 200, { provider, modelId, consent, consentHeader, accountHeader, maxPdfBytes, timeoutMs });
       return;
     }
     const accepted = req.headersDistinct[consentHeader];
@@ -188,7 +203,12 @@ export function pdfImport(chat: AppChat) {
     if (req.headersDistinct["content-type"]?.length !== 1 || req.headers["content-type"] !== "application/pdf" || req.headers["content-encoding"] !== undefined) {
       throw new HttpError(415, "Expected an unencoded PDF file (application/pdf).");
     }
-    const code = currency(params.get("currency"));
+    const names = req.headersDistinct[accountHeader];
+    if (names?.length !== 1) throw new HttpError(400, "Choose an Accounts account for this PDF.");
+    let account: string;
+    try { account = decodeURIComponent(names[0]); }
+    catch { throw new HttpError(400, "Enter a valid Accounts account name."); }
+    const { selectedCurrency: code } = checkAccount(account, params.get("currency"));
     if (busy) throw new HttpError(429, "A PDF is already being processed. Wait for it to finish or use a CSV.");
     busy = true;
     const controller = new AbortController();

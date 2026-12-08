@@ -155,11 +155,8 @@ async function loadPdfModel() {
     if (sequence === modelSequence) setStatus("pdf-model-status", error.message, true);
   }
 }
-function selectedImportAccount() {
-  return setup.accounts.find(account => account.name === importAccount.value.trim());
-}
 function chooseImportCurrency() {
-  const account = selectedImportAccount();
+  const account = setup.accounts.find(account => account.name === importAccount.value.trim());
   if (account) importCurrency.value = account.currency;
 }
 importAccount.addEventListener("input", () => { resetImportPreview(); chooseImportCurrency(); });
@@ -240,16 +237,15 @@ $("import-form").addEventListener("submit", async event => {
         }
         throw new Error("Accept the disclosed model before extracting PDF text, or choose CSV.");
       }
-      const account = selectedImportAccount();
-      if (account && account.currency !== selection.currency) {
-        throw new Error(`That account already uses ${account.currency}. Select that currency or use a distinct account name.`);
-      }
       if (file.size > accepted.maxPdfBytes) throw new Error(`Choose a PDF up to ${accepted.maxPdfBytes / 1024 / 1024} MiB.`);
       pdfRequest = new AbortController();
       previewButton.disabled = true;
       setStatus("import-status", "Extracting PDF transactions for review…");
       ({ csv, rows } = await request("import/pdf", { branch, currency: selection.currency }, {
-        method: "POST", body: file, headers: { "Content-Type": "application/pdf", [accepted.consentHeader]: accepted.consent },
+        method: "POST", body: file, headers: {
+          "Content-Type": "application/pdf", [accepted.consentHeader]: accepted.consent,
+          [accepted.accountHeader]: encodeURIComponent(selection.account),
+        },
         signal: AbortSignal.any([pdfRequest.signal, AbortSignal.timeout(accepted.timeoutMs + 5_000)]),
       }));
     } else {

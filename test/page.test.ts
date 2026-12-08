@@ -2356,6 +2356,9 @@ test("Accounts PDF on a phone discloses the model and shows every candidate befo
   await browser.chooseFiles(() => activate(browser, "#import-file"), [pdf]);
   await wait("!document.getElementById('pdf-consent-label').hidden");
   await evaluate(`{
+    const account = document.getElementById('import-account');
+    account.value = 'example   CHECKING';
+    account.dispatchEvent(new Event('input'));
     const currency = document.getElementById('import-currency');
     currency.value = 'EUR';
     currency.dispatchEvent(new Event('change'));
