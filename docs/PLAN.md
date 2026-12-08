@@ -305,10 +305,11 @@ from a release that predates `/upgrade`, which is one more manual deploy. See
 6. **Gym pilot:** the [connected-app seam](CONNECTED-APPS.md) and [Gym](GYM-APP.md) are implemented and tested
    with temporary data and Faux. Gym includes logging, coaching, and read-only calendar and exercise analytics
    from the workout log. Steve's trial is two real workouts on a phone before expanding the experiment.
-7. **Accounts:** a [private connected app](ACCOUNTS-APP.md) for manual previewed CSV imports, a reviewable
-   ledger, exact operator-taught rules, and currency-separated spending charts. The local page works without a
-   provider; connected chat only gets bounded read-only summaries. No bank integration, document extraction,
-   scheduled imports, transfer matching, FX, or accounting system. Back up the app's SQLite file separately.
+7. **Accounts:** a [private connected app](ACCOUNTS-APP.md) for previewed CSV and searchable PDF imports, a
+   reviewable ledger, exact operator-taught rules, and currency-separated spending charts. PDF extraction uses
+   Poppler locally then sends text to the disclosed model after per-upload consent. CSV needs no provider;
+   connected chat only gets bounded read-only summaries. No OCR, bank integration, scheduled imports,
+   transfer matching, FX, or accounting system. Back up the app's SQLite file separately.
 
 ## Setup responsibilities
 

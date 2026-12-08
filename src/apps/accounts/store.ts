@@ -110,14 +110,19 @@ export function openAccountsStore(dir: string) {
   const findRule = db.prepare(`SELECT id, kind, category, subcategory, merchant, paused, example_id AS exampleId
     FROM rules WHERE account_id = ? AND descriptor_key = ? AND incoming = ?`);
 
-  function importPlan(input: Record<string, unknown>) {
-    const selectedCurrency = currency(input.currency);
-    const label = name(input.account, "Account");
+  function checkImportAccount(accountName: unknown, currencyCode: unknown) {
+    const selectedCurrency = currency(currencyCode);
+    const label = name(accountName, "Account");
     const accountKey = key(label);
     const account = db.prepare("SELECT id, name, currency FROM accounts WHERE name_key = ?").get(accountKey) as Account | undefined;
     if (account && account.currency !== selectedCurrency) {
       throw new AccountsError(`That account already uses ${account.currency}. Select that currency or use a distinct name for the other account.`);
     }
+    return { selectedCurrency, label, accountKey, account };
+  }
+
+  function importPlan(input: Record<string, unknown>) {
+    const { selectedCurrency, label, accountKey, account } = checkImportAccount(input.account, input.currency);
     const parsed = parseCsv(input.csv, selectedCurrency);
     const { rows, errors, invalid, rowCount } = parsed;
     const digest = hash(rows.map(original));
@@ -286,7 +291,7 @@ export function openAccountsStore(dir: string) {
     return { paused: input.paused };
   }
 
-  return { accounts, previewImport, commitImport, ledger, reportRows, transactionSummaries, editPreview, edit, rules, pauseRule,
+  return { accounts, checkImportAccount, previewImport, commitImport, ledger, reportRows, transactionSummaries, editPreview, edit, rules, pauseRule,
     close: () => db.close() };
 }
 

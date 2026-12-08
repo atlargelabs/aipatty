@@ -29,16 +29,20 @@ export function setStatus(id, text, error = false) {
   element.classList.toggle("error", error);
 }
 
-export async function api(path, query, method = "GET", body) {
+export function api(path, query, method = "GET", body) {
+  return request(path, query, {
+    method, signal: AbortSignal.timeout(20_000),
+    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+  });
+}
+
+export async function request(path, query, options) {
   const search = new URLSearchParams();
   for (const [name, value] of Object.entries(query ?? {})) {
     if (Array.isArray(value)) for (const item of value.length ? value : [""]) search.append(name, item);
     else if (value !== "" && value != null) search.append(name, value);
   }
-  const response = await fetch("/apps/accounts/api/" + path + (search.size ? "?" + search : ""), {
-    method, signal: AbortSignal.timeout(20_000),
-    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-  });
+  const response = await fetch("/apps/accounts/api/" + path + (search.size ? "?" + search : ""), options);
   const data = await response.json();
   if (!response.ok) throw new Error(data.error ?? "Accounts request failed (" + response.status + ").");
   return data;

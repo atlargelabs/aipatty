@@ -24,7 +24,7 @@ interface ConnectedApp {
   /** Added to the system prompt of connected branches. */
   instructions: string;
   /** Called once at startup. Throwing marks the app unavailable; it must not leave anything open. */
-  open(context: { dataDir: string }): OpenApp;
+  open(context: { dataDir: string; chat: AppChat }): OpenApp;
 }
 
 interface OpenApp {
@@ -73,7 +73,9 @@ calling it, so an app cannot forget them. A handler that throws returns that req
 else. An app serves its own HTML, scripts, CSS and JSON API from there.
 
 A page is not tied to a branch. A link from a branch carries `?branch=<id>` so the page can link back to
-`/#<id>`.
+`/#<id>`. Accounts also uses that branch's model for opt-in PDF extraction. `AppChat.model` resolves an
+attached branch's selection (or the root for a direct visit); `AppChat.stream` makes a standalone model call with
+host credentials, without a durable conversation. Passing a branch ID does not grant it any access to the app.
 
 ### Tools and instructions
 

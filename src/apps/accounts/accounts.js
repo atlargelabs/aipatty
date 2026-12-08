@@ -1,5 +1,5 @@
 import { setupCharts } from "./charts.js";
-import { $, accountCurrencies, api, button, node, options, pairControls, setStatus, signedMoney } from "./view.js";
+import { $, accountCurrencies, api, button, node, options, pairControls, request, setStatus, signedMoney } from "./view.js";
 
 const panels = ["dashboard", "ledger", "import", "rules"];
 const provenance = { review: "Needs review", automatic: "Automatic", approved: "Operator-approved" };
@@ -119,24 +119,53 @@ $("ledger-form").addEventListener("submit", event => { event.preventDefault(); v
 $("ledger-currency").addEventListener("change", ledgerAccountOptions);
 
 // Keep the chosen file and statement preview in this tab only. Neither server endpoint saves the upload itself.
-let upload, previewSequence = 0;
+let upload, previewSequence = 0, pdfModel, modelSequence = 0, pdfRequest;
 const importFile = $("import-file"), importAccount = $("import-account"), importCurrency = $("import-currency");
-const confirm = $("commit-import"), acceptOverlap = $("accept-overlap");
+const confirm = $("commit-import"), acceptOverlap = $("accept-overlap"), acceptPdf = $("accept-pdf");
+const pdfConsent = $("pdf-consent"), previewButton = $("preview-import");
+const isPdf = file => file && (file.type === "application/pdf" || /\.pdf$/iu.test(file.name));
 
 function resetImportPreview() {
   previewSequence++;
-  upload = undefined;
+  pdfRequest?.abort();
+  pdfRequest = upload = undefined;
+  pdfConsent.checked = false;
+  previewButton.disabled = false;
   $("import-preview").hidden = true;
-  $("preview-rows").replaceChildren(); $("preview-overlaps").replaceChildren();
+  for (const id of ["preview-rows", "preview-overlaps", "pdf-rows"]) $(id).replaceChildren();
   setStatus("import-status", "");
+}
+async function loadPdfModel() {
+  const sequence = ++modelSequence;
+  pdfModel = undefined;
+  pdfConsent.checked = false;
+  $("pdf-consent-label").hidden = true;
+  $("pdf-consent-text").textContent = "";
+  $("pdf-disclosure").hidden = !isPdf(importFile.files[0]);
+  if ($("pdf-disclosure").hidden) return;
+  setStatus("pdf-model-status", "Checking which model will receive PDF text…");
+  try {
+    const model = await api("import/pdf", { branch });
+    if (sequence !== modelSequence) return;
+    pdfModel = model;
+    $("pdf-consent-text").textContent = `PDF text will be sent to ${model.provider}/${model.modelId}. I agree for this upload.`;
+    $("pdf-consent-label").hidden = false;
+    setStatus("pdf-model-status", "");
+  } catch (error) {
+    if (sequence === modelSequence) setStatus("pdf-model-status", error.message, true);
+  }
 }
 function chooseImportCurrency() {
   const account = setup.accounts.find(account => account.name === importAccount.value.trim());
   if (account) importCurrency.value = account.currency;
 }
 importAccount.addEventListener("input", () => { resetImportPreview(); chooseImportCurrency(); });
-for (const input of [importFile, importCurrency]) input.addEventListener("change", resetImportPreview);
-acceptOverlap.addEventListener("change", () => { confirm.disabled = !acceptOverlap.checked; });
+importCurrency.addEventListener("change", resetImportPreview);
+importFile.addEventListener("change", () => { resetImportPreview(); void loadPdfModel(); });
+function updateConfirm() {
+  confirm.disabled = (!$("accept-overlap-label").hidden && !acceptOverlap.checked) || (!$("accept-pdf-label").hidden && !acceptPdf.checked);
+}
+for (const input of [acceptOverlap, acceptPdf]) input.addEventListener("change", updateConfirm);
 
 function previewRows(rows, currency) {
   const list = node("ul", undefined, "sample-list");
@@ -149,7 +178,7 @@ function previewRows(rows, currency) {
   }));
   return list;
 }
-function renderPreview(data) {
+function renderPreview(data, pdfRows) {
   $("import-preview").hidden = false;
   $("preview-summary").textContent = `${data.account} · ${data.currency} · ${data.rowCount} rows: ${data.additions} new (${data.automatic} automatic), ${data.skips} already covered` +
     (data.overlaps ? `, ${data.overlaps} possible overlaps among the new rows` : "") +
@@ -157,57 +186,103 @@ function renderPreview(data) {
   const errors = $("preview-errors");
   errors.hidden = !data.errors.length;
   errors.replaceChildren(...data.errors.map(error => node("li", error)));
-  if (data.errors.length) errors.append(node("li", "Nothing will be imported. Correct the CSV, then preview it again."));
+  if (data.errors.length) errors.append(node("li", pdfRows ? "Nothing will be imported. Check the file or try the bank’s CSV export." : "Nothing will be imported. Correct the CSV, then preview it again."));
   const sample = $("preview-rows");
   sample.replaceChildren();
-  if (data.sample.length) sample.append(node("h4", `First ${data.sample.length} new rows`), previewRows(data.sample, data.currency));
+  if (!pdfRows && data.sample.length) sample.append(node("h4", `First ${data.sample.length} new rows`), previewRows(data.sample, data.currency));
   if (data.repeated) sample.append(node("p", "This same batch was already imported. Nothing to do."));
   else if (!data.additions && !data.errors.length) sample.append(node("p", "All bank transaction IDs in this file are already in the ledger."));
   const overlaps = $("preview-overlaps");
   overlaps.hidden = !data.overlaps;
   overlaps.replaceChildren();
   if (data.overlaps) overlaps.append(node("h4", `Possible overlaps · showing ${data.flagged.length} of ${data.overlaps}`),
-    node("p", "These match the day, bank details and amount of existing rows, but a stable bank ID is missing from one side. If they are not new transactions, remove them from the CSV and preview again. Identical purchases can be legitimate."),
+    node("p", "These match the day, bank details and amount of existing rows, but a stable bank ID is missing from one side. " +
+      (pdfRows ? "If they are not new transactions, use a CSV without the already imported rows." : "If they are not new transactions, remove them from the CSV and preview again.") +
+      " Identical purchases can be legitimate."),
     previewRows(data.flagged, data.currency));
-  acceptOverlap.checked = false;
+  $("pdf-review").hidden = !pdfRows;
+  if (pdfRows) {
+    const list = node("ol", undefined, "sample-list");
+    list.append(...pdfRows.map((row, index) => {
+      const item = node("li");
+      item.append(node("strong", `${index + 1} · ${row.datetime} · ${amount({ ...row, currency: data.currency })}`),
+        node("p", row.details, "bank-details"), node("p", row.paymentType || "No payment type", "bank-details muted"));
+      return item;
+    }));
+    $("pdf-rows").append(list);
+  }
+  acceptOverlap.checked = acceptPdf.checked = false;
   $("accept-overlap-label").hidden = !data.overlaps || !data.token;
-  confirm.disabled = !!data.overlaps;
+  $("accept-pdf-label").hidden = !pdfRows || !data.token || !data.additions;
   confirm.hidden = !data.token || !data.additions;
+  updateConfirm();
 }
 
 $("import-form").addEventListener("submit", async event => {
   event.preventDefault();
+  if (pdfRequest) return;
+  const file = importFile.files[0];
+  const pdf = isPdf(file);
+  const accepted = pdfConsent.checked && pdfModel;
   resetImportPreview();
   const sequence = previewSequence;
-  setStatus("import-status", "Reading and validating your CSV…");
   const selection = { account: importAccount.value, currency: importCurrency.value };
   try {
-    const file = importFile.files[0];
-    if (!file || file.size > setup.maxCsvBytes) throw new Error(`Choose a UTF-8 CSV up to ${setup.maxCsvBytes / 1024} KiB.`);
-    let csv;
-    try { csv = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()); }
-    catch { throw new Error("Could not read the file as UTF-8. Export or save it as UTF-8 CSV and try again."); }
+    let csv, rows;
+    if (pdf) {
+      if (!accepted) {
+        if (!pdfModel) {
+          await loadPdfModel();
+          if (sequence !== previewSequence || !pdfModel) return;
+        }
+        throw new Error("Accept the disclosed model before extracting PDF text, or choose CSV.");
+      }
+      if (file.size > accepted.maxPdfBytes) throw new Error(`Choose a PDF up to ${accepted.maxPdfBytes / 1024 / 1024} MiB.`);
+      pdfRequest = new AbortController();
+      previewButton.disabled = true;
+      setStatus("import-status", "Extracting PDF transactions for review…");
+      ({ csv, rows } = await request("import/pdf", { branch, currency: selection.currency }, {
+        method: "POST", body: file, headers: {
+          "Content-Type": "application/pdf", [accepted.consentHeader]: accepted.consent,
+          [accepted.accountHeader]: encodeURIComponent(selection.account),
+        },
+        signal: AbortSignal.any([pdfRequest.signal, AbortSignal.timeout(accepted.timeoutMs + 5_000)]),
+      }));
+    } else {
+      setStatus("import-status", "Reading and validating your CSV…");
+      if (!file || file.size > setup.maxCsvBytes) throw new Error(`Choose a UTF-8 CSV up to ${setup.maxCsvBytes / 1024} KiB.`);
+      try { csv = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()); }
+      catch { throw new Error("Could not read the file as UTF-8. Export or save it as UTF-8 CSV and try again."); }
+    }
     if (sequence !== previewSequence) return;
     const data = await api("import/preview", null, "POST", { ...selection, csv });
     if (sequence !== previewSequence) return;
     if (data.token && data.additions) upload = { account: data.account, currency: data.currency, csv, token: data.token };
+    renderPreview(data, rows);
     setStatus("import-status", "");
-    renderPreview(data);
   } catch (error) {
-    if (sequence === previewSequence) setStatus("import-status", error.message, true);
+    if (sequence !== previewSequence) return;
+    setStatus("import-status", error instanceof TypeError && pdf ? "Could not complete the PDF request. Try again or use a CSV." : error.message, true);
+    if (pdfRequest) void loadPdfModel(); // A retry must disclose the current model again.
+  } finally {
+    if (sequence === previewSequence) {
+      pdfRequest = undefined;
+      previewButton.disabled = false;
+    }
   }
 });
 
 confirm.addEventListener("click", async () => {
-  if (!upload) return;
+  if (!upload || confirm.disabled) return;
   const fields = $("import-fields");
-  fields.disabled = confirm.disabled = acceptOverlap.disabled = true;
+  fields.disabled = confirm.disabled = acceptOverlap.disabled = acceptPdf.disabled = true;
   setStatus("import-status", "Saving the statement…");
   try {
     const { account, currency } = upload;
     const result = await api("import/commit", null, "POST", { ...upload, acceptOverlap: acceptOverlap.checked });
     resetImportPreview();
     importFile.value = "";
+    void loadPdfModel();
     const saved = `Imported ${result.added} transactions; ${result.skipped} already covered. `;
     try {
       setup = await api("setup");
@@ -224,8 +299,8 @@ confirm.addEventListener("click", async () => {
     $("import-status").append(link);
   } catch (error) {
     setStatus("import-status", error.message, true);
-    confirm.disabled = !$("accept-overlap-label").hidden && !acceptOverlap.checked;
-  } finally { fields.disabled = acceptOverlap.disabled = false; }
+    updateConfirm();
+  } finally { fields.disabled = acceptOverlap.disabled = acceptPdf.disabled = false; }
 });
 
 const dialog = $("edit-dialog"), editFields = $("edit-fields"), editKind = $("edit-kind"), editCategory = $("edit-category"),

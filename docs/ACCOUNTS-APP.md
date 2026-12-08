@@ -3,12 +3,12 @@
 Accounts is a private ledger for one operator. Open `/apps/accounts/` on the usual aipatty host, or create an idle
 finance branch, send `/connect accounts`, and tap **Accounts** above the chat. The connection adds the link and two
 read-only tools to that branch; it doesn't make the page private from other clients that already have aipatty access.
-`/disconnect accounts` removes the tools and link without changing the ledger. No additional setup or credentials.
+`/disconnect accounts` removes the tools and link without changing the ledger. CSV import needs no additional setup or credentials.
 
-## Import a CSV
+## Import a statement
 
-1. Download or receive your CSV on the phone or computer. For Taildrop, send the CSV to the device where you'll open
-   the page, save it somewhere accessible in the file picker, and choose it in **Import CSV**. If the file arrived
+1. Download or receive a CSV or searchable PDF on the phone or computer. For Taildrop, send it to the device where you'll open
+   the page, save it somewhere accessible in the file picker, and choose it in **Import**. If the file arrived
    on the Mac mini instead, manually pick it from a browser on that Mac or copy it privately to your browser's device.
    The app does not watch Taildrop or accept a server file path.
 2. Choose or name the account and select its currency. Use a different name for each account and for each currency
@@ -17,8 +17,41 @@ read-only tools to that branch; it doesn't make the page private from other clie
    rename or undo of imports. Take a private backup before a large import.
 3. Preview. The preview shows how many rows would be added, applied by a rule, skipped, or flagged as possible
    overlaps. Format errors tell you what to fix; validation failures or ID conflicts block the **entire** import.
-   Check a sample, then **Confirm import**. If rules or matches changed since preview, preview again. Repeating
-   the same import after a lost response is safe. Open **Ledger → Needs review** for the rows that need classification.
+   Check the CSV sample or compare all the PDF candidates to the original, then **Confirm import**. If rules or
+   matches changed since preview, preview again. Repeating an identical batch after a lost response is safe.
+   Open **Ledger → Needs review** for the rows that need classification.
+
+### Searchable PDF (optional)
+
+[Install Poppler on the Accounts host](INSTALL.md#accounts). Select a PDF and check the disclosure naming the
+exact `provider/model` that will receive text. Accounts uses the connected branch's saved model, or the root
+model when you open Accounts directly. Production PDF extraction uses the official OpenAI Responses endpoint with
+the existing ChatGPT sign-in, not arbitrary model endpoints. Opt in each time you submit a PDF. If the selection
+changed, Accounts asks you to accept the new model instead of sending to it automatically.
+
+The PDF file itself is processed locally on the Accounts host. Only its extracted text (including private information
+printed on the statement), the selected currency and extraction instructions are sent in one standalone model request.
+Accounts does not save the PDF or raw text and does not put them in uploads, chat history or logs. The model gets no
+tools. Accounts requests no prompt caching where supported, but the provider handles the text under its own policies;
+this is not a guarantee about provider retention. Use CSV if you want to keep the statement away from a provider.
+
+The model reads transaction dates, types, details and amounts by column, including signed amounts when the direction
+is clear. Balances (including blank cells), headers and totals are not transactions. Accounts rejects failed,
+ambiguous, incomplete or invalid model results. A valid-looking result can still miss a row or get it wrong. Compare
+**all extracted transactions** to the original, including the row count, dates, types, details, amounts and directions.
+Don't confirm if anything differs. Use a CSV export if a PDF cannot be read correctly. PDF results have no stable
+bank transaction IDs; the usual batch retry and overlap rules still apply, but model results may vary across attempts.
+
+Limits: one PDF at a time, 5 MiB per file, 24 pages, 96 KiB of extracted text, 160 KiB of model output text and 400
+candidate transactions, with a 90-second request deadline including up to 45 seconds to upload (10 seconds idle)
+and 5 seconds to parse locally. With ChatGPT sign-in, Pi omits the advisory output-token setting from the request.
+Accounts enforces only local limits (including a 12 MiB response stream cap), not a quota on provider token usage.
+Accounts doesn't import a truncated result. PDF needs readable text on every page: no OCR, empty/image-only pages,
+password prompts or mixed currencies. Import files only from sources you trust: Poppler has time and output limits,
+not a hard RAM cap.
+CSV is still available if Poppler or the model is unavailable.
+
+### CSV format
 
 Use comma-separated UTF-8, with a header. Quotes escape commas, newlines and literal quotes (write `""` within a quoted field).
 A BOM, LF, CRLF or CR line endings are accepted. Column order doesn't matter; header case, spaces and underscores are
@@ -100,12 +133,11 @@ The data lives outside a release and survives restarts and release switches. Bef
 conversation database but removes Accounts support, `/disconnect accounts` on connected branches first.
 
 Use only the existing private SSH forward or tailnet access. Accounts uses aipatty's same Host, Origin and content
-security policy; there is no extra login, port, external analytics or public link. The page imports, classifies and
-charts locally without a model. Don't upload a statement to chat, a published Page, or a repository. If you ask a
-connected branch about Accounts, the selected model provider may receive the requested totals or up to 10 transaction
-summaries, and chat can retain them. Tools don't return original statement descriptions, payment types or bank IDs.
-Use the page instead if you want the data to stay local. App attachment is tool selection, not an access-control boundary.
+security policy; there is no extra login, port, external analytics or public link. CSV, classification and charts
+stay local without a model. Only PDF extraction sends statement text, after consent. Don't upload a statement to
+chat, a published Page, or a repository. If you ask a connected branch about Accounts, the selected model provider
+may receive the requested totals or up to 10 transaction summaries, and chat can retain them. Tools don't return
+original statement descriptions, payment types or bank IDs. App attachment is tool selection, not an access-control boundary.
 
-Out of scope: bank connections, PDF/OCR, automatic imports or schedules, spreadsheet export, multi-currency totals,
-formal accounting, predictions, financial advice and automatic transfer reconciliation. The first adapter deliberately
-uses a small documented CSV convention; if your bank's format differs, prepare the file locally before you import.
+Out of scope: bank connections, OCR, automatic imports or schedules, spreadsheet export, multi-currency totals,
+formal accounting, predictions, financial advice and automatic transfer reconciliation.
