@@ -2318,10 +2318,20 @@ test("Accounts PDF on a phone discloses the model and shows every candidate befo
   await evaluate(`{
     document.getElementById('import-account').value = 'Example checking';
     document.getElementById('import-currency').value = 'GBP';
+    const actual = window.fetch.bind(window);
+    let firstDisclosure = true;
+    window.fetch = (url, options) => {
+      if (firstDisclosure && url.startsWith('/apps/accounts/api/import/pdf?') && options.method === 'GET') {
+        firstDisclosure = false;
+        return Promise.resolve(new Response('{"error":"Synthetic disclosure failure"}', { status: 503 }));
+      }
+      return actual(url, options);
+    };
   }`);
   await browser.chooseFiles(() => activate(browser, "#import-file"), [pdf]);
-  await wait("document.getElementById('pdf-consent-text').textContent.includes('PDF text will be sent to faux/faux-accounts')");
+  await wait("document.getElementById('pdf-model-status').textContent.includes('Synthetic disclosure failure')");
   await tap("#preview-import");
+  await wait("document.getElementById('pdf-consent-text').textContent.includes('PDF text will be sent to faux/faux-accounts')");
   await wait("document.getElementById('import-status').textContent.includes('Accept the disclosed model')");
   assert.equal(faux.state.callCount, 0);
   await tap("#pdf-consent");
@@ -2343,6 +2353,17 @@ test("Accounts PDF on a phone discloses the model and shows every candidate befo
   await tap("#commit-import");
   await wait(`document.getElementById('import-status').textContent.includes('Imported ${splitRows.length} transactions')`);
   assert.equal(await ledger(), splitRows.length);
+  await browser.chooseFiles(() => activate(browser, "#import-file"), [pdf]);
+  await wait("!document.getElementById('pdf-consent-label').hidden");
+  await evaluate(`{
+    const currency = document.getElementById('import-currency');
+    currency.value = 'EUR';
+    currency.dispatchEvent(new Event('change'));
+  }`);
+  await tap("#pdf-consent");
+  await tap("#preview-import");
+  await wait("document.getElementById('import-status').textContent.includes('That account already uses GBP')");
+  assert.equal(faux.state.callCount, 1, "a known currency mismatch is rejected before another model call");
   assert.deepEqual(browser.errors, []);
 });
 

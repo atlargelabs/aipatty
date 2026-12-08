@@ -13,7 +13,8 @@ const maxRows = 400;
 const maxOutputBytes = 160 * 1024;
 const maxWireBytes = 12 * 1024 * 1024; // Includes JSON and SSE framing, not just the extracted rows.
 const maxTokens = 16_384;
-const bodyTimeoutMs = 10_000;
+const bodyTimeoutMs = 45_000;
+const bodyIdleMs = 10_000;
 const parserTimeoutMs = 5_000;
 const timeoutMs = 90_000;
 const consentHeader = "x-accounts-pdf-consent";
@@ -22,18 +23,35 @@ const unreadable = () => new HttpError(422, `Could not read this PDF. Choose a c
 const incomplete = () => new HttpError(422, `The model did not return a complete, valid statement. Check for unclear dates, currencies or amounts. ${useCsv}`);
 const timeout = () => new HttpError(504, `PDF extraction timed out. Try again or use a CSV.`);
 
-async function readPdf(req: IncomingMessage) {
+async function untilAbort<T>(signal: AbortSignal, run: () => Promise<T>, failure = timeout) {
+  if (signal.aborted) throw failure();
+  let abort!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    abort = () => reject(failure());
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try { return await Promise.race([run(), stopped]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
+
+async function readPdf(req: IncomingMessage, signal: AbortSignal) {
   const oversized = () => new HttpError(413, `Choose a PDF up to ${maxPdfBytes / 1024 / 1024} MiB. ${useCsv}`);
   if (Number(req.headers["content-length"]) > maxPdfBytes) throw oversized();
   const chunks: Buffer[] = [];
   let size = 0;
-  const timer = setTimeout(() => req.destroy(), bodyTimeoutMs).unref();
+  const idle = new AbortController();
+  const upload = AbortSignal.any([signal, idle.signal, AbortSignal.timeout(bodyTimeoutMs)]);
+  const timer = setTimeout(() => idle.abort(), bodyIdleMs).unref();
   try {
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-      size += chunk.length;
-      if (size > maxPdfBytes) throw oversized();
-      chunks.push(chunk);
-    }
+    await untilAbort(upload, async () => {
+      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        upload.throwIfAborted();
+        timer.refresh();
+        size += chunk.length;
+        if (size > maxPdfBytes) throw oversized();
+        chunks.push(chunk);
+      }
+    }, () => new HttpError(408, "PDF upload timed out. Try a faster connection, a smaller statement or a CSV."));
   } catch (error) {
     if (error instanceof HttpError) throw error;
     throw new HttpError(400, "Could not receive the PDF. Try again or use a CSV.");
@@ -136,12 +154,7 @@ async function extract(chat: AppChat, model: Model<Api>, text: string, code: Cur
     }
     return stream.result();
   };
-  let abort!: () => void;
-  const stopped = new Promise<never>((_, reject) => {
-    abort = () => reject(timeout());
-    signal.addEventListener("abort", abort, { once: true });
-  });
-  const reply = await Promise.race([collect().catch(() => undefined), stopped]).finally(() => signal.removeEventListener("abort", abort));
+  const reply = await untilAbort(signal, () => collect().catch(() => undefined));
   if (signal.aborted) throw timeout();
   if (reply === undefined || reply?.stopReason === "error") {
     throw new HttpError(502, `PDF extraction could not use the selected model. Check its sign-in or availability, or use a CSV.`);
@@ -166,7 +179,7 @@ export function pdfImport(chat: AppChat) {
     requireMethod(req, res, "GET", "POST");
     const branch = params.get("branch");
     if (req.method === "GET") {
-      const { provider, modelId, consent } = await selected(branch);
+      const { provider, modelId, consent } = await untilAbort(AbortSignal.timeout(parserTimeoutMs), () => selected(branch));
       sendJson(res, 200, { provider, modelId, consent, consentHeader, maxPdfBytes, timeoutMs });
       return;
     }
@@ -183,10 +196,11 @@ export function pdfImport(chat: AppChat) {
     res.once("close", cancel);
     const timer = setTimeout(cancel, timeoutMs).unref();
     try {
-      const text = await searchableText(await readPdf(req), controller.signal);
-      const { model, consent } = await selected(branch);
+      const { signal } = controller;
+      const text = await searchableText(await readPdf(req, signal), signal);
+      const { model, consent } = await untilAbort(signal, () => selected(branch));
       if (accepted[0] !== consent) throw new HttpError(409, "The selected PDF model changed. Accept the newly disclosed model and try again.");
-      sendJson(res, 200, await extract(chat, model, text, code, controller.signal));
+      sendJson(res, 200, await extract(chat, model, text, code, signal));
     } finally {
       cancel();
       clearTimeout(timer);

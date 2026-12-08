@@ -42,9 +42,11 @@ Don't confirm if anything differs. Use a CSV export if a PDF cannot be read corr
 bank transaction IDs; the usual batch retry and overlap rules still apply, but model results may vary across attempts.
 
 Limits: one PDF at a time, 5 MiB per file, 24 pages, 96 KiB of extracted text, 160 KiB of model output text and 400
-candidate transactions, with a 90-second request deadline. Model-specific context/output limits may be smaller.
-Accounts doesn't import a truncated result. PDF needs readable text on every page: no OCR, empty/image-only pages,
-password prompts or mixed currencies. CSV is still available if Poppler or the model is unavailable.
+candidate transactions, with a 90-second request deadline including up to 45 seconds to upload (10 seconds idle)
+and 5 seconds to parse locally. Model-specific context/output limits may be smaller. Accounts doesn't import a
+truncated result. PDF needs readable text on every page: no OCR, empty/image-only pages, password prompts or
+mixed currencies. Import files only from sources you trust: Poppler has time and output limits, not a hard RAM cap.
+CSV is still available if Poppler or the model is unavailable.
 
 ### CSV format
 

@@ -136,9 +136,19 @@ test("Accounts rejects bad, scanned and over-limit PDFs without a model call", i
   assert.deepEqual(await ledger(), []);
 });
 
-test("Missing Poppler does not disable Accounts CSV import", async t => {
-  const { dir, faux, disclose, extract, post } = await open(t);
-  const { consent } = await disclose();
+test("A stalled PDF upload gets a timeout, and missing Poppler does not disable CSV", { timeout: 20_000 }, async t => {
+  const { dir, base, faux, disclose, extract, post } = await open(t);
+  const { consent, consentHeader } = await disclose();
+  const stalled = await new Promise<number | undefined>((resolve, reject) => {
+    const req = request(base + "import/pdf?currency=GBP", {
+      method: "POST", headers: { [consentHeader]: consent, "Content-Type": "application/pdf" },
+      signal: AbortSignal.timeout(15_000),
+    }, res => { res.resume(); resolve(res.statusCode); });
+    t.after(() => { req.destroy(); });
+    req.on("error", reject).write("%PDF-1.4\n");
+    // Leave the synthetic upload unfinished; the host should reply before closing the connection.
+  });
+  assert.equal(stalled, 408);
   const path = process.env.PATH;
   try {
     process.env.PATH = dir;

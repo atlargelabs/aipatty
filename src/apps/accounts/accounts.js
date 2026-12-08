@@ -155,8 +155,11 @@ async function loadPdfModel() {
     if (sequence === modelSequence) setStatus("pdf-model-status", error.message, true);
   }
 }
+function selectedImportAccount() {
+  return setup.accounts.find(account => account.name === importAccount.value.trim());
+}
 function chooseImportCurrency() {
-  const account = setup.accounts.find(account => account.name === importAccount.value.trim());
+  const account = selectedImportAccount();
   if (account) importCurrency.value = account.currency;
 }
 importAccount.addEventListener("input", () => { resetImportPreview(); chooseImportCurrency(); });
@@ -230,7 +233,17 @@ $("import-form").addEventListener("submit", async event => {
   try {
     let csv, rows;
     if (pdf) {
-      if (!accepted) throw new Error("Accept the disclosed model before extracting PDF text, or choose CSV.");
+      if (!accepted) {
+        if (!pdfModel) {
+          await loadPdfModel();
+          if (sequence !== previewSequence || !pdfModel) return;
+        }
+        throw new Error("Accept the disclosed model before extracting PDF text, or choose CSV.");
+      }
+      const account = selectedImportAccount();
+      if (account && account.currency !== selection.currency) {
+        throw new Error(`That account already uses ${account.currency}. Select that currency or use a distinct account name.`);
+      }
       if (file.size > accepted.maxPdfBytes) throw new Error(`Choose a PDF up to ${accepted.maxPdfBytes / 1024 / 1024} MiB.`);
       pdfRequest = new AbortController();
       previewButton.disabled = true;
