@@ -15,7 +15,7 @@ import { pagesLibraryApi } from "./pages/shared.ts";
 import { appCommand, appEntryKind, messageText, piRunApiPath, piRunId, shutdownHeader, streamState, streamUpdate, upgradeCommand, type StreamFrame } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
 import { attachmentEntry, uploadIds, uploadName } from "./uploads.ts";
-import { brandAssets, brandHeaders } from "./web/brand.ts";
+import { brandAssets, brandFontPaths, brandHeaders } from "./web/brand.ts";
 import { attachmentHeader, attachmentNameHeader, attachmentTimeoutMs, entryAttachments } from "./web/shared.ts";
 
 const defaultPage = 50;
@@ -41,10 +41,10 @@ function errorResponse(error: unknown): { status: number; message: string } {
 const loopbackNames = [LOOPBACK, "localhost"];
 
 /**
- * The request's URL, once its Host names this listener or the configured Tailscale Serve endpoint, and its Origin,
- * if any, matches. Serve preserves Host when proxying to a TCP port; no forwarded headers are trusted.
+ * The request target and validated browser-facing origin. Serve preserves Host when proxying to a TCP port;
+ * no forwarded headers are trusted. Only HTTP GETs for packaged brand fonts may have an opaque Origin.
  */
-function requestUrl(req: IncomingMessage, tailscale?: URL): URL {
+function requestUrl(req: IncomingMessage, tailscale?: URL, sandboxFont = false) {
   const authority = req.headers.host?.toLowerCase();
   const port = req.socket.localPort;
   const name = loopbackNames.find(n => authority === `${n}:${port}` || (port === 80 && authority === n));
@@ -52,12 +52,12 @@ function requestUrl(req: IncomingMessage, tailscale?: URL): URL {
     : tailscale && authority === tailscale.host ? tailscale.origin : undefined;
   if (!origin || req.headersDistinct.host?.length !== 1) throw new HttpError(403, "Untrusted Host");
   const origins = req.headersDistinct.origin;
-  if (origins && (origins.length !== 1 || origins[0] !== origin)) {
+  if (origins && (origins.length !== 1 || (origins[0] !== origin && !(sandboxFont && origins[0] === "null")))) {
     throw new HttpError(403, "Origin is not same-origin");
   }
   const target = req.url ?? "";
   if (!target.startsWith("/") || target.startsWith("//")) throw new HttpError(400, "Invalid request target");
-  return new URL(target, "http://localhost");
+  return { url: new URL(target, "http://localhost"), origin };
 }
 
 function positiveInt(value: string | null, field: string, max = Number.MAX_SAFE_INTEGER): number | undefined {
@@ -154,7 +154,10 @@ async function handleHttp(
   agent: AgentHost, health: Health, req: IncomingMessage, res: ServerResponse,
   tailscale?: URL, shutdown?: (res: ServerResponse) => void, upgrade?: (conversation: Conversation) => Promise<void>,
 ) {
-  const { pathname, searchParams } = requestUrl(req, tailscale);
+  // Fonts use anonymous CORS from the sandbox: exact asset URLs only, with no credentials.
+  const sandboxFont = req.method === "GET" && brandFontPaths.includes(req.url ?? "")
+    && req.headers.cookie === undefined && req.headers.authorization === undefined;
+  const { url: { pathname, searchParams }, origin } = requestUrl(req, tailscale, sandboxFont);
   const rawPath = req.url!.split("?", 1)[0];
   if (isPagesPath(pathname) || isPagesPath(rawPath)) {
     if (rawPath !== pathname) throw new HttpError(404, "Not found");
@@ -163,7 +166,7 @@ async function handleHttp(
       if (pathname === pagesLibraryApi && req.method === "GET") throw new HttpError(503, "Pages unavailable");
       throw new HttpError(404, "Not found");
     }
-    await agent.pages.handle(req, res, pathname);
+    await agent.pages.handle(req, res, pathname, origin);
     return;
   }
   if (pathname === "/api/shutdown" && shutdown) {
@@ -217,7 +220,10 @@ async function handleHttp(
   const asset = brandAssets.get(pathname) ?? pageAssets.get(pathname);
   if (asset) {
     requireMethod(req, res, "GET");
-    res.writeHead(200, { "Content-Type": asset.type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+    res.writeHead(200, {
+      "Content-Type": asset.type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+      ...(sandboxFont && { "Access-Control-Allow-Origin": "null" }),
+    });
     res.end(asset.body);
     return;
   }
@@ -430,7 +436,7 @@ async function handleUpgrade(
   agent: AgentHost, wss: WebSocketServer, streams: Streams, req: IncomingMessage, socket: Duplex, head: Buffer,
   tailscale?: URL,
 ) {
-  const { pathname, searchParams } = requestUrl(req, tailscale);
+  const { url: { pathname, searchParams } } = requestUrl(req, tailscale);
   const route = /^\/api\/conversations\/([^/]+)\/stream$/.exec(pathname);
   if (!route) throw new HttpError(404, "Not found");
   const conversation = await agent.conversation(route[1]);

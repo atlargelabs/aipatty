@@ -9,7 +9,9 @@ export const brandAssets: ReadonlyMap<string, { body: Buffer; type: string }> = 
   ] as const),
 ]);
 
-// Only our branded documents need local fonts, not published pages or other app surfaces.
+export const brandFontPaths = [...brandAssets].filter(([, asset]) => asset.type === "font/ttf").map(([path]) => path);
+
+// Trusted UI uses same-origin assets; published Pages have their own, path-scoped policy.
 export const brandHeaders = {
   ...pageHeaders,
   "Content-Security-Policy": `${pageHeaders["Content-Security-Policy"]}; font-src 'self'`,
