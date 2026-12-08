@@ -9,9 +9,11 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { appIdSource } from "./apps/app.ts";
 import { pagePathPattern, pagesPath, pagesPreviewScript } from "./pages/shared.ts";
 import { brandStylePath } from "./web/brand.ts";
 
+const appRootPathPattern = new RegExp(`^/apps/${appIdSource}/?$`);
 const markdownScriptPath = "/markdown-it.js";
 const katexScriptPath = "/katex/katex.js";
 const katexStylePath = "/katex/katex.css";
@@ -488,21 +490,24 @@ function renderBranchControls() {
 // Saved messages are untrusted; raw HTML is never allowed.
 const markdown = markdownit({ html: false, breaks: true });
 const appHostnames = ${JSON.stringify(appHostnames.map(host => host.replace(/\.$/, "")))};
-// Inline the route pattern so chat startup doesn't depend on Pages assets being served.
+// Inline the route patterns so chat startup doesn't depend on Pages or app assets being served.
 const pagePathPattern = ${pagePathPattern};
-function sameOriginPagePath(href) {
+const appRootPathPattern = ${appRootPathPattern};
+const isInternalLinkPath = href => pagePathPattern.test(href) || appRootPathPattern.test(href);
+function sameOriginInternalPath(href) {
   // Check the literal path, not URL.pathname, which repairs some noncanonical inputs.
   // The authority cannot contain userinfo, escapes, backslashes or whitespace.
   const raw = /^https?:\\/\\/[^/\\\\?#@%\\s\\x00-\\x1f\\x7f]+(\\/.*)$/i.exec(href);
-  if (!raw || !pagePathPattern.test(raw[1])) return;
+  if (!raw || !isInternalLinkPath(raw[1])) return;
   try { if (new URL(href).origin === location.origin) return raw[1]; }
-  catch { /* Not an absolute Pages URL. */ }
+  catch { /* Not an absolute URL. */ }
 }
 const parseLinkDestination = markdown.helpers.parseLinkDestination;
 markdown.helpers = { ...markdown.helpers, parseLinkDestination(source, start, max) {
   const parsed = parseLinkDestination(source, start, max);
-  // Inline links and references unescape Markdown before normalizeLink; don't add an exception for those spellings.
-  if (parsed.ok && sameOriginPagePath(parsed.str)) {
+  // Inline links and references unescape Markdown before normalizeLink. Require literal app paths
+  // and, as before, literal same-origin absolute destinations for the internal exception.
+  if (parsed.ok && (appRootPathPattern.test(parsed.str) || sameOriginInternalPath(parsed.str))) {
     const raw = source.slice(start, parsed.pos);
     if ((raw.startsWith("<") ? raw.slice(1, -1) : raw) !== parsed.str) return { ...parsed, ok: false };
   }
@@ -510,14 +515,14 @@ markdown.helpers = { ...markdown.helpers, parseLinkDestination(source, start, ma
 } };
 const normalizeLink = markdown.normalizeLink.bind(markdown);
 markdown.normalizeLink = href => {
-  const page = sameOriginPagePath(href);
-  if (page) return page;
+  const path = sameOriginInternalPath(href);
+  if (path) return path;
   const normalized = normalizeLink(href);
-  // Don't let normalization (e.g. trimming spaces) turn a noncanonical destination into a Pages link.
-  return pagePathPattern.test(normalized) ? href : normalized;
+  // Don't let normalization (e.g. trimming spaces) turn a noncanonical destination into an internal link.
+  return isInternalLinkPath(normalized) ? href : normalized;
 };
 markdown.validateLink = href => {
-  if (pagePathPattern.test(href)) return true;
+  if (isInternalLinkPath(href)) return true;
   if (!/^https?:\\/\\//i.test(href)) return false;
   try {
     const url = new URL(href);

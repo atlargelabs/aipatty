@@ -21,4 +21,5 @@ export interface OpenApp {
   close(): void;
 }
 
-export const appId = /^[a-z0-9]+$/;
+export const appIdSource = "[a-z0-9]+";
+export const appId = new RegExp(`^${appIdSource}$`);

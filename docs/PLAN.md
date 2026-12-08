@@ -199,8 +199,9 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   and you're at the bottom. It is not an interactive terminal. Add a Gmail switch when Gmail ships. The
   transcript is drawn by [the card pipeline](WEB-CARDS.md), an ordered list of pure steps that later features add to.
   A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math.
-  Markdown can link to external HTTP(S) URLs and canonical `/pages/<id>/` paths without embedding them.
-  Absolute managed Pages URLs on the exact browser origin render as the same relative links.
+  Markdown can link to external HTTP(S) URLs, canonical `/pages/<id>/` paths, and `/apps/<id>` entry points
+  (with or without the trailing slash) without embedding them. Absolute internal URLs with those exact paths
+  on the browser's current origin render as the same relative links.
   Live text, tool output and notices stay plain text, except when a connected app's step asks for Markdown
   on its own tool cards. Successful `publish_page` results use a dedicated sandboxed preview. For codemode,
   the host saves validated receipts from successful direct child calls on the settled outer result, even if the

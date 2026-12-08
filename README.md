@@ -145,13 +145,14 @@ or `$$...$$` for display math. For multiline display, put the delimiters on thei
 block from surrounding prose with blank lines. To show literal delimiters, use a code span or escape each
 `$` or `\`. Dollar math gives Markdown links and code spans precedence; if a formula is ambiguous, prefer
 `\(...\)`. Single newlines in prose are preserved, and wide equations, tables, and code blocks scroll
-horizontally. Links open in a new tab. Use ordinary Markdown links for external HTTP(S) URLs and
-`[Descriptive title](/pages/<id>/)` for managed Pages; don't wrap clickable links in backticks. An absolute
-Pages URL also works if its browser origin (scheme, hostname and port) matches chat's. Either form needs the
-exact `/pages/<id>/` path (32 lowercase hex characters, no query or fragment). Raw HTML is shown as text,
-and images are not loaded. Live previews (including partial tool arguments), ordinary tool output, system
-messages, notices, and the Pi run pane stay plain text. A [connected app](docs/CONNECTED-APPS.md) can have its
-own tools' results rendered as Markdown, as Gym does.
+horizontally. Links open in a new tab. Use ordinary Markdown links for external HTTP(S) URLs, managed Pages
+and app entry points (for example, `[Accounts](/apps/accounts/)`); don't wrap clickable links in backticks.
+Internal links must use the exact path: `/pages/<id>/` with 32 lowercase hex characters, or `/apps/<id>` with
+lowercase ASCII letters and digits and an optional trailing slash. No query or fragment is allowed. Absolute
+internal URLs also work if their browser origin (scheme, hostname and port) matches chat's.
+Raw HTML is shown as text, and images are not loaded. Live previews (including partial tool arguments), ordinary
+tool output, system messages, notices, and the Pi run pane stay plain text. A [connected app](docs/CONNECTED-APPS.md)
+can have its own tools' results rendered as Markdown, as Gym does.
 
 Use **Open Pi run** on a `pi` call's result, or on its dashed card while it runs, to inspect that run beside the
 conversation. On a narrow screen it uses the full screen; Close or Esc goes back to the same place in chat. Inherited calls open the original run.

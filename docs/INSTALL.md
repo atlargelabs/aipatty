@@ -210,7 +210,9 @@ phone or laptop. No Caddy or change to the listener is needed. The CLI still use
    its commit to the expected release, then send a message and check that the reply updates live. A `502`
    usually means aipatty isn't running on the port named in `tailscale serve status`; a `403` from aipatty
    means the startup URL is missing or doesn't match the browser's URL. Saved messages render Markdown and
-   math using locally served Markdown-it and KaTeX assets; this needs no CDN or extra browser setup.
+   math using locally served Markdown-it and KaTeX assets; this needs no CDN or extra browser setup. Share
+   app entry points as relative Markdown links, such as `[Accounts](/apps/accounts/)`, so they work from
+   both chat URLs.
 
 To remove the default HTTPS route, run `tailscale serve --https=443 off` on the mini. Drop
 `--tailscale-origin` the next time you start aipatty. The SSH forward is unaffected.
