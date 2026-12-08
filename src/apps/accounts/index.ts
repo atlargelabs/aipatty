@@ -1,0 +1,92 @@
+import { readFile } from "node:fs/promises";
+import { HttpError, jsonBody, requireMethod, sendJson } from "../../http.ts";
+import { brandHeaders } from "../../web/brand.ts";
+import type { ConnectedApp } from "../app.ts";
+import { maxCsvBytes, maxImportRows } from "./csv.ts";
+import { AccountsError, currencies, kinds, taxonomy } from "./model.ts";
+import { page } from "./page.ts";
+import { blocks, totals, trend } from "./report.ts";
+import { openAccountsStore } from "./store.ts";
+import { instructions, accountsTools } from "./tools.ts";
+
+const assets = new Map(["accounts.css", "accounts.js", "charts.js", "view.js"].map(file => ["/" + file, new URL(file, import.meta.url)]));
+// A control byte can grow to six bytes when enclosed in JSON (in addition to the metadata).
+const maxImportBody = maxCsvBytes * 6 + 4096;
+
+export const accountsApp: ConnectedApp = {
+  id: "accounts",
+  title: "Accounts",
+  instructions,
+  open({ dataDir }) {
+    const store = openAccountsStore(dataDir);
+    try {
+      return {
+        tools: accountsTools(store),
+        web: new URL("./web.ts", import.meta.url),
+        close: store.close,
+        async handle(req, res, path) {
+          const asset = assets.get(path);
+          if (path === "/" || asset) {
+            requireMethod(req, res, "GET");
+            const body = asset ? await readFile(asset) : page;
+            const type = !asset ? "text/html" : path.endsWith(".css") ? "text/css" : "text/javascript";
+            res.writeHead(200, { "Content-Type": type + "; charset=utf-8", ...(!asset && brandHeaders) });
+            res.end(body);
+            return;
+          }
+          try {
+            const params = new URL(req.url ?? "/", "http://localhost").searchParams;
+            const query = Object.fromEntries(params);
+            if (path === "/api/import/preview" || path === "/api/import/commit") {
+              requireMethod(req, res, "POST");
+              const body = await jsonBody(req, maxImportBody);
+              sendJson(res, 200, path.endsWith("preview") ? store.previewImport(body) : store.commitImport(body));
+              return;
+            }
+            const edit = /^\/api\/transactions\/([1-9]\d{0,4})$/u.exec(path);
+            if (edit) {
+              requireMethod(req, res, "GET", "PUT");
+              const id = Number(edit[1]);
+              sendJson(res, 200, req.method === "GET" ? store.editPreview(id) : store.edit(id, await jsonBody(req)));
+              return;
+            }
+            const rule = /^\/api\/rules\/([1-9]\d{0,4})$/u.exec(path);
+            if (rule) {
+              requireMethod(req, res, "PUT");
+              sendJson(res, 200, store.pauseRule(Number(rule[1]), await jsonBody(req)));
+              return;
+            }
+            requireMethod(req, res, "GET");
+            switch (path) {
+              case "/api/setup":
+                sendJson(res, 200, { accounts: store.accounts(), currencies, taxonomy, kinds, maxCsvBytes, maxImportRows });
+                return;
+              case "/api/ledger":
+                sendJson(res, 200, store.ledger(query));
+                return;
+              case "/api/dashboard": {
+                // Category/subcategory here control only the block drilldown, not the dashboard totals.
+                const { currency, from, to, account } = query;
+                const rows = store.reportRows({ currency, from, to, account });
+                sendJson(res, 200, { totals: totals(rows), blocks: blocks(rows, query) });
+                return;
+              }
+              case "/api/trend":
+                sendJson(res, 200, trend(store.reportRows(query), {
+                  ...query, series: params.has("series") ? params.getAll("series").filter(Boolean) : undefined,
+                }));
+                return;
+              case "/api/rules":
+                sendJson(res, 200, store.rules(query.offset));
+                return;
+              default: throw new HttpError(404, "Accounts page not found");
+            }
+          } catch (error) {
+            if (error instanceof AccountsError) throw new HttpError(400, error.message);
+            throw error;
+          }
+        },
+      };
+    } catch (error) { store.close(); throw error; }
+  },
+};

@@ -290,6 +290,24 @@ can retain the workout instructions without the tools. This does not delete the 
 branches when running a release with Gym again. Automatic `/upgrade` rollback restores its prior conversation
 database and needs no such step.
 
+## Accounts
+
+Once the running release includes Accounts, visit `/apps/accounts/` on aipatty's private host or send
+`/connect accounts` while the chosen branch is idle and follow its **Accounts** link. There are no new settings
+or credentials. [The Accounts guide](ACCOUNTS-APP.md) describes how to select and preview a local CSV from your
+browser (including a file received manually with Taildrop), review it, and set up exact matching rules. There is
+no bank login, file watcher or arbitrary server file access.
+
+The ledger and rules live at `$ROOT/data/apps/accounts/accounts.sqlite` (`$ROOT/faux/apps/accounts/` in Faux mode)
+and are **not** included in `/upgrade`'s backup. Stop the server cleanly and wait for it to exit before copying
+`accounts.sqlite` to a private backup. Take a backup before a large import; the app doesn't delete or undo imports.
+Check `/connect` or `aipatty health` (`appProblems`) if Accounts is unavailable. Before a manual downgrade that
+keeps the current conversation database, `/disconnect accounts` from each connected branch if the older release
+omits Accounts. This does not delete the ledger.
+
+Keep aipatty behind its existing private access. The page works without a model; requesting Accounts summaries in
+chat can send the results to the branch's model provider and retain them in chat.
+
 ## Pages
 
 Pages is available in every branch without setup or `/connect`. Open **Pages** in chat or visit `/pages` on the
