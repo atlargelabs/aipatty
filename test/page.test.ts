@@ -1592,6 +1592,29 @@ test("the attachment picker keeps drafts and retries on their own branch; user c
     node.querySelector('.card-body').textContent, node.querySelector('.sent-files button')?.title,
   ])`), [["Please check the sample inventory.\n", "Download sample-inventory.csv"], ["", "Download inventory-notes.txt"]]);
   assert.equal(await browser.evaluate("document.querySelectorAll('#entries .assistant .sent-files:not([hidden])').length"), 0);
+
+  await browser.viewport(1152, 680);
+  await go((await host.conversation("root"))!.id, "Main");
+  await browser.evaluate(`{
+    const original = Storage.prototype.setItem;
+    window.restoreStorage = () => { Storage.prototype.setItem = original; };
+    Storage.prototype.setItem = function(key, value) {
+      if (key.startsWith('aipatty.attachment-draft.')) throw new DOMException('fixture quota', 'QuotaExceededError');
+      return original.call(this, key, value);
+    };
+  }`);
+  await pick(notes);
+  await until(() => browser.evaluate("document.querySelector('#draft-status').textContent.includes('could not save the draft')"));
+  await browser.evaluate("window.restoreStorage()");
+  await draftText("Main's attached draft.");
+  assert.equal(await browser.evaluate("document.querySelector('#draft-status').hidden"), true);
+  await go(reference.id, reference.title);
+  await draftText("Copy my unsent text from Reference.");
+  await browser.evaluate("window.confirm = () => true; document.querySelector('#archive').click()");
+  await waitFor(browser, "Main after archive", state => state.current === "Main");
+  await until(() => browser.evaluate("document.querySelector('#notice').textContent.includes('Copy my unsent text from Reference.')"));
+  assert.equal(await browser.evaluate("document.querySelector('#input').value"), "Main's attached draft.");
+  assert.match((await draftFiles())[0], /inventory-notes.txt/);
   assert.deepEqual(browser.errors, []);
 });
 

@@ -44,6 +44,7 @@ type Draft = {
   revision: number;
   sending?: boolean;
   error?: string;
+  unsaved?: boolean;
 };
 
 function ready(files: Pending[]): Attachment[] {
@@ -81,12 +82,23 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
   function save(id: number, draft: Draft) {
     if (drafts.get(id) !== draft) return; // An archive discarded this generation of the draft.
     const files = ready(draft.files);
+    const hasDraft = !!(files.length || (draft.keepText && draft.text));
+    let unsaved = false;
     try {
-      if (files.length || (draft.keepText && draft.text)) sessionStorage.setItem(key(id), JSON.stringify({
-        files, text: draft.text, retry: draft.retry, keepText: draft.keepText,
-      }));
+      if (hasDraft) sessionStorage.setItem(key(id), JSON.stringify({ files, text: draft.text, retry: draft.retry, keepText: draft.keepText }));
       else sessionStorage.removeItem(key(id));
-    } catch { /* chat still works without storage; drafts then last only until reload */ }
+    } catch { unsaved = hasDraft; }
+    if (draft.unsaved !== unsaved) {
+      draft.unsaved = unsaved;
+      if (branch === id) reflow(() => showStatus(draft));
+    }
+  }
+
+  function showStatus(draft?: Draft) {
+    const notice = [draft?.error, draft?.unsaved && "This tab could not save the draft. Keep it open to avoid losing the draft or its retry ID."]
+      .filter(Boolean).join("\n");
+    if (status.textContent !== notice) status.textContent = notice;
+    status.hidden = !notice;
   }
 
   function render() {
@@ -134,9 +146,7 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
         if (chips.children[at] !== item) chips.insertBefore(item, chips.children[at] ?? null);
       });
       chips.hidden = !files.length;
-      const error = draft?.error ?? "";
-      if (status.textContent !== error) status.textContent = error;
-      status.hidden = !error;
+      showStatus(draft);
     });
   }
   const chipNodes = new WeakMap<Pending, HTMLLIElement>();
@@ -219,6 +229,10 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
   });
 
   return {
+    hasScopedDraft(id: number) {
+      const draft = forBranch(id);
+      return !!(draft.files.length || draft.keepText);
+    },
     select(id: number) {
       if (id === branch) return;
       const previous = branch === null ? undefined : forBranch(branch);
@@ -246,7 +260,10 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
       draft.keepText = false;
       save(id, draft);
       drafts.delete(id);
-      if (branch === id) render();
+      if (branch === id) {
+        branch = null; // The next selection can keep the textarea, but never save it under the archived ID.
+        render();
+      }
       return hadFiles;
     },
     async submit() {

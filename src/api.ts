@@ -21,6 +21,7 @@ import { attachmentHeader, attachmentNameHeader, attachmentTimeoutMs, entryAttac
 const defaultPage = 50;
 const maxPage = 100;
 const defaultHeartbeatMs = 30_000;
+const headersTimeoutMs = 10_000;
 
 /** What the listener keeps about its open streams, so a close or a silent client can end them. */
 interface Streams {
@@ -495,7 +496,8 @@ export async function startApi(agent: AgentHost, health: Health, port: number, {
     res.shouldKeepAlive = false;
     sendJson(res, 202, { status: "shutdown-requested" });
   });
-  const server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
+  // Let the upload's shorter body deadline own cleanup, even if the headers took their full allowance.
+  const server = createServer({ requestTimeout: headersTimeoutMs + attachmentTimeoutMs, headersTimeout: headersTimeoutMs }, (req, res) => {
     void handleHttp(agent, health, req, res, tailscale, shutdown, onUpgrade).catch(error => {
       if (res.destroyed) return;
       const { status, message } = errorResponse(error);

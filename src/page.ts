@@ -154,9 +154,10 @@ async function api(path, options = {}) {
   return value;
 }
 
-function notice(text) {
+function notice(text, copyDraft = false) {
   $("notice").textContent = text || "";
   $("notice").hidden = !text;
+  $("notice").classList.toggle("copy-draft", copyDraft);
 }
 
 function guard(fn) {
@@ -864,10 +865,16 @@ async function selectBranch(id) {
 }
 
 async function leaveArchivedBranch() {
+  const text = $("input").value;
+  const rootHasDraft = composer.hasScopedDraft(rootId);
   const hadFiles = composer.discard(app.branch);
   await selectBranch(rootId);
-  if (hadFiles) notice("Branch archived. Unsent files were discarded. Any text in the composer now goes to the root branch.");
-  else if ($("input").value.trim()) notice("Branch archived. Your draft was kept; sending it now goes to the root branch.");
+  const archived = hadFiles ? "Branch archived. Unsent files were discarded." : "Branch archived.";
+  if (text.trim() && rootHasDraft) {
+    notice(archived + " The root branch's draft is unchanged. Copy any unsent text you want to keep from below:\\n\\n" + text, true);
+  } else if (text.trim()) notice(archived + (hadFiles ? " Your draft text was kept;" : " Your draft was kept;")
+    + " sending it now goes to the root branch.");
+  else if (hadFiles) notice(archived);
 }
 
 async function forkAt(at) {
@@ -949,7 +956,9 @@ $("archive").addEventListener("click", guard(async () => {
   const branch = current();
   if (!branch || branch.id === rootId) return;
   const { id, title } = branch;
-  if (!confirm("Archive “" + title + "” (#" + id + ")? It will be removed from the sidebar, but its history and forks will be kept.")) return;
+  const conflict = $("input").value.trim() && composer.hasScopedDraft(rootId)
+    ? "\\n\\nThe root branch has its own draft. This branch's unsent text will be shown in a notice to copy, not added to that draft." : "";
+  if (!confirm("Archive “" + title + "” (#" + id + ")? It will be removed from the sidebar, but its history and forks will be kept." + conflict)) return;
   await api("/api/conversations/" + id + "/archive", { method: "POST" });
   if (app.branch === id) await leaveArchivedBranch();
   else composer.discard(id);

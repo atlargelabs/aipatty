@@ -3,7 +3,7 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { link, mkdir, readFile, readdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, open, readFile, readdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -94,7 +94,7 @@ test("attachment admission, actual agent file access, private downloads, and inh
   const file = await staged(await first.stage(name, bytes, author, { Origin: first.base }));
   assert.deepEqual(file, { id: file.id, name, size: Buffer.byteLength(bytes) });
   assert.equal(await readFile(savedStage(dir, file.id), "utf8"), bytes);
-  assert.equal((await stat(savedStage(dir, file.id))).mode & 0o777, 0o600);
+  assert.equal((await stat(savedStage(dir, file.id))).mode & 0o777, 0o400);
   assert.equal((await stat(join(dir, "uploads", ".tmp"))).mode & 0o777, 0o700);
   assert.equal((await first.get(before, file.id, author)).status, 404, "staged data isn't a message download");
   assert.equal((await first.remove(file.id, sibling.id)).status, 204, "discard doesn't disclose another branch's draft");
@@ -121,7 +121,10 @@ test("attachment admission, actual agent file access, private downloads, and inh
   assert.equal(message.model?.[0].role, "user");
   assert.equal(message.model?.[0].content, "", "the model-only hint is not part of the recorded text");
   assert.deepEqual(entryAttachments(message), [file]);
-  assert.equal(await readFile(savedFile(dir, entry, file.id), "utf8"), bytes);
+  const original = savedFile(dir, entry, file.id);
+  assert.equal(await readFile(original, "utf8"), bytes);
+  assert.equal((await stat(original)).mode & 0o777, 0o400);
+  if (process.getuid?.() !== 0) await assert.rejects(open(original, "r+"), { code: "EACCES" });
   assert.deepEqual(await readdir(join(dir, "uploads", ".tmp")), []);
   assert.equal((await first.send({ ...send, requestId: "consume-again" }, author)).status, 410);
   assert.deepEqual(await sent(await first.send(send, author)), { submissionId });
@@ -173,8 +176,15 @@ test("upload requests enforce origin, path and streaming limits; an aborted uplo
   assert.equal((await fetch(`${base}/api/conversations/root/attachments/%2Fetc`, { method: "DELETE", headers: marked })).status, 404);
   assert.equal((await send({ content: "x", attachments: ["../etc"] })).status, 400);
   assert.equal((await send({ content: "x", attachments: ["a".repeat(32), "a".repeat(32)] })).status, 400);
-  const tooLarge = Buffer.alloc(attachmentLimits.fileBytes + 1);
-  assert.equal((await stage("too-big.bin", tooLarge)).status, 413);
+  const tooLarge = request(route(undefined, "/attachments"), { method: "POST", headers: {
+    ...rawHeaders("too-big.bin"), "Content-Length": String(attachmentLimits.fileBytes + 1),
+  } });
+  // The length alone suffices to reject this; don't write megabytes into a socket the server is closing.
+  const early = once(tooLarge, "response");
+  tooLarge.end();
+  const [oversizedLength] = await early;
+  oversizedLength.resume();
+  assert.equal(oversizedLength.statusCode, 413);
 
   const count = () => readdir(join(dir, "uploads", ".tmp"));
   const chunked = (name: string) => request(route(undefined, "/attachments"), { method: "POST", headers: rawHeaders(name) });

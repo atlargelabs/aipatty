@@ -113,6 +113,7 @@ main {
 #controls :is(select, button) { min-height: 36px; }
 #controls select { max-width: 14rem; color: var(--pine); font-size: 1rem; }
 #notice, #card-notice { padding: 8px var(--chat-gutter); background: var(--danger-fill); color: var(--danger); white-space: pre-line; overflow-wrap: anywhere; }
+#notice.copy-draft { max-height: min(24dvh, 10rem); overflow: auto; white-space: pre-wrap; }
 #transcript { flex: 1; overflow: auto; padding: 16px var(--chat-gutter); }
 #older { margin-block-end: 12px; }
 .entry {
@@ -197,7 +198,7 @@ main {
 #draft-files button { flex: none; border: 0; padding: 1px 9px; background: transparent; }
 #draft-files button:focus-visible, .sent-files button:focus-visible { outline-offset: -2px; }
 #draft-files button:enabled:hover { background: var(--quiet); }
-#draft-status { color: var(--danger); overflow-wrap: anywhere; font-size: .8125rem; }
+#draft-status { color: var(--danger); overflow-wrap: anywhere; white-space: pre-line; font-size: .8125rem; }
 .sent-files button { min-width: 0; max-width: 100%; text-align: start; overflow-wrap: anywhere; }
 /* Grow from the compact height using space left after the toolbar and any app header. */
 #composer:has(#expand[aria-expanded="true"]) {

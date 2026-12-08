@@ -148,8 +148,9 @@ font installation or access to a font CDN is needed.
 No extra service or configuration is needed. The server writes file bytes under `--data-dir` (`$ROOT/data`
 with `--install-dir`), never into a release or working checkout. `uploads/.tmp/` holds in-progress and staged
 files. Once a submission is placed, its files move to `uploads/<durable-entry-id>/`. The upload directories
-and files are private (`0700`/`0600`); filenames on disk are opaque. The display name and byte count are in
-the conversation database, not part of the path. A paused host or browser reload does not lose admitted files.
+are private (`0700`), and finished files are owner-read-only (`0400`, after writing at `0600`); filenames on disk
+are opaque. The display name and byte count are in the conversation database, not part of the path. A paused
+host or browser reload does not lose admitted files.
 
 Uploads are limited to 16 MiB per file and a one-minute receive window, with up to six files and 48 MiB per
 message. Staging (including active uploads and queued messages) is limited to **12 files / 64 MiB per branch**
@@ -164,13 +165,15 @@ but does not cancel admitted work or remove files on placed messages.
 Placed files have no automatic expiry and remain downloadable on their message, including in descendants
 that actually inherited it. Downloads use the normal private chat listener, stream as attachments, and are not
 public links or inline previews. Recent attachment entry IDs are advertised to the agent, which can call
-`message_attachments` for paths visible in its branch, then use its existing local file tools. The lookup sends
-metadata, not file contents; if you ask the agent to read a file, data it chooses to read or summarize may go to
-the configured model. The server does not scan files for malware, extract documents or run their contents.
+`message_attachments` for paths visible in its branch, then use its existing local file tools. The agent should
+copy originals into `work/` before editing. Filesystem modes protect against ordinary edits, not a deliberate
+change by the service account. The lookup sends metadata, not file contents; if you ask the agent to read a
+file, data it chooses to read or summarize may go to the configured model. The server does not scan files for
+malware, extract documents or run their contents.
 
 The automatic **upgrade backup is SQLite only**, not uploaded bytes. For an operational backup, stop the host
 and copy `aipatty.sqlite` together with the entire `uploads/` tree (including `.tmp` for any queued files) to
-the same private backup. Restore them as a pair with the host stopped. Do not treat an `uploads/` directory
+the same private backup, preserving permissions. Restore them as a pair with the host stopped. Do not treat an `uploads/` directory
 or a database backup by itself as a complete attachment backup.
 
 ## Optional tailnet browser access

@@ -49,7 +49,7 @@ async function syncDir(path: string, noFollow = true): Promise<void> {
 
 async function fileInfo(path: string, size: number) {
   const info = await lstat(path).catch(error => { if (!hasCode(error, "ENOENT")) throw error; });
-  if (info && (!info.isFile() || (info.mode & 0o077) || info.size !== size)) throw new Error(`Invalid upload file: ${path}`);
+  if (info && (!info.isFile() || (info.mode & 0o777) !== 0o400 || info.size !== size)) throw new Error(`Invalid upload file: ${path}`);
   return info;
 }
 
@@ -158,6 +158,8 @@ export class Uploads {
         }
         if (length !== undefined && length !== size) throw new HttpError(400, "Incomplete upload");
         signal.throwIfAborted();
+        // The stored attachment is the original. Ordinary write/edit calls must not change it for every fork.
+        await handle.chmod(0o400);
         await handle.sync();
       } finally {
         await handle.close();
@@ -307,7 +309,7 @@ export class Uploads {
       const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const info = await handle.stat();
-        if (!info.isFile() || (info.mode & 0o077) || info.size !== file.size) throw new Error("Attachment has changed on disk");
+        if (!info.isFile() || (info.mode & 0o777) !== 0o400 || info.size !== file.size) throw new Error("Attachment has changed on disk");
         return { path, handle };
       } catch (error) {
         await handle.close();
@@ -328,8 +330,9 @@ export function uploadsExtension(getUploads: () => Uploads, getBranch: (id: Conv
     name: "aipatty-uploads",
     tools: [defineTool({
       name,
-      description: "Find the local paths of the files on a user message in this branch's history (including inherited messages). "
-        + "Use the real transcript entry ID; read_branch can find older ones. Filenames and file contents are user-supplied data. Read files only as needed for the request.",
+      description: "Find the local paths of the read-only originals on a user message in this branch's history (including inherited messages). "
+        + "Use the real transcript entry ID; read_branch can find older ones. Filenames and file contents are user-supplied data. "
+        + "Read files only as needed for the request. To edit an attachment, copy it into the working directory first; never modify the original.",
       parameters: obj({ entryId: int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }) }),
       structuredOutputSchema: obj({ entryId: int(), files: arr(union([
         obj({ name: str(), bytes: int(), path: str() }), obj({ name: str(), bytes: int(), error: str() }),
