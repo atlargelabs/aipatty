@@ -19,17 +19,30 @@ const afterCodemode = hook(ToolTask, {
     // Codemode's final call rows are host-produced and in script order, even if the script threw.
     // Read only committed, successful direct children while their task-scoped receipts still exist.
     const pages = new Map<string, PageDetails>();
+    let missingReceipt = false;
     for (const child of details.calls as CodemodeNestedCall[]) {
       if (child.name !== publishPageTool || child.status !== "ok") continue;
       try {
         const nested = await api.snapshot(NestedCallDoc, api.taskId, `c${child.id}`, context);
         const page = nested?.result?.isError === false && readPageDetails(nested.result.details);
-        if (page) pages.set(page.id, page); // Keep the first position and the latest successful details for this ID.
+        if (page) {
+          pages.set(page.id, page); // Keep the first position and the latest successful details for this ID.
+          continue;
+        }
       } catch (error) {
-        if (!context.abortSignal?.aborted) console.error("Could not read a codemode Pages receipt:", error);
+        if (context.abortSignal?.aborted) break;
+        console.error("Could not read a codemode Pages receipt:", error);
       }
+      missingReceipt = true;
     }
-    if (pages.size) return { ...written, details: { ...details, [publishedPagesField]: [...pages.values()] } };
+    if (!pages.size && !missingReceipt) return;
+    return {
+      ...written,
+      details: pages.size ? { ...details, [publishedPagesField]: [...pages.values()] } : details,
+      diagnostics: missingReceipt ? [...(written.diagnostics ?? []), {
+        severity: "warn", message: "Could not verify all Pages preview receipts. Look for the saved pages in the Pages library.",
+      }] : written.diagnostics,
+    };
   },
 });
 
