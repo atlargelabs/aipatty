@@ -295,10 +295,17 @@ database and needs no such step.
 ## Accounts
 
 Once the running release includes Accounts, visit `/apps/accounts/` on aipatty's private host or send
-`/connect accounts` while the chosen branch is idle and follow its **Accounts** link. There are no new settings
-or credentials. [The Accounts guide](ACCOUNTS-APP.md) describes how to select and preview a local CSV from your
-browser (including a file received manually with Taildrop), review it, and set up exact matching rules. There is
-no bank login, file watcher or arbitrary server file access.
+`/connect accounts` while the chosen branch is idle and follow its **Accounts** link. [The Accounts guide](ACCOUNTS-APP.md)
+describes how to preview a local CSV or searchable PDF from your browser, review it, and set up exact matching rules.
+There is no bank login, file watcher or arbitrary server file access.
+
+**Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
+on Debian/Ubuntu). Check `pdftotext -v` on the service account's `PATH` in the environment used to start aipatty.
+Restart with that `PATH` if needed. Leave OpenAI SDK debug logging disabled (`OPENAI_LOG=off` or unset).
+PDF extraction uses the saved branch or root model and existing Pi sign-in, with a separate consent each time;
+the provider receives only extracted text and the extraction prompt, not the PDF. CSV and host startup do not
+need Poppler or model access. To run the synthetic PDF integration tests locally, use the same `pdftotext` on `PATH`;
+CI installs it explicitly. The tests use a fake model and no provider credentials.
 
 The ledger and rules live at `$ROOT/data/apps/accounts/accounts.sqlite` (`$ROOT/faux/apps/accounts/` in Faux mode)
 and are **not** included in `/upgrade`'s backup. Stop the server cleanly and wait for it to exit before copying
@@ -307,8 +314,8 @@ Check `/connect` or `aipatty health` (`appProblems`) if Accounts is unavailable.
 keeps the current conversation database, `/disconnect accounts` from each connected branch if the older release
 omits Accounts. This does not delete the ledger.
 
-Keep aipatty behind its existing private access. The page works without a model; requesting Accounts summaries in
-chat can send the results to the branch's model provider and retain them in chat.
+Keep aipatty behind its existing private access. Only the optional PDF extraction step needs a model; requesting
+Accounts summaries in chat can also send the results to the branch's provider and retain them in chat.
 
 ## Pages
 

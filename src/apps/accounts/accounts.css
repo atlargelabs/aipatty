@@ -75,6 +75,8 @@ summary { cursor: pointer; font-weight: 600; padding: .65rem 0; min-height: 44px
 .pages, .rule-card .actions { margin-block-start: .65rem; }
 .sample-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: .4rem; font-size: .9rem; }
 .sample-list li { padding: .5rem; background: var(--chalk); border-radius: 6px; overflow-wrap: anywhere; }
+.pdf-disclosure { flex-basis: 100%; overflow-wrap: anywhere; }
+#pdf-rows { max-height: 28rem; overflow: auto; }
 #preview-errors { padding-inline-start: 1.3rem; }
 #import-preview > * + *, #import details > p + p { margin-block-start: .5rem; }
 pre { max-width: 100%; overflow: auto; background: var(--quiet); padding: .6rem; border-radius: 6px; font: .825rem/1.5 var(--font); }

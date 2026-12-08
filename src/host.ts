@@ -208,7 +208,15 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       if (collision) throw new Error(`Tool namespace ${prefix} overlaps ${collision.tool.name}`);
       const dataDir = appPath(id);
       await mkdir(dataDir, { recursive: true, mode: 0o700 });
-      opened = app.open({ dataDir });
+      opened = app.open({ dataDir, chat: {
+        async model(branch) {
+          const target = await host?.conversation(branch ?? "root");
+          if (!target || (branch !== null && !(await host!.branchApps(target)).includes(id))) return undefined;
+          const { model } = await host!.modelStatus(target);
+          return model ? models.getModel(model.provider, model.modelId) : undefined;
+        },
+        stream: models.streamSimple.bind(models),
+      } });
       const extension = defineExtension({ name: `aipatty.app.${id}`, tools: opened.tools });
       if (registered.extension(extension.name)) throw new Error(`Extension ${extension.name} is already installed`);
       for (const { name } of opened.tools) {

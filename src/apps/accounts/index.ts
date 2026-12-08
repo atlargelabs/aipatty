@@ -5,6 +5,7 @@ import type { ConnectedApp } from "../app.ts";
 import { maxCsvBytes, maxImportRows } from "./csv.ts";
 import { AccountsError, currencies, kinds, taxonomy } from "./model.ts";
 import { page } from "./page.ts";
+import { pdfImport } from "./pdf.ts";
 import { blocks, totals, trend } from "./report.ts";
 import { openAccountsStore } from "./store.ts";
 import { instructions, accountsTools } from "./tools.ts";
@@ -17,8 +18,9 @@ export const accountsApp: ConnectedApp = {
   id: "accounts",
   title: "Accounts",
   instructions,
-  open({ dataDir }) {
+  open({ dataDir, chat }) {
     const store = openAccountsStore(dataDir);
+    const extractPdf = pdfImport(chat);
     try {
       return {
         tools: accountsTools(store),
@@ -36,6 +38,7 @@ export const accountsApp: ConnectedApp = {
           }
           try {
             const params = new URL(req.url ?? "/", "http://localhost").searchParams;
+            if (path === "/api/import/pdf") return await extractPdf(req, res, params);
             const query = Object.fromEntries(params);
             if (path === "/api/import/preview" || path === "/api/import/commit") {
               requireMethod(req, res, "POST");

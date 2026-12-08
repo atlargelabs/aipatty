@@ -18,6 +18,11 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 26
+      - name: Install Poppler for synthetic PDF integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils
+          pdftotext -v
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
