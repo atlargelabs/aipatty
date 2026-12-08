@@ -179,6 +179,13 @@ and operator logs remain available, as do issues and PRs from publication runs.
    settled result. Never replay a call or repeat publication automatically. Known cleanup failures hold only
    their branch; ambiguous ownership blocks new runs and preserves the records for inspection.
 
+**PR handoff:** the parent assistant's `pi` tool description (`src/pi-tool.ts`) asks for a branded static
+`publish_page` summary after GitHub verification and a clean exact-head review, unless Steve opts out. Read
+paginated file stats and the actual diff, checking the head before and after. Report only known check/review
+status at that SHA, and give totals and a reason and direct same-tab GitHub diff link for each file. The counts
+are a snapshot; the links open the live PR diff. This is a model convention, not a new run step, CI wait or
+automatic GitHub post. If verification or publication fails, the parent still returns the PR.
+
 Deferred until needed: managed checkouts of repos other than aipatty.
 
 ## Remote access
@@ -199,9 +206,14 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   the host saves validated receipts from successful direct child calls on the settled outer result, even if the
   script subsequently reports an error. Printed links, app formats and script returns do not create previews.
   No backfill for older scripts or recovery for interrupted scripts that never produced final call details.
+  The `publish_page` description defaults generated static and interactive HTML to `/web/brand.css` unless the
+  user requests another theme. The server stores and serves the submitted bytes, without CSS injection or a
+  rewrite of old or custom HTML. The sandbox allows only the exact packaged brand stylesheet and font URLs
+  for external CSS and fonts; all other page capabilities and preview consent are unchanged.
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
-  must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match.
+  must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match,
+  except anonymous opaque-origin GETs for the two packaged brand fonts.
 - **Laptop CLI:** `ssh -N -L 8790:127.0.0.1:8790 macmini`, then the CLI at `127.0.0.1:8790`.
 - **Phone or laptop browser:** [Tailscale Serve](INSTALL.md#optional-tailnet-browser-access) on the mini, with
   `--tailscale-origin` set to the exact HTTPS origin. The loopback URL still works through SSH.

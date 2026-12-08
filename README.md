@@ -70,6 +70,11 @@ mode. This is a workflow rule, not a sandbox or a change to the service account'
     a check on the workflow, and Steve's review before merging is the gate.
 
   CI on the PR's head commit is the authoritative check. The tool does not wait for it.
+- **PR handoff.** After an exact-head review, aipatty is instructed to read the final GitHub diff and publish a
+  branded static [Page](#pages), unless you ask it not to. The summary shows check and review status for that SHA,
+  totals, and each file's additions, deletions, reason for changing, and link to its GitHub diff. The summary is a
+  snapshot; the links follow the live PR. The chat reply links both the PR and the Page. If it can't verify or
+  publish the summary, it still returns the PR and says why.
 - **Cost.** Pi's spend and its delegates' is charged to the calling branch, once. When a run is cut off, the
   cost includes what its unfinished delegate jobs had recorded, and is marked incomplete.
 - **Abort and timeout.** Aborting the branch, or the run's time limit (60 minutes unless the call says otherwise,
@@ -323,9 +328,12 @@ Successful publishes and edits preview in chat whether aipatty calls `publish_pa
 script. A script's result keeps its output and shows a preview for each distinct page it successfully published
 or edited, even if the script later reports an error. Older script results don't acquire previews retroactively.
 Static previews load automatically; JavaScript previews run only after you click that preview's **Run inline**.
-**Open full page** opens the page in a new tab. Both views sandbox the page away from chat, its storage, and its
-API. Use inline styles and, when requested,
-inline JavaScript. External requests come from your browser: APIs must accept an opaque (`null`) origin and
+**Open full page** opens the page in a new tab; use it before following links to sites like GitHub that disallow
+framing. Generated Pages use the shared aipatty look (Pine masthead, Chalk surface, Phosphor links on dark and
+bundled Source Code Pro) by default unless you request another theme. The assistant opts in with `/web/brand.css`;
+custom HTML and previously saved pages are not restyled automatically. Both views sandbox the page away from
+chat, its storage and its API. Page-specific styles and optional JavaScript are inline. External requests come
+from your browser: APIs must accept an opaque (`null`) origin and
 satisfy browser CORS and mixed-content rules. This is browser isolation, not a network firewall; do not bundle
 credentials or data you would not send to an external site. Deletion removes the page and link, not old chat
 records, which may still contain its source.
@@ -402,7 +410,8 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
 
 For HTTP and WebSocket requests, `Host` must name `127.0.0.1` or `localhost` at the actual listener port, or the
 exact configured Tailscale Serve hostname and port. If present, `Origin` must match the origin for that `Host`
-(HTTP on loopback, HTTPS for Serve). This stops another site from driving the server through the browser. It is
+(HTTP on loopback, HTTPS for Serve), except that GETs for the two packaged brand fonts accept `Origin: null`
+from sandboxed pages without credentials. The Origin check stops another site from driving the server through the browser. It is
 not authentication: any process on the machine can connect, and any tailnet client allowed to reach Serve gets
 full access.
 

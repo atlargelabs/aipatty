@@ -14,6 +14,7 @@ import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
 import { messageText, piRunApiPath, upgradeEntryKind, type PiRunSnapshot } from "../src/protocol.ts";
+import { brandStylePath } from "../src/web/brand.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fauxPages, pagesBrowserFixture } from "./fixtures/pages.ts";
 import { archivedPiRun, checkout, fauxConfig, fixture, realConfig, until } from "./helpers.ts";
@@ -85,13 +86,13 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       errors.push(message.params.args.map((arg: { value?: unknown; description?: string }) => arg.value ?? arg.description).join(" "));
     }
   };
-  const send = (method: string, params: object = {}) => new Promise<unknown>((resolve, reject) => {
+  const send = (method: string, params: object = {}, sessionId?: string) => new Promise<unknown>((resolve, reject) => {
     const id = ++nextId;
     pending.set(id, { resolve, reject });
-    socket.send(JSON.stringify({ id, method, params }));
+    socket.send(JSON.stringify({ id, method, params, sessionId }));
   });
-  const evaluate = async <T>(expression: string, userGesture = false): Promise<T> => {
-    const result = await send("Runtime.evaluate", { expression, userGesture, returnByValue: true, awaitPromise: true }) as {
+  const evaluate = async <T>(expression: string, userGesture = false, contextId?: number, sessionId?: string): Promise<T> => {
+    const result = await send("Runtime.evaluate", { expression, userGesture, contextId, returnByValue: true, awaitPromise: true }, sessionId) as {
       result: { value: T }; exceptionDetails?: { text: string };
     };
     if (result.exceptionDetails) throw new Error(`In the page: ${result.exceptionDetails.text}`);
@@ -103,6 +104,25 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
   return {
     errors,
     evaluate,
+    // Inspect the actual cross-origin frame through DevTools, not through the parent document.
+    async waitForFrameValue<T>(url: string, expression: string) {
+      const frameTarget = await until(async () => {
+        const { targetInfos } = await send("Target.getTargets") as { targetInfos: { targetId: string; type: string; url: string }[] };
+        const iframe = targetInfos.find(info => info.type === "iframe" && info.url === url);
+        if (iframe) return { targetId: iframe.targetId };
+        const { frameTree } = await send("Page.getFrameTree") as { frameTree: { childFrames?: { frame: { id: string; url: string } }[] } };
+        const frame = frameTree.childFrames?.find(child => child.frame.url === url)?.frame;
+        if (frame) return { frameId: frame.id };
+      });
+      assert.ok(frameTarget, `No frame at ${url}`);
+      if (frameTarget.targetId) {
+        const { sessionId } = await send("Target.attachToTarget", { targetId: frameTarget.targetId, flatten: true }) as { sessionId: string };
+        try { return await until(() => evaluate<T>(expression, false, undefined, sessionId)); }
+        finally { await send("Target.detachFromTarget", { sessionId }); }
+      }
+      const { executionContextId } = await send("Page.createIsolatedWorld", { frameId: frameTarget.frameId }) as { executionContextId: number };
+      return until(() => evaluate<T>(expression, false, executionContextId));
+    },
     async tabs() { return (await targets()).filter(target => target.type === "page").map(target => target.url); },
     async watchRequests() { await send("Network.enable"); return requested; },
     async onNewDocument(source: string) {
@@ -1638,8 +1658,12 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   const safeBranch = await host.newBranch("Empty sandbox probe");
   const fixtureSite = await pagesBrowserFixture(t, safeBranch.id);
   const title = "Static <em>as text</em>";
-  const { page: staticPage } = await faux.publish(host, "root", { title, html: fixtureSite.html("static") });
-  const { page: jsPage } = await faux.publish(host, "root", { title: "Interactive", html: fixtureSite.html("interactive"), interactive: true });
+  const branded = (mode: "static" | "interactive") => fixtureSite.html(mode).replace("<h1>", `
+    <link rel="stylesheet" href="${brandStylePath}">
+    <header class="masthead"><a class="product-name" href="#content">aipatty</a></header>
+    <p id="content">Reading surface</p><h1>`);
+  const { page: staticPage } = await faux.publish(host, "root", { title, html: branded("static") });
+  const { page: jsPage } = await faux.publish(host, "root", { title: "Interactive", html: branded("interactive"), interactive: true });
   const htmlPath = pagePath(staticPage.id);
   const jsPath = pagePath(jsPage.id);
   await host.appCommand(root, { connect: true, args: ["formatter"] });
@@ -1669,6 +1693,16 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
     origin: "null", embedded, parentBlocked: embedded ? true : null, cookiesBlocked: true, workerBlocked: true,
     apiBlocked: true, noCorsReadBlocked: true, wsBlocked: true, external: "Fixture data",
   });
+  const brand = `(() => {
+    if (document.readyState !== 'complete' || document.fonts.status === 'loading') return null;
+    const body = getComputedStyle(document.body);
+    const header = getComputedStyle(document.querySelector('.masthead'));
+    const link = getComputedStyle(document.querySelector('.product-name'));
+    return [self.origin, body.backgroundColor, header.backgroundColor, link.color, body.fontFamily, body.fontWeight,
+      link.fontWeight, [...document.fonts].map(face => [face.weight, face.status])];
+  })()`;
+  const expectedBrand = ["null", "rgb(242, 246, 241)", "rgb(22, 37, 29)", "rgb(184, 237, 138)",
+    '"Source Code Pro", ui-monospace, Consolas, monospace', "400", "600", [["400", "loaded"], ["600", "loaded"]]];
 
   const stopSeeding = await browser.onNewDocument(`window.originalFetch = fetch;
     window.fetch = (url, ...args) => url !== '${pagesLibraryApi}' ? originalFetch(url, ...args)
@@ -1685,6 +1719,7 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   assert.equal(await browser.evaluate(atBottom), true, "expanding a preview preserves the bottom of the transcript");
   await browser.evaluate(`document.querySelector('${staticFrame}').scrollIntoView()`);
   await until(() => fixtureSite.requests.includes("/static-render.svg"));
+  assert.deepEqual(await browser.waitForFrameValue(base + htmlPath, brand), expectedBrand);
   assert.deepEqual(await browser.evaluate(`[
     document.querySelector('${staticFrame}').getAttribute('sandbox'),
     document.querySelector('${staticFrame}').contentDocument === null,
@@ -1703,11 +1738,12 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
     throw new Error(`No inline probe report: ${JSON.stringify({ fixture: fixtureSite.requests, requested, errors: browser.errors })}`, { cause: error });
   });
   checkReport(true, 0);
+  assert.deepEqual(await browser.waitForFrameValue(base + jsPath, brand), expectedBrand);
   await intact();
   assert.equal(await browser.evaluate(`document.querySelector('${jsFrame}').getAttribute('sandbox')`), "allow-scripts");
   await browser.evaluate(`window.keptPage = document.querySelector('${jsFrame}')`);
   const updatedHeading = "Updated interactive fixture";
-  await faux.publish(host, "root", { pageId: jsPage.id, html: fixtureSite.html("interactive").replace("Published interactive fixture", updatedHeading) });
+  await faux.publish(host, "root", { pageId: jsPage.id, html: branded("interactive").replace("Published interactive fixture", updatedHeading) });
   await wait(`document.querySelector('#entries .entry:last-child .card-body')?.textContent.trim() === 'Faux Pages turn finished.'
     && !!document.querySelector('${preview} button')`);
   assert.equal(await browser.evaluate(`window.keptPage === document.querySelector('${jsFrame}')`), true);
@@ -1734,11 +1770,13 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
 
   // These are top-level navigations: there is no iframe attribute supplying the isolation.
   await browser.navigate(base + htmlPath);
+  assert.deepEqual(await until(() => browser.evaluate(brand)), expectedBrand);
   assert.deepEqual(await browser.evaluate(`[self.origin, document.querySelector('h1').textContent,
     document.querySelector('#api-image').naturalWidth]`), ["null", "Published static fixture", 0]);
   await tap("#probe-form");
   assert.ok(!fixtureSite.requests.includes("/static-script.svg"));
   await browser.navigate(base + jsPath);
+  assert.deepEqual(await until(() => browser.evaluate(brand)), expectedBrand);
   assert.equal(await browser.evaluate("document.querySelector('h1').textContent"), updatedHeading);
   await until(() => fixtureSite.reports.length === 2);
   checkReport(false, 1);
