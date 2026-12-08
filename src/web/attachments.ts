@@ -1,5 +1,5 @@
 import {
-  attachmentHeader, attachmentLimits, attachmentNameHeader, attachmentTimeoutMs, type Attachment,
+  attachmentHeader, attachmentId, attachmentLimits, attachmentNameHeader, attachmentTimeoutMs, isAttachment, type Attachment,
 } from "./shared.ts";
 
 export function requestId(): string {
@@ -45,7 +45,25 @@ type Draft = {
   sending?: boolean;
   error?: string;
   unsaved?: boolean;
+  restoreFailed?: boolean;
 };
+
+type SavedDraft = Pick<Draft, "text" | "retry" | "keepText"> & { files: Attachment[] };
+
+function restore(id: number): SavedDraft | undefined {
+  const raw = sessionStorage.getItem(key(id));
+  if (raw === null) return;
+  const saved = JSON.parse(raw) as SavedDraft | null;
+  if (!saved || typeof saved.text !== "string" || !Array.isArray(saved.files) || !saved.files.every(isAttachment)) {
+    throw new Error("Invalid attachment draft");
+  }
+  const { retry } = saved;
+  if (retry !== undefined && (!retry || typeof retry.content !== "string" || typeof retry.requestId !== "string"
+    || !Array.isArray(retry.attachments) || !retry.attachments.every(id => typeof id === "string" && attachmentId.test(id)))) {
+    throw new Error("Invalid attachment retry");
+  }
+  return saved;
+}
 
 function ready(files: Pending[]): Attachment[] {
   return files.filter(file => "id" in file);
@@ -69,11 +87,12 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
   function forBranch(id: number): Draft {
     let draft = drafts.get(id);
     if (draft) return draft;
-    let saved: Pick<Draft, "text" | "retry" | "keepText"> & { files?: Attachment[] } | undefined;
-    try { saved = JSON.parse(sessionStorage.getItem(key(id)) ?? "null") ?? undefined; } catch { /* storage may be disabled */ }
+    let saved: SavedDraft | undefined;
+    let restoreFailed = false;
+    try { saved = restore(id); } catch { restoreFailed = true; }
     draft = {
-      files: Array.isArray(saved?.files) ? saved.files : [], text: saved?.text ?? "",
-      retry: saved?.retry, keepText: saved?.keepText, revision: 0,
+      files: saved?.files ?? [], text: saved?.text ?? "", retry: saved?.retry,
+      keepText: saved?.keepText === true, revision: 0, restoreFailed,
     };
     drafts.set(id, draft);
     return draft;
@@ -86,17 +105,20 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
     let unsaved = false;
     try {
       if (hasDraft) sessionStorage.setItem(key(id), JSON.stringify({ files, text: draft.text, retry: draft.retry, keepText: draft.keepText }));
-      else sessionStorage.removeItem(key(id));
+      else if (!draft.restoreFailed) sessionStorage.removeItem(key(id));
     } catch { unsaved = hasDraft; }
-    if (draft.unsaved !== unsaved) {
-      draft.unsaved = unsaved;
-      if (branch === id) reflow(() => showStatus(draft));
-    }
+    const restored = hasDraft && !unsaved && draft.restoreFailed;
+    const changed = draft.unsaved !== unsaved || restored;
+    draft.unsaved = unsaved;
+    if (restored) draft.restoreFailed = false;
+    if (changed && branch === id) reflow(() => showStatus(draft));
   }
 
   function showStatus(draft?: Draft) {
-    const notice = [draft?.error, draft?.unsaved && "This tab could not save the draft. Keep it open to avoid losing the draft or its retry ID."]
-      .filter(Boolean).join("\n");
+    const notice = [draft?.error,
+      draft?.unsaved && "This tab could not save the draft. Keep it open to avoid losing the draft or its retry ID.",
+      draft?.restoreFailed && "This tab could not restore its attachment draft. Check the transcript before sending files again.",
+    ].filter(Boolean).join("\n");
     if (status.textContent !== notice) status.textContent = notice;
     status.hidden = !notice;
   }
@@ -240,8 +262,8 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
       // Preserve the movable text-only draft between ordinary branches. A draft with files (or new text written
       // while it was sending) stays on its branch; save any displaced text when opening one of those drafts.
       const nextScoped = next.files.length || next.keepText;
+      if (previous) previous.text = input.value; // Also remember it until an in-flight Archive finishes.
       if (previous && (previous.files.length || previous.keepText || nextScoped)) {
-        previous.text = input.value;
         previous.keepText = !!previous.text;
         save(branch!, previous);
         input.value = nextScoped ? next.text : "";
@@ -251,6 +273,7 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
     },
     discard(id: number) {
       const draft = forBranch(id);
+      const text = branch === id ? input.value : draft.text;
       const hadFiles = draft.files.length > 0;
       for (const file of draft.files) {
         if ("cancel" in file) file.cancel.abort();
@@ -258,13 +281,14 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
       }
       draft.files = [];
       draft.keepText = false;
+      draft.restoreFailed = false;
       save(id, draft);
       drafts.delete(id);
       if (branch === id) {
         branch = null; // The next selection can keep the textarea, but never save it under the archived ID.
         render();
       }
-      return hadFiles;
+      return { hadFiles, text };
     },
     async submit() {
       const id = branch;

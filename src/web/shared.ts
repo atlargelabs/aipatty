@@ -19,12 +19,17 @@ export const attachmentTimeoutMs = 60_000;
 
 export type Attachment = { id: string; name: string; size: number };
 
+export function isAttachment(value: unknown): value is Attachment {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { id, name, size } = value as Partial<Attachment>;
+  return typeof id === "string" && attachmentId.test(id) && typeof name === "string"
+    && typeof size === "number" && Number.isSafeInteger(size) && size >= 0;
+}
+
 export function entryAttachments(entry: Pick<EntryRecord, "kind" | "data">): readonly Attachment[] {
   const { kind, data } = entry;
   if (kind !== attachmentEntryKind || !data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(data.files)) return [];
-  return data.files.filter((file): file is Attachment => !!file && typeof file === "object" && !Array.isArray(file)
-    && typeof file.id === "string" && attachmentId.test(file.id) && typeof file.name === "string"
-    && typeof file.size === "number" && Number.isSafeInteger(file.size) && file.size >= 0);
+  return data.files.filter(isAttachment);
 }
 
 /** Operator notices are visible in the transcript, not in model context. */

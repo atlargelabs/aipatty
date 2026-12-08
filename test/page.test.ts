@@ -1613,7 +1613,8 @@ test("the attachment picker keeps drafts and retries on their own branch; user c
   assert.equal(await browser.evaluate("document.querySelectorAll('#entries .assistant .sent-files:not([hidden])').length"), 0);
 
   await browser.viewport(1152, 680);
-  await go((await host.conversation("root"))!.id, "Main");
+  const main = (await host.conversation("root"))!.id;
+  await go(main, "Main");
   await browser.evaluate(`{
     const original = Storage.prototype.setItem;
     window.restoreStorage = () => { Storage.prototype.setItem = original; };
@@ -1629,11 +1630,27 @@ test("the attachment picker keeps drafts and retries on their own branch; user c
   assert.equal(await browser.evaluate("document.querySelector('#draft-status').hidden"), true);
   await go(reference.id, reference.title);
   await draftText("Copy my unsent text from Reference.");
-  await browser.evaluate("window.confirm = () => true; document.querySelector('#archive').click()");
-  await waitFor(browser, "Main after archive", state => state.current === "Main");
+  await browser.evaluate(`{
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      if (String(args[0]).endsWith('/archive')) await new Promise(resolve => { window.releaseArchive = resolve; });
+      return original(...args);
+    };
+    window.confirm = () => true;
+    document.querySelector('#archive').click();
+  }`);
+  await until(() => browser.evaluate("typeof window.releaseArchive === 'function'"));
+  await go(main, "Main");
+  await browser.evaluate("window.releaseArchive()");
   await until(() => browser.evaluate("document.querySelector('#notice').textContent.includes('Copy my unsent text from Reference.')"));
   assert.equal(await browser.evaluate("document.querySelector('#input').value"), "Main's attached draft.");
   assert.match((await draftFiles())[0], /inventory-notes.txt/);
+
+  await browser.evaluate(`sessionStorage.setItem('aipatty.attachment-draft.${main}', '{broken')`);
+  await browser.navigate("about:blank");
+  await browser.navigate(`${base}#${main}`);
+  await until(() => browser.evaluate("document.querySelector('#draft-status').textContent.includes('could not restore')"));
+  assert.equal(await browser.evaluate("document.querySelector('#send').disabled"), false, "an unreadable saved draft doesn't block chat");
   assert.deepEqual(browser.errors, []);
 });
 

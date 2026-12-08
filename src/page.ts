@@ -885,17 +885,20 @@ async function selectBranch(id) {
   connect(id);
 }
 
-async function leaveArchivedBranch() {
-  const text = $("input").value;
-  const rootHasDraft = composer.hasScopedDraft(rootId);
-  const hadFiles = composer.discard(app.branch);
-  await selectBranch(rootId);
+function reportArchive({ text, hadFiles }, copyDraft) {
   const archived = hadFiles ? "Branch archived. Unsent files were discarded." : "Branch archived.";
-  if (text.trim() && rootHasDraft) {
-    notice(archived + " The root branch's draft is unchanged. Copy any unsent text you want to keep from below:\\n\\n" + text, true);
+  if (text.trim() && copyDraft) {
+    notice(archived + " The current composer is unchanged. Copy any draft text you want to keep from below:\\n\\n" + text, true);
   } else if (text.trim()) notice(archived + (hadFiles ? " Your draft text was kept;" : " Your draft was kept;")
     + " sending it now goes to the root branch.");
   else if (hadFiles) notice(archived);
+}
+
+async function leaveArchivedBranch() {
+  const rootHasDraft = composer.hasScopedDraft(rootId);
+  const discarded = composer.discard(app.branch);
+  await selectBranch(rootId);
+  reportArchive(discarded, rootHasDraft);
 }
 
 async function forkAt(at) {
@@ -982,7 +985,7 @@ $("archive").addEventListener("click", guard(async () => {
   if (!confirm("Archive “" + title + "” (#" + id + ")? It will be removed from the sidebar, but its history and forks will be kept." + conflict)) return;
   await api("/api/conversations/" + id + "/archive", { method: "POST" });
   if (app.branch === id) await leaveArchivedBranch();
-  else composer.discard(id);
+  else reportArchive(composer.discard(id), true);
   await refreshBranches();
 }));
 $("search").addEventListener("click", guard(async () => {
