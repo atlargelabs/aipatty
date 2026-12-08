@@ -12,7 +12,8 @@ const maxPages = 24;
 const maxRows = 400;
 const maxOutputBytes = 160 * 1024;
 const maxWireBytes = 12 * 1024 * 1024; // Includes JSON and SSE framing, not just the extracted rows.
-const maxTokens = 16_384;
+// Pi omits max_output_tokens for ChatGPT sign-in; this is not a provider quota guard.
+const advisoryMaxTokens = 16_384;
 const bodyTimeoutMs = 45_000;
 const bodyIdleMs = 10_000;
 const parserTimeoutMs = 5_000;
@@ -153,7 +154,7 @@ async function extract(chat: AppChat, model: Model<Api>, text: string, code: Cur
       systemPrompt: instructions(code), messages: [{ role: "user", content: text, timestamp: Date.now() }],
     }, {
       signal, timeoutMs, cacheRetention: "none", disableContinuation: true, maxRetries: 0,
-      maxTokens: Math.min(maxTokens, model.maxTokens), fetch: (input, init) => boundedFetch(model, signal, input, init),
+      maxTokens: Math.min(advisoryMaxTokens, model.maxTokens), fetch: (input, init) => boundedFetch(model, signal, input, init),
     });
     let bytes = 0;
     for await (const event of stream) {

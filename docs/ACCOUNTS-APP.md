@@ -44,9 +44,11 @@ bank transaction IDs; the usual batch retry and overlap rules still apply, but m
 
 Limits: one PDF at a time, 5 MiB per file, 24 pages, 96 KiB of extracted text, 160 KiB of model output text and 400
 candidate transactions, with a 90-second request deadline including up to 45 seconds to upload (10 seconds idle)
-and 5 seconds to parse locally. Model-specific context/output limits may be smaller. Accounts doesn't import a
-truncated result. PDF needs readable text on every page: no OCR, empty/image-only pages, password prompts or
-mixed currencies. Import files only from sources you trust: Poppler has time and output limits, not a hard RAM cap.
+and 5 seconds to parse locally. With ChatGPT sign-in, Pi omits the advisory output-token setting from the request.
+Accounts enforces only local limits (including a 12 MiB response stream cap), not a quota on provider token usage.
+Accounts doesn't import a truncated result. PDF needs readable text on every page: no OCR, empty/image-only pages,
+password prompts or mixed currencies. Import files only from sources you trust: Poppler has time and output limits,
+not a hard RAM cap.
 CSV is still available if Poppler or the model is unavailable.
 
 ### CSV format
