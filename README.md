@@ -326,7 +326,7 @@ rules for future imports. The overview separates income, spending after refunds,
 currency at a time. Every category has an explicit **Other**; an unknown category stays in review.
 
 See the [Accounts guide](docs/ACCOUNTS-APP.md) for import formats, provider consent, overlap checks, and private
-backups. CSV stays local. Optional PDF import uses Poppler on the host and sends extracted text (not the file) to the
+backups. CSV stays local. Optional PDF import uses Poppler on the host and sends page images and extracted text (not the file) to the
 disclosed model only after you opt in. Each PDF has a five-minute server deadline, with shorter upload and local conversion
 limits. There is no bank connection or automatic upload. If you query Accounts in chat, the model provider may receive
 the requested summary, without bank descriptions or merchant fields. See the [connected-chat privacy guidance](docs/ACCOUNTS-APP.md#in-accounts-connected-chat)

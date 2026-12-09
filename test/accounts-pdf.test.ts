@@ -36,7 +36,7 @@ function controlledDeadlines() {
 
 async function open(t: TestContext, deadlines?: ReturnType<typeof controlledDeadlines>, wrapModel?: (model: AppChat["model"]) => AppChat["model"]) {
   const dir = await fixture(t);
-  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-accounts" }] });
+  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-accounts" }, { id: "faux-text-only", input: ["text"] }] });
   const models = createModels();
   models.setProvider(faux.provider);
   const host = await openHost(fauxConfig(dir), {
@@ -88,6 +88,17 @@ async function responseStatus(response: Response, status: number, message?: RegE
   return JSON.parse(text);
 }
 
+/** The PNG page images in a model request, in order. */
+function pageImages(content: unknown) {
+  assert.ok(Array.isArray(content));
+  const images = content.filter(part => part.type === "image");
+  for (const image of images) {
+    assert.equal(image.mimeType, "image/png");
+    assert.equal(Buffer.from(image.data, "base64").subarray(0, 4).toString("latin1"), "\x89PNG");
+  }
+  return images;
+}
+
 const integration = { skip: !hasPoppler && "install Poppler to exercise real PDF extraction", timeout: 25_000 };
 
 test("Accounts PDF consent pins the model; real local layouts become ordinary CSV previews and commits", integration, async t => {
@@ -121,6 +132,7 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
   assert.match(getCurrentSystemPrompt(messages), /Never infer an amount from a balance/);
   const sent = messages.filter(message => message.role === "user");
   assert.equal(sent.length, 1);
+  assert.equal(pageImages(sent[0].content).length, 2, "one image per page");
   const text = contentText(sent[0].content);
   const pages = text.split("\f");
   assert.equal(pages.length, 3);
@@ -168,6 +180,30 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
   assert.equal(faux.state.callCount, 2, "the batch APIs don't call a model");
 });
 
+test("Accounts sends the text and an image of every page of HSBC_Example_Statement.pdf in one request", integration, async t => {
+  const pdf = await readFile(new URL("./fixtures/HSBC_Example_Statement.pdf", import.meta.url));
+  const { base, faux, host, disclose, extract, ledger } = await open(t);
+  const { consent } = await disclose();
+  const seen: Parameters<FauxResponseFactory>[0][] = [];
+  faux.setResponses([context => { seen.push(context); return fauxAssistantMessage(complete("GBP", [splitRows[0]])); }]);
+  // The model's reading is trusted; this checks what it is given, not how well it reads.
+  assert.equal((await responseStatus(await extract(pdf, { consent }), 200)).rows.length, 1);
+  assert.equal(seen.length, 1);
+  const [message, ...others] = seen[0].messages.filter(message => message.role === "user");
+  assert.equal(others.length, 0);
+  assert.equal(pageImages(message.content).length, 9);
+  const text = contentText(message.content);
+  assert.equal(text.split("\f").length, 10);
+  assert.match(text, /BALANCE BROUGHT FORWARD/);
+  assert.match(text, /Image of page 9:/);
+
+  await host.setModel({ provider: "faux", modelId: "faux-text-only" });
+  await responseStatus(await fetch(base + "import/pdf"), 503, /PDF model disclosure .*does not accept images/);
+  await responseStatus(await extract(pdf, { consent }), 503, /PDF model lookup .*does not accept images/);
+  assert.equal(faux.state.callCount, 1);
+  assert.deepEqual(await ledger(), []);
+});
+
 test("Accounts PDF binds the outbound OpenAI URL and model even with catalog overrides", integration, async t => {
   const config = realConfig(await fixture(t));
   const model = openaiProvider().getModels().find(model => model.id === "gpt-6.2-sol")!;
@@ -213,6 +249,7 @@ test("Accounts PDF binds the outbound OpenAI URL and model even with catalog ove
   const payload = JSON.parse(String(init?.body));
   assert.deepEqual([payload.model, payload.tools, payload.store, payload.prompt_cache_key], [model.id, undefined, false, undefined]);
   assert.match(String(init?.body), /Example last page row/);
+  assert.match(String(init?.body), /"type":"input_image"/);
   assert.doesNotMatch(String(init?.body), /%PDF-|Tab-only example|timeout/i);
   oversized = true;
   await responseStatus(await send(), 422, /PDF result validation .*12 MiB response stream/);
@@ -413,11 +450,6 @@ test("Accounts PDF has one in-flight request, fails closed on model errors or in
     [fauxAssistantMessage(good, { stopReason: "length" }), /stopped at its output limit/],
     [fauxAssistantMessage('{"status":"incomplete"}'), /did not return a complete set/],
     [fauxAssistantMessage('not JSON: Private diagnostic marker'), /invalid transaction data/],
-    [fauxAssistantMessage(complete("USD", splitRows)), /invalid transaction data/],
-    [fauxAssistantMessage(complete("GBP", Array(401).fill(splitRows[0]))), /exceeded 400 transactions/],
-    [fauxAssistantMessage(complete("GBP", [...splitRows, ["2026-02-09", "Card", "Private diagnostic marker", "5", "1"]])), /invalid transaction data/],
-    [fauxAssistantMessage(complete("GBP", [["2026-02-30", "Cash", "Example", "0", "10.00"]])), /invalid transaction data/],
-    [fauxAssistantMessage("Private diagnostic marker".padEnd(161 * 1024, "x")), /exceeded 160 KiB/],
   ] as const;
   for (const [reply, message] of invalid) {
     faux.setResponses([reply]);

@@ -300,14 +300,14 @@ describes how to preview a batch of local CSVs and searchable PDFs, confirm it i
 There is no bank login, file watcher or arbitrary server file access.
 
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
-on Debian/Ubuntu). Check `pdftotext -v` on the service account's `PATH` in the environment used to start aipatty.
+on Debian/Ubuntu). Check `pdftotext -v` and `pdftoppm -v` on the service account's `PATH` in the environment used to start aipatty.
 Restart with that `PATH` if needed. Leave OpenAI SDK debug logging disabled (`OPENAI_LOG=off` or unset).
 PDF extraction uses the saved branch or root model and existing Pi sign-in, with explicit consent to the disclosed
-model for each batch. The provider receives only extracted text and the extraction prompt, not the PDF files. The server
+model for each batch. The provider receives an image of each page, the extracted text and the extraction prompt, not the PDF files. The server
 allows up to five minutes per PDF, with shorter upload and Poppler limits. If a browser or proxy drops the request earlier,
 it may not receive the server's stage-specific error; see [PDF limits and troubleshooting](ACCOUNTS-APP.md#searchable-pdf-optional).
 CSV and host startup do not need Poppler or model access. To run the synthetic PDF integration tests locally, use the same
-`pdftotext` on `PATH`; CI installs it explicitly. The tests use faux or intercepted model calls and no live provider credentials.
+Poppler tools on `PATH`; CI installs it explicitly. The tests use faux or intercepted model calls and no live provider credentials.
 
 The ledger and rules live at `$ROOT/data/apps/accounts/accounts.sqlite` (`$ROOT/faux/apps/accounts/` in Faux mode)
 and are **not** included in `/upgrade`'s backup. Stop the server cleanly and wait for it to exit before copying

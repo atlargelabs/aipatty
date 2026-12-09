@@ -87,7 +87,7 @@ export const page = `<!doctype html>
           <div id="pdf-disclosure" class="pdf-disclosure" hidden>
             <p id="pdf-model-status" role="status"></p>
             <label id="pdf-consent-label" class="check" hidden><input id="pdf-consent" type="checkbox" aria-describedby="pdf-privacy"> <span id="pdf-consent-text"></span></label>
-            <p id="pdf-privacy" class="muted">The PDF file itself is processed on the Accounts host, not sent to the provider. Extracted text may include private information. The provider handles the text under its own policies. Choose CSV if you do not want to send statement text.</p>
+            <p id="pdf-privacy" class="muted">Accounts converts each PDF on its host and sends an image of every page and the extracted text to the provider, one PDF at a time. Both include the private information printed on the statement. The provider handles them under its own policies. Choose CSV if you do not want to send statement pages.</p>
           </div>
           <button id="preview-import" type="submit" class="primary">Preview import</button>
         </fieldset>
@@ -156,7 +156,7 @@ export const page = `<!doctype html>
         </fieldset>
       </form>
     </dialog>
-    <footer>Private ledger · PDF extraction sends text only after you opt in. If you query Accounts in chat, results may be sent to the branch’s model provider.</footer>
+    <footer>Private ledger · PDF extraction sends page images and text only after you opt in. If you query Accounts in chat, results may be sent to the branch’s model provider.</footer>
   </main>
 </body>
 </html>`;
