@@ -408,7 +408,7 @@ test("Accounts uses private host routes and attaches only bounded, read-only sum
   faux.setResponses([request => observe(request.messages)]);
   await turn(root);
   assert.deepEqual(seen, []);
-  assert.doesNotMatch(system, /Accounts is a private finance ledger/);
+  assert.doesNotMatch(system, /Accounts is a private finance ledger|you may process a bank statement/);
   const command = await fetch(`${base}/api/conversations/${side.id}/messages`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: "/connect accounts" }),
   });
@@ -420,7 +420,15 @@ test("Accounts uses private host routes and attaches only bounded, read-only sum
   ], { stopReason: "toolUse" }), request => observe(request.messages)]);
   await turn(conversation);
   assert.deepEqual(seen.sort(), ["accounts_totals", "accounts_transactions"]);
-  assert.match(system, /selected model provider may receive/);
+  assert.match(system, /only when Steve asks to query Accounts and wants the result in chat \(the selected model provider may receive it\)/);
+  assert.match(system, /you may process a bank statement only with the user's direct, explicit permission for specific chat attachments and a stated task/);
+  assert.match(system, /Before locating, opening or extracting a statement, require that permission.*selected model provider and retained in chat\/tool history/);
+  assert.match(system, /If there are or may be other attachments, require explicit permission for that full metadata lookup too/);
+  assert.match(system, /ask them to confirm the specific attachments and task/);
+  assert.match(system, /use message_attachments.*existing local tools to read or extract only the authorized files/);
+  assert.match(system, /Never publish finance data, including in Pages/);
+  assert.match(system, /Don't read any statement outside this exception\. Don't use generic tools to read the Accounts database/);
+  assert.match(system, /PDF import has its own opt-in there; do not invoke the Accounts PDF importer from chat/);
   const results = (await conversation.entries({}, 30, undefined, ctx)).items.flatMap(entry => entry.model ?? []).filter(message => message.role === "toolResult");
   const report = (id: string) => {
     const result = results.find(message => message.toolCallId === id)!;

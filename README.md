@@ -329,7 +329,8 @@ See the [Accounts guide](docs/ACCOUNTS-APP.md) for import formats, provider cons
 backups. CSV stays local. Optional PDF import uses Poppler on the host and sends extracted text (not the file) to the
 disclosed model only after you opt in. Each PDF has a five-minute server deadline, with shorter upload and local conversion
 limits. There is no bank connection or automatic upload. If you query Accounts in chat, the model provider may receive
-the requested summary, without bank descriptions or merchant fields. The ledger is not in the `/upgrade` backup.
+the requested summary, without bank descriptions or merchant fields. See the [connected-chat privacy guidance](docs/ACCOUNTS-APP.md#in-accounts-connected-chat)
+for the separate statement attachment rules. The ledger is not in the `/upgrade` backup.
 
 ## Pages
 
