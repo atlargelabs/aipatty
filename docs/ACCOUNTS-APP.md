@@ -13,8 +13,9 @@ read-only tools to that branch; it doesn't make the page private from other clie
    or accept server file paths.
 2. Choose or name the account and select its currency. Use a different name for each account and for each currency
    in a multi-currency account. Account names ignore case and repeated whitespace; currency is fixed after the first
-   successful import. Check the account, currency and preview before confirming: there is no in-app delete, move,
-   rename or undo of imports. Take a private backup before a large import.
+   successful import. Check the account, currency and preview before confirming: there is no in-app delete of single
+   rows, move, rename or undo of imports. Take a private backup before a large import. To start again, **Reset** at the
+   bottom of **Overview** deletes every transaction, account and rule after one confirmation; it has no undo either.
 3. Preview the batch. Each file shows how many rows would be added, classified by a rule, skipped, or flagged as
    possible overlaps. A file that cannot be extracted or validated, or has conflicting IDs, blocks the **entire** import.
    Fix the files or reselect a corrected subset, then preview again. Check the CSV samples, compare every PDF's candidates

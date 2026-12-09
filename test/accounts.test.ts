@@ -212,6 +212,22 @@ test("Accounts single-file and batch imports roll back when SQLite aborts halfwa
   assert.equal(store.previewBatchImport(batch).files[0].additions, 1, "the first file digest was rolled back too");
 });
 
+test("Accounts reset empties the ledger, accounts and rules so the same file imports again", async t => {
+  const store = await open(t);
+  const rows = input("2026-04-03,Example shop,Card,-1.00,\n2026-04-04,Example payroll,Credit,20.00,\n");
+  assert.equal(commit(store, rows).added, 2);
+  const row = store.ledger({}).rows.find(row => row.amountOut > 0)!;
+  store.edit(row.id, { ...expense(), token: store.editPreview(row.id).token, saveRule: true, past: [] });
+  assert.equal(store.rules(undefined).rows.length, 1);
+  assert.equal(store.previewImport(rows).repeated, true);
+
+  assert.deepEqual(store.reset(), { deleted: 2 });
+  assert.deepEqual([store.accounts(), store.ledger({}).rows, store.rules(undefined).rows], [[], [], []]);
+  assert.deepEqual(store.reset(), { deleted: 0 }, "resetting an empty ledger is harmless");
+  // The account's currency is no longer fixed, and the earlier import is not treated as a retry.
+  assert.equal(commit(store, { ...rows, currency: "EUR" }).added, 2);
+});
+
 test("Accounts recent rows sort by printed time without altering their original precision", async t => {
   const store = await open(t);
   const expected = ["2026-02-07T10:15:59.1+01:00", "2026-02-07T10:15:59.09Z", "2026-02-07T10:15:59Z", "2026-02-07T10:15Z", "2026-02-07"];
