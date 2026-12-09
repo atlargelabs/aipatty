@@ -123,6 +123,20 @@ test("Accounts regex past previews bind the pattern and rows, and only explicit 
   assert.equal(store.previewImport(input(tx(example("999"), "future"))).automatic, 0, "backfilling alone did not teach a rule");
 });
 
+test("Accounts rejects a backfill if reset and re-import replace a previewed row under the same ID", async t => {
+  const store = await open(t);
+  commit(store, input(tx(example("123"), "seed") + tx(example("456"), "past")));
+  const seed = row(store, "seed").id;
+  const preview = store.editPreview(seed, anchored);
+  assert.equal(preview.matches.length, 1);
+  store.reset();
+  commit(store, input(tx(example("123"), "seed") + tx(example("456"), "past", -2)));
+  const past = row(store, "past");
+  assert.equal(past.id, preview.matches[0].id);
+  assert.throws(() => store.edit(seed, { ...anchored, ...fields("Stale"), token: preview.token, past: [past.id] }), /preview has changed/);
+  assert.equal(row(store, "past").provenance, "review");
+});
+
 test("Accounts edits the chosen rule independently of its example and retains regex priority and pause state", async t => {
   const store = await open(t);
   commit(store, input(tx(example("123"), "seed") + tx(example("456"), "old")));

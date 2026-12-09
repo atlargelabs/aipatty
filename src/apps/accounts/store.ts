@@ -369,7 +369,7 @@ export function openAccountsStore(dir: string) {
       if (matches.length < matchLimit) matches.push(getRow(candidate.id));
     }
     const preview = { row, rule, target, ...spec, matches, eligible, protected: protectedCount, automatic,
-      token: hash([row, target, rule, spec, snapshot]) };
+      token: hash([row, target, rule, spec, snapshot, matches]) };
     return { preview, scope, descriptor, clause, args };
   }
 
@@ -449,13 +449,14 @@ export function openAccountsStore(dir: string) {
     return { updated, savedRule: saveRule };
   }
 
-  function rules(rawOffset: unknown) {
+  function rules(rawOffset: unknown, includeRegex = true) {
     const offset = offsetOf(rawOffset);
     const list = (mode: MatchMode) => `SELECT ${ruleColumns(mode)}, account_id, incoming,
       ${mode === "exact" ? "descriptor_key" : "NULL"} AS descriptor FROM ${ruleTable[mode]}`;
+    const source = list("exact") + (includeRegex ? ` UNION ALL ${list("regex")}` : "");
+    const order = includeRegex ? "r.exampleId DESC, r.id DESC, r.matchMode" : "r.id DESC";
     const rows = db.prepare(`SELECT r.*, a.name AS account, a.currency
-      FROM (${list("exact")} UNION ALL ${list("regex")}) r JOIN accounts a ON a.id = r.account_id
-      ORDER BY r.exampleId DESC, r.id DESC, r.matchMode LIMIT ? OFFSET ?`).all(rulePageSize + 1, offset);
+      FROM (${source}) r JOIN accounts a ON a.id = r.account_id ORDER BY ${order} LIMIT ? OFFSET ?`).all(rulePageSize + 1, offset);
     return { rows: rows.slice(0, rulePageSize), offset, next: rows.length > rulePageSize ? offset + rulePageSize : null };
   }
 

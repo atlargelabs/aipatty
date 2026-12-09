@@ -13,7 +13,7 @@ export function regexBudget() {
   let remaining = 12_000_000;
   return (work: number) => {
     remaining -= work;
-    if (remaining < 0) throw new AccountsError("Regex matching reached its work limit. Narrow the pattern with an anchored literal prefix. For imports, you can also pause broad rules or preview fewer files.");
+    if (remaining < 0) throw new AccountsError("Regex matching reached its work limit. Try an anchored literal prefix or Exact details. For imports, you can also pause broad rules or preview fewer files.");
   };
 }
 
@@ -95,18 +95,21 @@ export function compileRulePattern(raw: unknown) {
   const prefix = atoms.slice(0, prefixEnd === -1 ? atoms.length : prefixEnd).map(atom => atom.literal).join("");
   const steps = atStart && prefix ? atoms.slice(prefixEnd) : atoms;
   return (details: string, spend: ReturnType<typeof regexBudget>) => {
+    // Anchored prefixes can reject unrelated rows without scanning or folding
+    // their whole details, even in a large ledger.
+    if (atStart && prefix) {
+      spend(1 + Math.min(details.length, prefix.length));
+      if (fold(details.slice(0, prefix.length)) !== prefix) return false;
+      if (prefixEnd === -1) return !atEnd || details.length === prefix.length;
+      details = details.slice(prefix.length);
+    }
     spend(1 + details.length);
     let text = fold(details);
-    if (prefixEnd === -1) {
-      if (atStart && atEnd) return text === prefix;
-      if (atStart) return text.startsWith(prefix);
-      if (atEnd) return text.endsWith(prefix);
-      return text.includes(prefix);
-    }
-    if (prefix) {
-      const start = atStart ? (text.startsWith(prefix) ? 0 : -1) : text.indexOf(prefix);
+    if (prefixEnd === -1) return atEnd ? text.endsWith(prefix) : text.includes(prefix);
+    if (!atStart && prefix) {
+      const start = text.indexOf(prefix);
       if (start === -1) return false;
-      text = text.slice(atStart ? prefix.length : start);
+      text = text.slice(start);
     }
     // Across all classes, at most source.length member checks per position. Use
     // the UTF-16 length as an upper bound before allocating the code points or

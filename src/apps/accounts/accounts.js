@@ -476,6 +476,7 @@ function openEdit(id) { return openEditor("transactions/" + id); }
 function clearMatchPreview() {
   const { row, target } = editContext;
   editContext = { row, target };
+  saveRule.checked = false;
   renderMatches();
 }
 function changeDraft() {
@@ -496,6 +497,10 @@ previewMatches.addEventListener("click", async () => {
   try {
     const data = await api(editPath + "/preview", null, "POST", matchDraft());
     if (sequence !== editSequence || !dialog.open) return;
+    if (JSON.stringify([data.row, data.target]) !== JSON.stringify([editContext.row, editContext.target])) {
+      setStatus("edit-status", "The transaction or rule has changed since you opened it. Close and reopen the editor to review the new values.", true);
+      return;
+    }
     editContext = data;
     renderEditOriginal(data.row);
     renderMatches();
@@ -533,7 +538,7 @@ async function rules(offset = ruleOffset) {
   const sequence = ++rulesSequence;
   setStatus("rules-status", "Refreshing rules…");
   try {
-    const data = await api("rules", { offset });
+    const data = await api("rules", { offset, matchModes: "all" });
     if (sequence !== rulesSequence) return;
     ruleOffset = data.offset;
     setStatus("rules-status", data.rows.length ? `Showing rules ${data.offset + 1}–${data.offset + data.rows.length}` : "");

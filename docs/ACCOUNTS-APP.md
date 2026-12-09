@@ -125,7 +125,8 @@ a per-file hash for exact retries, not the uploaded files.
   **Save and enable this rule**. Both match modes are scoped to the example's **account and money direction**. **Exact details**
   is the default: NFC-normalize the original details, trim surrounding whitespace, collapse runs of whitespace to one
   space and ignore case. Exact does not remove suffixes. **Regex on original details** can match variable suffixes.
-- Changing mode or pattern clears the selection. Click **Preview matches** to validate the draft and see the most recent
+- Changing mode or pattern clears the selection and unchecks **Save and enable this rule**. Click **Preview matches**
+  to validate the draft and see the most recent
   eligible rows and the number of protected matches. Select individual rows (up to 25); exact mode also offers an explicit
   **Apply to all eligible past matches** option. Regex backfill applies only to the rows you can see and select;
   narrow the pattern to surface older matches if the preview is full. Read the projected effect before saving. This is an explicit decision about older rows, not an import: it can reclassify a selected
@@ -162,7 +163,8 @@ match the example shown in the editor.
   `AMAZON MKTPLACE EXAMPLE456`. With the anchors it does not match a longer description containing those words.
 - Patterns are single-line, up to 160 UTF-16 units, with at most 16 regex rules (including paused rules) per account and
   money direction. The matcher doesn't backtrack and limits total work per operation. If a broad pattern or batch reaches
-  that limit, nothing is saved. Narrow the pattern with a literal prefix, pause broad rules, or preview smaller import batches.
+  that limit, nothing is saved. Try an anchored literal prefix or use Exact details. For imports, you can also pause broad
+  rules or preview smaller batches.
 
 ## Read the overview
 

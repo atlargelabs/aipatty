@@ -60,5 +60,8 @@ test("Accounts regex bounds matching work even for many repeats or large classes
   const spend = regexBudget();
   assert.throws(() => { for (let i = 0; i < 100; i++) testPattern(negative, spend); }, /work limit.*literal prefix/);
   const withPrefix = compileRulePattern("^FIXTURE [0-9]+$");
-  assert.equal(withPrefix(negative, work => assert.equal(work, 1_001)), false, "literal-prefix rejection skips the DP");
+  const rejectBudget = regexBudget();
+  assert.equal(withPrefix(negative, work => assert.equal(work, "FIXTURE ".length + 1)), false);
+  for (let i = 0; i < 50_000; i++) assert.equal(withPrefix(negative, rejectBudget), false,
+    "an anchored literal prefix can cheaply discard even a full ledger of long unrelated descriptions");
 });

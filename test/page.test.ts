@@ -3111,8 +3111,10 @@ test("Accounts regex editor validates and previews explicitly, then edits a paus
   await hasText("match-rows", "EXAMPLE456");
   assert.equal(await evaluate("document.getElementById('backfill-all-label').hidden"), true);
   await tap("#match-rows input");
+  await tap("#save-rule");
   await set("rule-pattern", "^AMAZON MKTPLACE EXAMPLE\\d+$");
   assert.equal(await evaluate("document.querySelectorAll('#match-rows input').length"), 0);
+  assert.equal(await evaluate("document.querySelector('#save-rule').checked"), false, "changing the matcher requires fresh approval to enable it");
   await tap("#preview-matches");
   await hasText("edit-status", "Nothing has been saved");
   assert.equal(await evaluate("document.querySelector('#match-rows input').checked"), false);
@@ -3136,6 +3138,15 @@ test("Accounts regex editor validates and previews explicitly, then edits a paus
   await hasText("rules-rows", "Updated rule only");
   await hasText("rules-rows", "Paused");
   assert.deepEqual((await ledger()).map((row: { merchant: string }) => row.merchant), ["Example merchant", "Example merchant"]);
+  assert.deepEqual((await (await fetch(base + "api/rules")).json()).rows, [], "older open tabs do not receive regex rule IDs");
+  const { rows: [{ id }] } = await (await fetch(base + "api/rules?matchModes=all")).json();
+  await tap(".rule-card button:nth-child(2)");
+  await hasText("edit-rule", "Editing the paused rule");
+  assert.equal((await fetch(base + `api/regex-rules/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paused: false }) })).status, 200);
+  await tap("#preview-matches");
+  await hasText("edit-status", "Close and reopen the editor");
+  assert.equal(await evaluate("document.getElementById('save-edit').disabled"), true, "refreshing past matches cannot overwrite a newer rule state");
   assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
   assert.deepEqual(browser.errors, []);
 });

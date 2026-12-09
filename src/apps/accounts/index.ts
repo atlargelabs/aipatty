@@ -108,7 +108,8 @@ export const accountsApp: ConnectedApp = {
                 }));
                 return;
               case "/api/rules":
-                sendJson(res, 200, store.rules(query.offset));
+                // An older open tab only knows how to act on exact rule IDs.
+                sendJson(res, 200, store.rules(query.offset, query.matchModes === "all"));
                 return;
               default: throw new HttpError(404, "Accounts page not found");
             }
