@@ -4,7 +4,7 @@ import type { ConversationView, EntryRecord, LiveState, ModelRef, UsageState } f
 import type { RunOutcome } from "./pi-run.ts";
 
 // Shared with the page's own modules, which cannot import this file.
-export { appEntryKind, isOwnMessage, operatorNotice, piRunApiPath, piRunId, upgradeEntryKind } from "./web/shared.ts";
+export { appEntryKind, isOwnMessage, operatorNotice, piRunApiPath, piRunId, piRunInspectionHeader, upgradeEntryKind } from "./web/shared.ts";
 
 /** Non-safelisted marker: an ordinary browser form cannot send it. */
 export const shutdownHeader = "x-aipatty-shutdown";
@@ -49,6 +49,43 @@ export interface PiRunSnapshot {
     remaining: PiRunText[];
     listsTruncated: boolean;
   };
+}
+
+/** Inspector cursors and spans are offsets in one version of an allowlisted log. */
+export interface PiRecordedSpan { start: number; end: number }
+export type PiRecordedEvent = PiRecordedSpan & (
+  | { kind: "text"; output: PiRunText }
+  | { kind: "start" | "end" | "tool-result"; name: string; id?: string; error?: boolean; jobs?: string[] }
+  | { kind: "diagnostic"; label: string }
+);
+export interface PiEventPage {
+  file: string;
+  version: string;
+  events: PiRecordedEvent[];
+  cursor: string;
+  more: boolean;
+  partial: boolean;
+  /** A bounded tail starts after earlier recorded activity; start at byte zero to browse it. */
+  earlier?: boolean;
+}
+export interface PiRunArtifact { name: string; present: boolean }
+export interface PiDelegateRecord {
+  id: string;
+  name?: string;
+  profile?: string;
+  task?: PiRunText;
+  summary?: PiRunText;
+  execution?: string;
+  parentId?: string;
+  finishedAt?: number;
+}
+export interface PiRunInspection extends PiRunSnapshot {
+  files: PiRunArtifact[];
+  delegates?: PiDelegateRecord[];
+  delegate?: PiDelegateRecord;
+  page?: PiEventPage;
+  /** The selected stream was replaced/removed. Do not append its new records to the old view. */
+  changed?: boolean;
 }
 
 /** A transcript page, in chronological order, and its conversation's current metadata. */

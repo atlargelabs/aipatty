@@ -12,6 +12,7 @@ import { stageDelegates } from "./pi-delegates.ts";
 import { instructions, maxSummary, taskPrompt, type PromptInput } from "./pi-prompt.ts";
 import { addUsage, githubLink, readReport, RunTrace, usageKey, type JobUsage, type Review } from "./pi-trace.ts";
 import { readPiRunSnapshot, runLogParts } from "./pi-run-view.ts";
+import { runInspector } from "./pi-run-inspect.ts";
 import { runStatuses, type PiRunSnapshot, type RunStatus } from "./protocol.ts";
 import { listProcesses, newOwned, remember, runProcesses, RUN_MARKER, stopRun, type Owned } from "./processes.ts";
 
@@ -244,9 +245,36 @@ function lineSplitter(onLine: (line: string, whole: boolean) => void) {
 }
 
 /** Events that only repeat what others carry: streaming deltas, and the copies of whole turns and conversations. */
-const repeats = ["message_update", "tool_execution_update", "turn_end", "agent_end"].map(type => `{"type":"${type}"`);
-function repeated(line: string): boolean {
-  return repeats.some(prefix => line.startsWith(prefix));
+const repeats = ["message_update", "tool_execution_update", "turn_end", "agent_end"].map(type => Buffer.from(`{"type":"${type}"`));
+const eventPrefixBytes = Math.max(...repeats.map(prefix => prefix.length));
+
+/** Keep the recorded bytes even when trace analysis cannot fit a whole event in memory. */
+function recordEvents(write: (bytes: Buffer) => void) {
+  let head = Buffer.alloc(0);
+  let keep: boolean | undefined;
+  const emitHead = () => {
+    keep = !repeats.some(prefix => head.subarray(0, prefix.length).equals(prefix));
+    if (keep && head.length) write(head);
+    head = Buffer.alloc(0);
+  };
+  return {
+    write(chunk: Buffer) {
+      for (let from = 0; from < chunk.length;) {
+        const lf = chunk.indexOf(10, from);
+        const end = lf < 0 ? chunk.length : lf + 1;
+        let start = from;
+        if (keep === undefined) {
+          start = Math.min(end, from + eventPrefixBytes - head.length);
+          head = Buffer.concat([head, chunk.subarray(from, start)]);
+          if (lf >= 0 || head.length === eventPrefixBytes) emitHead();
+        }
+        if (keep && start < end) write(chunk.subarray(start, end));
+        if (lf >= 0) keep = undefined;
+        from = end;
+      }
+    },
+    end: emitHead,
+  };
 }
 
 /** How far GitHub's clock and this one's may disagree about which came first, a review's start or a change of base. */
@@ -323,6 +351,7 @@ export interface PiRuns {
    */
   run(request: RunRequest, signal?: AbortSignal, onStart?: (runId: string) => void): Promise<RunOutcome>;
   snapshot(runId: string): Promise<PiRunSnapshot | undefined>;
+  inspect: ReturnType<typeof runInspector>;
   /**
    * The outcome of a call whose result the harness did not get from the tool: aborted, or cut off by a restart.
    * Stops the call's run if it is still working, and waits for its cleanup.
@@ -1082,13 +1111,13 @@ export async function openPiRuns(config: Config): Promise<PiRuns> {
             });
           };
         };
-        const keepEvent = throttled(child.stdout, events);
+        const recording = recordEvents(throttled(child.stdout, events));
         const keepError = throttled(child.stderr, errors);
-        const split = lineSplitter((line, whole) => {
-          trace.line(line, whole);
-          if (whole && !repeated(line)) keepEvent(line + "\n");
+        const split = lineSplitter((line, whole) => trace.line(line, whole));
+        child.stdout.on("data", (chunk: Buffer) => {
+          recording.write(chunk);
+          split.write(chunk);
         });
-        child.stdout.on("data", (chunk: Buffer) => split.write(chunk));
         child.stderr.on("data", (chunk: Buffer) => {
           stderr = (stderr + chunk.toString()).slice(-8_000);
           keepError(chunk);
@@ -1108,6 +1137,7 @@ export async function openPiRuns(config: Config): Promise<PiRuns> {
         code = await exited;
         clearInterval(poll);
         await polling;
+        recording.end();
         split.end();
         const flushed = (stream: WriteStream) => new Promise<void>(done => {
           if (stream.destroyed) done();
@@ -1197,12 +1227,14 @@ export async function openPiRuns(config: Config): Promise<PiRuns> {
     return outcome;
   }
 
+  const activeSince = (runId: string) => {
+    const run = [...active.values()].find(run => run.saved.runId === runId);
+    return run ? Date.parse(run.saved.startedAt) : undefined;
+  };
   return {
     hasActive: () => active.size > 0,
-    snapshot: runId => readPiRunSnapshot(config.dataDir, pi.repo, runId, () => {
-      const run = [...active.values()].find(run => run.saved.runId === runId);
-      return run ? Date.parse(run.saved.startedAt) : undefined;
-    }),
+    snapshot: runId => readPiRunSnapshot(config.dataDir, pi.repo, runId, () => activeSince(runId)),
+    inspect: runInspector(config.dataDir, pi.repo, activeSince),
     async run(request, signal, onStart) {
       if (request.clone === false) {
         if (request.pr) throw new Error("clone: false requires pr: false.");

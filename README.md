@@ -156,20 +156,25 @@ can have its own tools' results rendered as Markdown, as Gym does.
 
 Use **Open Pi run** on a `pi` call's result, or on its dashed card while it runs, to inspect that run beside the
 conversation. On a narrow screen it uses the full screen; Close or Esc goes back to the same place in chat. Inherited calls open the original run.
-The pane shows its status and elapsed time when known, recent tool starts and finishes, assistant text, bash output,
-Pi stderr, and the final result. It links only to PRs and issues the host confirmed, and shows the confirmed PR head
-and reviewed SHA **at the time of the run**, not current GitHub state.
+The **Timeline** shows assistant text, outcome, and folded groups of tool calls. Open a call to read its recorded
+arguments and result. A pending result has not arrived while that log is still active; a missing result cannot be
+reconstructed. Confirmed PR and issue links, the PR head, and the reviewed SHA are from **the time of the run**, not
+current GitHub state. **Files & raw** exposes available prompts, instructions, result and usage records, stderr, and
+raw logs, including events the Timeline does not interpret. Open a file to preview it in pages or download its
+recorded bytes. Output never archived, such as a workspace spill, is not recovered, and a torn final line is only
+shown in the raw file.
 
-The pane opens at the bottom and checks for new output about every 1.5 seconds while the run is active. Scroll
-up to freeze the excerpt you're reading, even as newer output replaces older lines on the server. The status can
-still change while the excerpt is frozen. Scroll back to the bottom or use **Jump to latest** to show the newest
-snapshot and resume following. The pane stops checking when it receives a final snapshot or you close it or
-switch branches. This is a read-only viewer, not a terminal: you can't send input to Pi from it.
+Use a matching call's **Open delegate log** link or the **Delegates** list to inspect a job. The list works even before
+its final metadata is archived and for older jobs without a link to a specific call. The child-log selector includes
+continuations; switching logs does not pair records across files. **Parent run** returns to the original scroll position
+and control. While the run is active, the pane checks the displayed log about every 1.5 seconds and follows at the
+bottom without closing open rows or dragging you down while you read. **Jump to latest** goes to the bottom; if there
+are more event pages, it reads a bounded tail. Use **Browse from start** from a tail or **Load next event page** in the
+chronological view to read earlier or more records. The pane is read-only, not a terminal.
 
-Refused requests have no run. A finished run opens at the bottom too and remains readable after its workspace is
-deleted if its archive is retained. Output depends on the available logs and is a bounded excerpt, not a complete
-transcript. It can contain sensitive information printed by the run. Anyone allowed to reach aipatty, including
-through Tailscale Serve if enabled, can read these archives.
+Refused requests have no run. Finished runs remain readable after their workspaces are deleted if their archives
+are retained. Missing and removed files are marked unavailable. Archives can contain sensitive information: anyone
+allowed into chat, including through Tailscale Serve if enabled, can read them. They are not shared with published Pages.
 
 ### Message attachments
 
@@ -397,6 +402,11 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   and `stderr` when available, and a terminal `result` with confirmed links and review status. No file or path
   parameter is accepted. A bad ID is `400`; an unknown run or missing/unusable result record is `404`. An archive
   with intact result metadata but missing event logs still shows its result.
+- `GET /api/pi-runs/:runId/inspect`, `/preview` and `/download` are the chat inspector's private read routes.
+  They use the same active-slot or matching-result check and only accept known artifact names from that run or its
+  delegate directories. JSON summaries use byte cursors; previews are bounded and downloads stream plain-text
+  attachments. Fetch requests require `X-Aipatty-Run-Inspection: 1`; native downloads can also be initiated by a
+  same-origin click in chat. Host and Origin are checked and responses are not cached or shared by CORS.
 - `POST /api/shutdown` (no body needed): requires the `X-Aipatty-Shutdown: 1` header so ordinary browser forms
   cannot trigger it. No CORS is enabled. Returns `202 { "status": "shutdown-requested" }` before stopping the
   server; it does not wait for cleanup. The same Host and Origin rules below apply.

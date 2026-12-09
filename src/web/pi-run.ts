@@ -1,0 +1,741 @@
+import { piRunApiPath, piRunInspectionHeader } from "./shared.ts";
+import type { PiDelegateRecord, PiEventPage, PiRecordedEvent, PiRecordedSpan, PiRunArtifact, PiRunInspection, PiRunText } from "../protocol.ts";
+
+type RunRef = { title?: string };
+type ResolvedRun = { id?: string; durationMs?: number; pending?: boolean; settled?: boolean };
+interface Options {
+  resolveRun(ref: RunRef): ResolvedRun;
+  keepChatPlace(change: () => void): void;
+  getOpener(): HTMLElement | undefined;
+  onClose(): void;
+}
+
+type Section = "timeline" | "files";
+type LogMode = "chronological" | "latest";
+type Tool = Extract<PiRecordedEvent, { name: string }>;
+const pollMs = 1500;
+const bottomTolerance = 4;
+const requestHeaders = { [piRunInspectionHeader]: "1" };
+const $ = (id: string) => document.getElementById(id)!;
+const shown = (output: PiRunText) => output.text + (output.truncated ? "\n[Excerpt]" : "");
+
+function add<K extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: K, text = "", css?: string) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (css) node.className = css;
+  parent.append(node);
+  return node;
+}
+
+function text(node: HTMLElement, value: string) {
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function hide(node: HTMLElement, value: boolean) {
+  if (node.hidden !== value) node.hidden = value;
+}
+
+function button(parent: HTMLElement, label: string, click: (control: HTMLButtonElement) => void, css?: string) {
+  const control = add(parent, "button", label, css);
+  control.type = "button";
+  control.addEventListener("click", () => click(control));
+  return control;
+}
+
+function disclosure(parent: HTMLElement, label: string, css = "run-row") {
+  const details = add(parent, "details", "", css);
+  const summary = add(details, "summary");
+  add(summary, "span", label);
+  const content = add(details, "div", "", "run-row-body");
+  return { details, summary, content };
+}
+
+function path(runId: string, action: string, query: Record<string, string | number | undefined> = {}) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) if (value !== undefined) params.set(key, String(value));
+  return piRunApiPath + runId + "/" + action + (params.size ? "?" + params : "");
+}
+
+async function request(url: string, signal: AbortSignal) {
+  const response = await fetch(url, { headers: requestHeaders, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(body.error ?? "HTTP " + response.status), { status: response.status });
+  }
+  return response;
+}
+
+interface ArtifactContext { runId: string; job?: string; signal: AbortSignal }
+type RecordPreview = PiRecordedSpan & { version: string; pick?: "args" | "result" | "message" };
+
+/** A preview holds one page, not a Blob of the log. A separate link streams the bytes to disk. */
+function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string, record?: RecordPreview) {
+  const base = { job: ctx.job, file, version: record?.version, end: record?.end };
+  const download = add(parent, "a", record ? "Download recorded event" : "Download file", "run-download");
+  download.href = path(ctx.runId, "download", { ...base, offset: record?.start });
+  const controls = add(parent, "div", "", "run-preview-controls");
+  const hint = add(controls, "span", "", "run-muted");
+  const pre = add(parent, "pre", "", "run-payload");
+  pre.tabIndex = 0;
+  pre.hidden = true;
+  const start = record?.start ?? 0;
+  let offset = start, version = record?.version, loading = false, loaded = false;
+  let decoder = new TextDecoder();
+  const next = button(controls, "Load next page", () => void read());
+  next.hidden = true;
+  const restart = button(controls, "Start of preview", () => {
+    offset = start;
+    if (!record) version = undefined;
+    decoder = new TextDecoder();
+    void read();
+  });
+  restart.hidden = true;
+  async function read() {
+    if (loading || ctx.signal.aborted) return;
+    loading = true;
+    text(hint, "Loading recorded bytes…");
+    try {
+      const response = await request(path(ctx.runId, "preview", { ...base, offset, version }), ctx.signal);
+      const bytes = await response.arrayBuffer();
+      const end = Number(response.headers.get("x-aipatty-artifact-end"));
+      version = response.headers.get("x-aipatty-artifact-version") ?? undefined;
+      const after = offset + bytes.byteLength;
+      const more = after < end;
+      let output = decoder.decode(bytes, { stream: more });
+      if (record && offset === start && !more && record.pick) {
+        try {
+          const event = JSON.parse(output);
+          output = Object.hasOwn(event, record.pick) ? JSON.stringify(event[record.pick], null, 2)
+            : "No " + (record.pick === "args" ? "arguments" : "result") + " field was recorded.";
+        } catch { /* the original bytes remain available even for unrecognized records */ }
+      }
+      text(hint, offset > start || more ? `Recorded bytes ${offset - start + 1}–${after - start} of ${end - start}` : "");
+      text(pre, output || (bytes.byteLength ? "" : "Empty file."));
+      pre.hidden = false;
+      restart.hidden = offset === start && !more;
+      next.hidden = !more;
+      if (!more && document.activeElement === next) pre.focus({ preventScroll: true });
+      offset = after;
+      loaded = true;
+    } catch (error) {
+      if (!ctx.signal.aborted) {
+        text(hint, (error as Error).message);
+        restart.hidden = false;
+      }
+    } finally {
+      loading = false;
+    }
+  }
+  return () => { if (!loaded) void read(); };
+}
+
+function lazyPreview(...args: Parameters<typeof artifactPreview>) {
+  let show: (() => void) | undefined;
+  return () => { (show ??= artifactPreview(...args))(); };
+}
+
+interface ToolRow {
+  node: HTMLDetailsElement;
+  status: HTMLElement;
+  args: HTMLElement;
+  result: HTMLElement;
+  links: HTMLElement;
+  loads: (() => void)[];
+  start?: Tool;
+  end?: Tool;
+  linked: Set<string>;
+}
+
+class Timeline {
+  readonly node: HTMLElement;
+  private readonly log: HTMLElement;
+  private readonly tools = new Map<string, ToolRow>();
+  private readonly pending = new Set<ToolRow>();
+  private readonly delegateRows = new Set<ToolRow>();
+  private group?: { rows: HTMLElement; count: HTMLElement; size: number };
+  private active = false;
+  cursor?: string;
+  more = false;
+  earlier = false;
+  changed = false;
+
+  readonly file: string;
+  readonly mode: LogMode;
+  private readonly ctx: ArtifactContext;
+  private readonly drill: (job: string, from: HTMLElement) => void;
+
+  constructor(parent: HTMLElement, file: string, mode: LogMode, ctx: ArtifactContext, drill: (job: string, from: HTMLElement) => void) {
+    this.file = file;
+    this.mode = mode;
+    this.ctx = ctx;
+    this.drill = drill;
+    this.node = add(parent, "div", "", "run-stream");
+    this.log = add(this.node, "div", "", "run-log");
+  }
+
+  private tool(status: string): ToolRow {
+    if (!this.group) {
+      const { summary, content } = disclosure(this.log, "Tool activity", "run-group");
+      this.group = { rows: content, count: add(summary, "span", "", "run-count"), size: 0 };
+    }
+    const { details, summary, content } = disclosure(this.group.rows, status);
+    const size = ++this.group.size;
+    text(this.group.count, `${size} ${size === 1 ? "call" : "calls"}`);
+    const row: ToolRow = {
+      node: details, status: add(summary, "span", "", "run-tool-status"),
+      args: add(content, "div"), result: add(content, "div"), links: add(content, "div", "", "run-tool-links"),
+      loads: [], linked: new Set(),
+    };
+    add(row.args, "p", this.earlier ? "No matching arguments in this tail. Browse from start for earlier records." : "Arguments not recorded.", "run-muted");
+    add(row.result, "p", "", "run-muted");
+    details.addEventListener("toggle", () => { if (details.open) row.loads.forEach(load => load()); });
+    return row;
+  }
+
+  private status(row: ToolRow) {
+    text(row.status, row.end ? row.end.error === true ? "Error" : row.end.error === false ? "Finished" : "Result recorded"
+      : this.active && !this.changed ? "Pending result" : "Result not recorded");
+    if (!row.end) text(row.result.firstElementChild as HTMLElement, this.active && !this.changed
+      ? "The run is active and no result has been recorded for this call yet."
+      : "No matching result was recorded in this log.");
+  }
+
+  private bind(row: ToolRow, event: Tool, version: string, argument: boolean) {
+    const slot = argument ? row.args : row.result;
+    slot.replaceChildren();
+    add(slot, "h4", argument ? "Arguments" : "Result");
+    const load = lazyPreview(slot, this.ctx, this.file, {
+      ...event, version, pick: argument ? "args" : event.kind === "tool-result" ? "message" : "result",
+    });
+    row.loads.push(load);
+    if (row.node.open) load();
+  }
+
+  apply(page: PiEventPage | undefined, active: boolean, changed: boolean, jobs: ReadonlyMap<string, PiDelegateRecord>) {
+    const statusChanged = this.active !== active || this.changed !== changed;
+    this.active = active;
+    this.changed = changed;
+    if (statusChanged) for (const row of this.pending) this.status(row);
+    if (page?.earlier) this.earlier = true;
+    if (page && page.cursor !== this.cursor) {
+      this.cursor = page.cursor;
+      this.more = page.more;
+      for (const event of page.events) {
+        if (event.kind === "text" || event.kind === "diagnostic") {
+          this.group = undefined;
+          if (event.kind === "text") add(this.log, "p", shown(event.output), "run-prose");
+          if (event.kind === "diagnostic" || event.output.truncated) {
+            const { details, content } = disclosure(this.log, event.kind === "diagnostic" ? event.label : "Full recorded message");
+            const load = lazyPreview(content, this.ctx, this.file, { ...event, version: page.version, pick: event.kind === "text" ? "message" : undefined });
+            details.addEventListener("toggle", () => { if (details.open) load(); });
+          }
+          continue;
+        }
+        const key = event.id === undefined ? undefined : JSON.stringify([event.id, event.name]);
+        let row = key === undefined ? undefined : this.tools.get(key);
+        if (event.kind === "start") {
+          if (row?.start && !row.end) continue;
+          row = this.tool(event.name);
+          row.start = event;
+          if (key !== undefined) this.tools.set(key, row);
+          this.pending.add(row);
+          this.bind(row, event, page.version, true);
+        } else if (row?.end && event.kind === "tool-result") {
+          // Pi follows a tool execution end with a copy in message_end. The raw log keeps both.
+          continue;
+        } else {
+          if (!row || row.end) row = this.tool(event.name);
+          row.end = event;
+          if (key !== undefined) this.tools.set(key, row);
+          this.pending.delete(row);
+          this.bind(row, event, page.version, false);
+          if (event.jobs) this.delegateRows.add(row);
+        }
+        this.status(row);
+      }
+    }
+    for (const row of this.delegateRows) {
+      for (const job of row.end?.jobs ?? []) {
+        const item = jobs.get(job);
+        if (!item || job === this.ctx.job || row.linked.has(job)) continue;
+        row.linked.add(job);
+        const control = button(row.links, "Open delegate log · " + (item.name ?? job), from => this.drill(job, from), "run-link");
+        control.title = job;
+      }
+    }
+  }
+}
+
+interface Scope {
+  job?: string;
+  section: Section;
+  scroll: Record<Section, number>;
+  root: HTMLElement;
+  timeline: HTMLElement;
+  files: HTMLElement;
+  outcome: HTMLElement;
+  outcomeKey?: string;
+  delegateSummary?: { name: HTMLElement; status: HTMLElement; task: HTMLElement; summary: HTMLElement };
+  jobList: HTMLElement;
+  jobRows: Map<string, { button: HTMLButtonElement; meta: HTMLElement }>;
+  artifacts: Map<string, { node: HTMLDetailsElement; status: HTMLElement; initialized: boolean }>;
+  logSelect: HTMLSelectElement;
+  streams: Map<string, Timeline>;
+  stream?: Timeline;
+  mode: LogMode;
+  logNamesKey?: string;
+  followNewest: boolean;
+  logBody: HTMLElement;
+  logMessage: HTMLElement;
+  browseStart: HTMLButtonElement;
+  loadMore: HTMLButtonElement;
+  loaded: boolean;
+}
+
+interface Open {
+  ref: RunRef;
+  run?: ResolvedRun;
+  lifetime: AbortController;
+  request?: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
+  scope: Scope;
+  scopes: Map<string, Scope>;
+  jobs: Map<string, PiDelegateRecord>;
+  back: { scope: Scope; from: HTMLElement }[];
+  active: boolean;
+  draining?: boolean;
+  bottom: number;
+  width?: number;
+  height?: number;
+}
+
+function outcome(block: HTMLElement, result: NonNullable<PiRunInspection["result"]>) {
+  add(block, "h3", "Result");
+  if (result.summary) add(block, "p", shown(result.summary));
+  const links = add(block, "div", "", "run-link-list");
+  for (const [label, link] of [["Confirmed PR", result.pr], ["Confirmed issue", result.issue]] as const) {
+    if (!link) continue;
+    const a = add(links, "a", label + " #" + link.url.split("/").at(-1));
+    a.href = link.url;
+    a.target = "_blank";
+    a.rel = "noreferrer";
+  }
+  if (result.pr?.headSha) add(block, "p", "PR head: " + result.pr.headSha, "run-muted");
+  if (result.review && result.review.status !== "none") {
+    const review = result.review;
+    add(block, "p", "Review: " + review.status + (review.verdict ? " · verdict: " + review.verdict : "")
+      + "\nReviewed SHA: " + (review.sha ?? "unknown")
+      + "\nFindings: " + (review.important ?? "unknown") + " important, " + (review.lesser ?? "unknown") + " lesser", "run-muted");
+  }
+  for (const [label, items] of [["Problems", result.problems], ["Remaining", result.remaining]] as const) {
+    if (!items.length) continue;
+    add(block, "h4", label);
+    const list = add(block, "ul");
+    for (const item of items) add(list, "li", shown(item));
+  }
+  if (result.listsTruncated) add(block, "p", "More in the recorded result.json.", "run-muted");
+}
+
+const fileLabels: Record<string, string> = {
+  "events.jsonl": "Raw events", "prompt.md": "Task prompt", "instructions.md": "Instructions",
+  "result.json": "Result & usage", "stderr.log": "Pi stderr", "job.json": "Job metadata & usage", "pr-body.md": "Recorded PR body",
+};
+const fileLabel = (name: string) => fileLabels[name] ?? (name.startsWith("child-") ? "Child log" : "Diagnostic log");
+const childFiles = (files: PiRunArtifact[]) => files.filter(file => file.present && file.name.startsWith("child-")).map(file => file.name)
+  .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+export function createRunInspector(options: Options) {
+  const pane = $("pi-run"), view = $("pi-run-view"), jump = $("pi-run-jump"), data = $("pi-run-data");
+  const narrow = matchMedia("(max-width: 900px)");
+  let current: Open | undefined;
+  const bottom = () => view.scrollHeight - view.clientHeight;
+  const atBottom = () => view.scrollTop + bottomTolerance >= bottom();
+  const reading = () => {
+    const selection = window.getSelection();
+    return view.contains(document.activeElement) && document.activeElement !== view
+      || (!!selection && !selection.isCollapsed && (view.contains(selection.anchorNode) || view.contains(selection.focusNode)));
+  };
+  const syncPane = () => {
+    for (const el of document.querySelectorAll<HTMLElement>("header, #branches, main")) el.inert = !!current && narrow.matches;
+  };
+  function syncJump(resize = false) {
+    if (!current) return;
+    const { clientWidth: width, clientHeight: height } = pane;
+    const resized = current.width !== width || current.height !== height;
+    if (resize && resized && current.scope.section === "timeline" && !reading()
+      && view.scrollTop + bottomTolerance >= current.bottom) view.scrollTop = view.scrollHeight;
+    current.width = width;
+    current.height = height;
+    current.bottom = bottom();
+    const hidden = current.scope.section !== "timeline" || (atBottom() && !current.scope.stream?.more);
+    if (hidden && document.activeElement === jump) view.focus({ preventScroll: true });
+    hide(jump, hidden);
+  }
+
+  function keepPlace(change: () => void) {
+    const follow = current?.scope.section === "timeline" && atBottom() && !reading();
+    // Let scroll anchoring keep a reader's position through insertions above the viewport. Don't replace old rows.
+    change();
+    if (follow) view.scrollTop = view.scrollHeight;
+    syncJump();
+  }
+
+  function status(label: string, elapsed = "", detail = "") {
+    const message = $("pi-run-message");
+    text(message, label);
+    if (message.title !== detail) message.title = detail;
+    text($("pi-run-elapsed"), elapsed);
+  }
+
+  function makeScope(job?: string): Scope {
+    const root = add(data, "div", "", "run-current");
+    const timeline = add(root, "section", "", "run-timeline");
+    const files = add(root, "section", "", "run-artifacts");
+    files.hidden = true;
+    add(files, "h3", "Files & raw");
+    add(files, "p", "Recorded bytes only. Workspace spills, unrecorded output, and older missing files cannot be recovered here.", "run-muted");
+    const outcome = add(timeline, "div", "", "run-outcome");
+    let delegateSummary: Scope["delegateSummary"];
+    if (job) {
+      const name = add(outcome, "h3", "Delegate job");
+      add(outcome, "p", job, "run-muted");
+      delegateSummary = { name, status: add(outcome, "p", "No job status recorded", "run-muted"), task: add(outcome, "p"), summary: add(outcome, "p") };
+    }
+    const jobList = add(timeline, "section", "", "run-delegates");
+    jobList.hidden = true;
+    add(jobList, "h3", "Delegates");
+    const bar = add(timeline, "div", "", "run-log-heading");
+    add(bar, "h3", "Timeline");
+    const logSelect = add(bar, "select");
+    logSelect.setAttribute("aria-label", "Child log");
+    logSelect.hidden = true;
+    const browseStart = button(timeline, "Browse from start", () => { if (current) chooseMode(current, "chronological"); }, "run-browse");
+    browseStart.title = "Earlier records are not included in this tail view";
+    browseStart.hidden = true;
+    const logBody = add(timeline, "div");
+    const logMessage = add(timeline, "p", "Loading recorded activity…", "run-muted");
+    const loadMore = button(timeline, "Load next event page", () => { if (current) void poll(current); });
+    loadMore.hidden = true;
+    const scope: Scope = {
+      job, root, section: "timeline", scroll: { timeline: 0, files: 0 }, timeline, files, outcome, delegateSummary, jobList, jobRows: new Map(),
+      artifacts: new Map(), streams: new Map(), mode: "chronological", logSelect, logMessage, logBody, browseStart, loadMore, followNewest: true, loaded: false,
+    };
+    logSelect.addEventListener("change", () => {
+      const o = current;
+      if (!o || o.scope !== scope) return;
+      scope.followNewest = !logSelect.value;
+      scope.mode = scope.followNewest && o.active ? "latest" : "chronological";
+      const latest = logSelect.options[logSelect.options.length - 1]?.value;
+      const file = logSelect.value || latest;
+      if (file) {
+        stopRequest(o);
+        selectLog(o, scope, file);
+        view.scrollTop = 0;
+        void poll(o);
+      }
+    });
+    return scope;
+  }
+
+  function ctx(o: Open, scope: Scope): ArtifactContext {
+    return { runId: o.run!.id!, job: scope.job, signal: o.lifetime.signal };
+  }
+
+  const streamKey = (file: string, mode: LogMode) => mode + ":" + file;
+
+  function selectLog(o: Open, scope: Scope, file: string) {
+    const key = streamKey(file, scope.mode);
+    let stream = scope.streams.get(key);
+    if (stream && scope.stream === stream) return;
+    if (scope.stream) scope.stream.node.hidden = true;
+    if (!stream) {
+      stream = new Timeline(scope.logBody, file, scope.mode, ctx(o, scope), drill);
+      scope.streams.set(key, stream);
+    }
+    stream.node.hidden = false;
+    scope.stream = stream;
+  }
+
+  function chooseMode(o: Open, mode: LogMode) {
+    stopRequest(o);
+    const scope = o.scope, file = scope.stream?.file;
+    if (mode === "latest" && file) {
+      const key = streamKey(file, mode);
+      scope.streams.get(key)?.node.remove();
+      scope.streams.delete(key);
+    }
+    scope.mode = mode;
+    if (file) selectLog(o, scope, file);
+    view.focus({ preventScroll: true });
+    view.scrollTop = mode === "latest" ? view.scrollHeight : 0;
+    void poll(o);
+  }
+
+  function drawFiles(o: Open, scope: Scope, files: PiRunArtifact[]) {
+    for (const file of files) {
+      let row = scope.artifacts.get(file.name);
+      if (!row) {
+        const { details, summary, content } = disclosure(scope.files, fileLabel(file.name));
+        add(summary, "span", file.name, "run-filename");
+        row = { node: details, status: add(content, "p", "", "run-muted"), initialized: false };
+        const item = row;
+        details.addEventListener("toggle", () => {
+          if (!details.open || item.initialized || details.dataset.present !== "true") return;
+          item.initialized = true;
+          artifactPreview(content, ctx(o, scope), file.name)();
+        });
+        scope.artifacts.set(file.name, row);
+      }
+      const present = String(file.present);
+      if (row.node.dataset.present !== present) {
+        row.node.dataset.present = present;
+        text(row.status, file.present ? "" : "Not recorded or removed.");
+        if (row.node.open && file.present && !row.initialized) row.node.dispatchEvent(new Event("toggle"));
+      }
+    }
+    for (const [name, row] of scope.artifacts) {
+      if (row.node.dataset.present === "false" || files.some(file => file.name === name)) continue;
+      row.node.dataset.present = "false";
+      text(row.status, "Recorded file no longer available.");
+    }
+  }
+
+  function drawJobs(o: Open, scope: Scope, jobs: PiDelegateRecord[]) {
+    // Keep the buttons from earlier polls, including a button that led to the currently selected delegate.
+    for (const job of jobs) o.jobs.set(job.id, job);
+    if (scope.job) return;
+    hide(scope.jobList, !o.jobs.size);
+    for (const job of o.jobs.values()) {
+      let row = scope.jobRows.get(job.id);
+      if (!row) {
+        const item = add(scope.jobList, "div", "", "run-delegate");
+        row = { button: button(item, "", from => drill(job.id, from), "run-link"), meta: add(item, "div", "", "run-muted") };
+        scope.jobRows.set(job.id, row);
+      }
+      text(row.button, "Open delegate log · " + (job.name ?? job.id));
+      text(row.meta, [job.name ? job.id : undefined, job.profile, job.execution ? "last recorded: " + job.execution : "no job status recorded",
+        job.parentId ? "parent job: " + job.parentId : undefined].filter(Boolean).join(" · "));
+    }
+  }
+
+  function drawResult(scope: Scope, snapshot: PiRunInspection) {
+    const { result, delegate } = snapshot;
+    if (delegate && scope.delegateSummary) {
+      const fields = scope.delegateSummary;
+      text(fields.name, delegate.name ?? "Delegate job");
+      text(fields.status, [delegate.profile, delegate.execution ? "Last recorded: " + delegate.execution : "No job status recorded"].filter(Boolean).join(" · "));
+      text(fields.task, delegate.task ? shown(delegate.task) : "");
+      text(fields.summary, delegate.summary ? shown(delegate.summary) : "");
+      text($("pi-run-context"), delegate.name ?? "Delegate job");
+    } else if (!scope.job && result) {
+      const key = JSON.stringify(result);
+      if (key !== scope.outcomeKey) {
+        // Settle the outcome in its own block, never the activity or any opened payload.
+        scope.outcomeKey = key;
+        scope.outcome.replaceChildren();
+        outcome(scope.outcome, result);
+      }
+    }
+  }
+
+  function draw(o: Open, scope: Scope, snapshot: PiRunInspection) {
+    const { page } = snapshot;
+    drawJobs(o, scope, snapshot.delegates ?? []);
+    drawResult(scope, snapshot);
+    drawFiles(o, scope, snapshot.files);
+    if (page) selectLog(o, scope, page.file);
+    const logs = childFiles(snapshot.files);
+    const latest = logs.at(-1);
+    const logKey = JSON.stringify(logs);
+    if (scope.job && logKey !== scope.logNamesKey) {
+      scope.logNamesKey = logKey;
+      scope.logSelect.replaceChildren(new Option("Follow newest child log", ""), ...logs.map(name => new Option(name, name)));
+      scope.logSelect.value = scope.followNewest ? "" : scope.stream?.file ?? "";
+      scope.logSelect.hidden = logs.length === 0;
+    }
+    const currentFile = scope.stream?.file;
+    const currentChildIsFinished = scope.job && snapshot.delegate?.finishedAt !== undefined && currentFile
+      && snapshot.delegate.finishedAt >= Number(currentFile.slice(6, -4));
+    const canBePending = o.active && (!scope.job || (currentFile === latest && !currentChildIsFinished));
+    scope.stream?.apply(page, canBePending, !!snapshot.changed, o.jobs);
+    if (!page?.more && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
+    hide(scope.loadMore, !page?.more);
+    hide(scope.browseStart, !scope.stream?.earlier);
+    text(scope.logMessage, snapshot.changed ? "This log was replaced or removed. Reopen the inspector to read the current archive."
+      : !page ? scope.job ? "No child log recorded or available yet." : "No activity log available."
+      : page.partial ? "The last record is incomplete. Files & raw includes its recorded bytes."
+      : page.more ? "More recorded events are available."
+      : scope.job && latest && latest !== currentFile ? `Viewing ${currentFile}. Choose ${latest} for the newest log.` : "");
+    scope.loaded = true;
+  }
+
+  function stopRequest(o: Open) {
+    clearTimeout(o.timer);
+    o.request?.abort();
+    o.request = undefined;
+  }
+
+  async function poll(o: Open) {
+    if (o.request || !o.run?.id) return;
+    clearTimeout(o.timer);
+    const scope = o.scope;
+    const controller = new AbortController();
+    o.request = controller;
+    const valid = () => current === o && o.request === controller;
+    const follow = o.active;
+    let delay = pollMs, drain = false;
+    try {
+      const cursor = scope.stream?.cursor || undefined;
+      const url = path(o.run.id, "inspect", { job: scope.job, log: scope.job ? scope.stream?.file : undefined,
+        cursor, tail: !cursor && scope.mode === "latest" ? 1 : undefined });
+      const snapshot = await (await request(url, controller.signal)).json() as PiRunInspection;
+      if (!valid()) return;
+      o.active = snapshot.status === "running";
+      const ms = snapshot.durationMs ?? o.run.durationMs;
+      status(snapshot.runId + " · " + snapshot.status.replaceAll("_", " "),
+        ms === undefined ? "" : " · " + Math.floor(ms / 60_000) + "m " + Math.floor(ms / 1000) % 60 + "s");
+      keepPlace(() => draw(o, scope, snapshot));
+      const latest = scope.job ? childFiles(snapshot.files).at(-1) : undefined;
+      if (scope.followNewest && latest && latest !== scope.stream?.file && scope.section === "timeline" && atBottom() && !reading()) {
+        selectLog(o, scope, latest);
+        drain = true;
+      } else {
+        // A final write can span another page. A live reader should reach it without clicking after settlement.
+        o.draining = (follow || o.draining === true) && !o.active && snapshot.page?.more === true;
+        drain = o.draining;
+        if (o.active && scope.mode === "latest" && snapshot.page?.more) delay = 100;
+      }
+    } catch (error) {
+      if (!valid()) return;
+      const failure = error as Error & { status?: number };
+      o.active = o.active && failure.status !== 404;
+      const detail = (scope.loaded ? "Could not refresh run " : "Could not open run ") + o.run.id + ": " + failure.message;
+      if (!scope.loaded) text(scope.logMessage, detail);
+      status(o.active ? "Could not get new output. Retrying…"
+        : scope.loaded ? "Run unavailable. Updates stopped." : "Could not open Pi run.", "", detail);
+    } finally {
+      if (valid()) {
+        o.request = undefined;
+        if (o.active || drain) o.timer = setTimeout(() => void poll(o), drain ? 0 : delay);
+      }
+    }
+  }
+
+  function section(scope: Scope) {
+    scope.timeline.hidden = scope.section !== "timeline";
+    scope.files.hidden = scope.section !== "files";
+    $("pi-run-timeline").setAttribute("aria-pressed", String(scope.section === "timeline"));
+    $("pi-run-files").setAttribute("aria-pressed", String(scope.section === "files"));
+    view.scrollTop = scope.scroll[scope.section];
+    syncJump();
+  }
+
+  function show(o: Open, scope: Scope) {
+    stopRequest(o);
+    o.scope.scroll[o.scope.section] = view.scrollTop;
+    o.scope.root.hidden = true;
+    scope.root.hidden = false;
+    o.scope = scope;
+    $("pi-run-scope").hidden = !scope.job;
+    $("pi-run-task").hidden = !!scope.job || !o.ref.title;
+    const previous = o.back.at(-1)?.scope;
+    text($("pi-run-back"), !previous?.job ? "← Parent run" : "← Back to delegate");
+    text($("pi-run-context"), scope.job ? o.jobs.get(scope.job)?.name ?? "Delegate job" : "");
+    section(scope);
+    void poll(o);
+  }
+
+  function drill(job: string, from: HTMLElement) {
+    const o = current;
+    if (!o || !o.jobs.has(job)) return;
+    let scope = o.scopes.get(job);
+    if (!scope) {
+      scope = makeScope(job);
+      if (o.active) scope.mode = "latest";
+      o.scopes.set(job, scope);
+    }
+    o.back.push({ scope: o.scope, from });
+    show(o, scope);
+    $("pi-run-back").focus({ preventScroll: true });
+  }
+
+  function resolve() {
+    const o = current;
+    if (!o || o.run) return;
+    const run = options.resolveRun(o.ref);
+    if (!run.id) {
+      if (run.settled) o.run = run;
+      status(run.settled ? "This request did not start a Pi run. See the tool result in chat."
+        : run.pending ? "Waiting for this call to start a Pi run…" : "No Pi run record is available for this call.");
+      return;
+    }
+    o.run = run; // Stay on this exact run after the live card settles or is replaced.
+    o.active = !!run.pending;
+    if (o.active) o.scope.mode = "latest";
+    $("pi-run-sections").hidden = false;
+    status("Loading Pi run…");
+    void poll(o);
+  }
+
+  function stop() {
+    if (!current) return;
+    stopRequest(current);
+    current.lifetime.abort();
+    current = undefined;
+  }
+
+  narrow.addEventListener("change", syncPane);
+  view.addEventListener("scroll", () => syncJump(true));
+  new ResizeObserver(() => syncJump(true)).observe(pane);
+  jump.addEventListener("click", () => {
+    if (current?.scope.stream?.more) chooseMode(current, "latest");
+    else { view.scrollTop = view.scrollHeight; syncJump(); }
+  });
+  $("pi-run-close").addEventListener("click", options.onClose);
+  document.addEventListener("keydown", event => { if (event.key === "Escape" && current) options.onClose(); });
+  $("pi-run-back").addEventListener("click", () => {
+    const o = current;
+    const back = o?.back.pop();
+    if (o && back) {
+      show(o, back.scope);
+      back.from.focus({ preventScroll: true });
+    }
+  });
+  for (const name of ["timeline", "files"] as const) $("pi-run-" + name).addEventListener("click", () => {
+    const scope = current?.scope;
+    if (!scope || scope.section === name) return;
+    scope.scroll[scope.section] = view.scrollTop;
+    scope.section = name;
+    section(scope);
+  });
+
+  return {
+    open(ref: RunRef) {
+      stop();
+      data.replaceChildren();
+      if (pane.hidden) options.keepChatPlace(() => { pane.hidden = false; });
+      const scope = makeScope();
+      current = { ref, scope, back: [], scopes: new Map(), jobs: new Map(), lifetime: new AbortController(), active: false, bottom: 0 };
+      text($("pi-run-task"), ref.title ?? "");
+      $("pi-run-task").hidden = !ref.title;
+      $("pi-run-scope").hidden = true;
+      $("pi-run-sections").hidden = true;
+      jump.hidden = true;
+      section(scope);
+      syncPane();
+      $("pi-run-close").focus({ preventScroll: true });
+      resolve();
+    },
+    close() {
+      if (!current) return;
+      stop();
+      options.keepChatPlace(() => { pane.hidden = true; });
+      data.replaceChildren();
+      syncPane();
+      const opener = options.getOpener();
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+    },
+    resolve,
+    isOpen: () => !!current,
+  };
+}

@@ -33,7 +33,7 @@ export const pageAssets: ReadonlyMap<string, PageAsset> = new Map<string, PageAs
 
 /** Browser modules by URL: our own with types removed, plus pinned standalone ESM bundles. */
 export const pageModules: Readonly<Record<string, string>> = {
-  ...Object.fromEntries(["attachments", "branch-tree", "cards", "icons", "math", "shared", "steps"].map(name => [
+  ...Object.fromEntries(["attachments", "branch-tree", "cards", "icons", "math", "pi-run", "shared", "steps"].map(name => [
     `/web/${name}.ts`, stripTypeScriptTypes(readFileSync(new URL(`./web/${name}.ts`, import.meta.url), "utf8")),
   ])),
   [markdownScriptPath]: readFileSync(new URL(import.meta.resolve("markdown-it/browser")), "utf8"),
@@ -108,6 +108,14 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
       <button id="pi-run-close" type="button" aria-label="Close Pi run">Close</button>
     </div>
     <p class="run-status"><span id="pi-run-message" role="status"></span><span id="pi-run-elapsed"></span></p>
+    <div class="run-scope" id="pi-run-scope" hidden>
+      <button id="pi-run-back" type="button">← Parent run</button>
+      <span id="pi-run-context"></span>
+    </div>
+    <div class="run-sections" id="pi-run-sections" role="group" aria-label="Run sections" hidden>
+      <button id="pi-run-timeline" type="button" aria-pressed="true">Timeline</button>
+      <button id="pi-run-files" type="button" aria-pressed="false">Files &amp; raw</button>
+    </div>
     <div id="pi-run-view" tabindex="0" aria-label="Run details">
       <p id="pi-run-task" hidden></p>
       <div id="pi-run-data"></div>
@@ -125,7 +133,8 @@ import { createBranchTree } from "/web/branch-tree.ts";
 import { derive, scopeAppStep } from "/web/cards.ts";
 import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
-import { entryAttachments, isOwnMessage, piRunApiPath } from "/web/shared.ts";
+import { createRunInspector } from "/web/pi-run.ts";
+import { entryAttachments, isOwnMessage } from "/web/shared.ts";
 import { builtInSteps, runIdOf } from "/web/steps.ts";
 ${pagesAvailable ? `import { pagePreviews } from "${pagesPreviewScript}";` : ""}
 
@@ -187,18 +196,6 @@ function resolveRun(ref) {
   return {};
 }
 
-let openedRun;
-const runPane = $("pi-run");
-const runView = $("pi-run-view");
-const runJump = $("pi-run-jump");
-const runPollMs = 1500;
-const runBottomTolerance = 4;
-const narrowPane = matchMedia("(max-width: 900px)");
-function syncPane() {
-  const inert = !!openedRun && narrowPane.matches;
-  for (const element of document.querySelectorAll("header, #branches, main")) element.inert = inert;
-}
-
 // Stay at the bottom, or keep the first visible entry at the same offset when the chat reflows.
 function keepChatPlace(change) {
   const box = $("transcript");
@@ -217,189 +214,9 @@ function keepChatPlace(change) {
   else if (anchor) box.scrollTop += anchor.getBoundingClientRect().top - box.getBoundingClientRect().top - offset;
 }
 
-function stopRunWatch() {
-  if (!openedRun) return;
-  clearTimeout(openedRun.timer);
-  openedRun.cancelRequest?.();
-  openedRun = undefined;
-}
-
-function openRun(ref) {
-  const alreadyOpen = !!openedRun;
-  stopRunWatch();
-  openedRun = { ref };
-  if (!alreadyOpen) keepChatPlace(() => { runPane.hidden = false; });
-  $("pi-run-task").textContent = ref.title || "";
-  $("pi-run-task").hidden = !ref.title;
-  $("pi-run-data").replaceChildren();
-  runJump.hidden = true;
-  runView.scrollTop = 0;
-  syncPane();
-  $("pi-run-close").focus({ preventScroll: true });
-  resolveOpenedRun();
-}
-
-function closeRun() {
-  if (!openedRun) return;
-  stopRunWatch();
-  keepChatPlace(() => { runPane.hidden = true; });
-  $("pi-run-data").replaceChildren();
-  syncPane();
-  if (app.opener?.isConnected) app.opener.focus({ preventScroll: true });
-}
-
-// Reserve space outside the log for polling status so it stays visible without shifting the reading position.
-function setRunStatus(text, elapsed = "", detail = "") {
-  const message = $("pi-run-message");
-  setText(message, text);
-  if (message.title !== detail) message.title = detail;
-  setText($("pi-run-elapsed"), elapsed);
-}
-
-function resolveOpenedRun() {
-  const open = openedRun;
-  if (!open || open.run) return;
-  const run = resolveRun(open.ref);
-  if (!run.id) {
-    if (run.settled) open.run = run;
-    setRunStatus(run.settled ? "This request did not start a Pi run. See the tool result in chat."
-      : run.pending ? "Waiting for this call to start a Pi run…"
-      : "No Pi run record is available for this call.");
-    return;
-  }
-  // Stay on this exact ID even if the live slot disappears or the transcript resyncs.
-  open.run = run;
-  setRunStatus("Loading Pi run…");
-  void pollRun(open, run.pending);
-}
-
-async function pollRun(open, active) {
-  const { id, durationMs } = open.run;
-  const controller = new AbortController();
-  const deadline = setTimeout(() => controller.abort(), 10000);
-  open.cancelRequest = () => {
-    clearTimeout(deadline);
-    controller.abort();
-  };
-  try {
-    const snapshot = await api(piRunApiPath + id, { signal: controller.signal });
-    if (openedRun !== open) return;
-    const status = snapshot.status.replaceAll("_", " ");
-    const ms = snapshot.durationMs ?? durationMs;
-    const elapsed = ms === undefined ? "" : " · " + Math.floor(ms / 60000) + "m " + Math.floor(ms / 1000) % 60 + "s";
-    setRunStatus(snapshot.runId + " · " + status, elapsed);
-    open.latest = snapshot;
-    open.logKey = JSON.stringify([snapshot.result, snapshot.activity, snapshot.stderr]);
-    active = snapshot.status === "running";
-  } catch (error) {
-    if (openedRun !== open) return;
-    // The host writes the archive before releasing the active slot; 404 means there is no run to follow.
-    active = active && error.status !== 404;
-    const detail = (open.latest ? "Could not refresh run " : "Could not open run ") + id + ": " + error.message;
-    if (!open.latest) setText($("pi-run-data"), detail);
-    setRunStatus(active ? "Could not get new output. Retrying…"
-      : open.latest ? "Run unavailable. Updates stopped." : "Could not open Pi run.", "", detail);
-  } finally {
-    clearTimeout(deadline);
-    open.cancelRequest = undefined;
-  }
-  syncRunScroll();
-  // Wait for the entire response before scheduling the next fetch.
-  if (active) open.timer = setTimeout(() => void pollRun(open, true), runPollMs);
-}
-
-function syncRunScroll(jump = false) {
-  const open = openedRun;
-  if (!open) return;
-  // Read the actual position before touching the DOM. A scroll event may still be queued.
-  const bottom = runView.scrollHeight - runView.clientHeight;
-  const near = runView.scrollTop + runBottomTolerance;
-  const { clientWidth: width, clientHeight: height } = runPane;
-  // Resizing can move the bottom without scrolling. Follow if we're still at the old bottom.
-  const resizedAtBottom = (width !== open.width || height !== open.height) && near >= open.bottom;
-  const following = jump || open.shownLogKey === undefined || near >= bottom || resizedAtBottom;
-  open.width = width;
-  open.height = height;
-  open.bottom = bottom;
-  const restoreFocus = following && document.activeElement === runJump;
-  runJump.hidden = following;
-  if (!following) return;
-
-  const logChanged = open.logKey !== open.shownLogKey;
-  // Leave the log nodes alone if only the elapsed time changed, or while the reader is away from the bottom.
-  if (logChanged) {
-    renderRun(open.latest);
-    open.shownLogKey = open.logKey;
-  }
-  if (jump || resizedAtBottom || logChanged) {
-    runView.scrollTop = runView.scrollHeight;
-    open.bottom = runView.scrollHeight - runView.clientHeight;
-  }
-  if (restoreFocus) runView.focus({ preventScroll: true });
-}
-
-function renderRun(snapshot) {
-  const data = $("pi-run-data");
-  data.replaceChildren();
-  const add = (tag, text, parent = data) => {
-    const node = document.createElement(tag);
-    node.textContent = text;
-    parent.append(node);
-    return node;
-  };
-  const shown = output => output.text + (output.truncated ? "\\n[Truncated]" : "");
-  const result = snapshot.result;
-  if (result) {
-    add("h3", "Result");
-    if (result.summary) add("p", shown(result.summary));
-    for (const [label, link] of [["Confirmed PR", result.pr], ["Confirmed issue", result.issue]]) {
-      if (!link) continue;
-      const anchor = add("a", label + " #" + link.url.split("/").at(-1), add("p", ""));
-      anchor.href = link.url;
-      anchor.target = "_blank";
-      anchor.rel = "noreferrer";
-    }
-    if (result.pr?.headSha) add("p", "PR head: " + result.pr.headSha);
-    if (result.review && result.review.status !== "none") {
-      const review = result.review;
-      add("p", "Review: " + review.status + (review.verdict ? " · verdict: " + review.verdict : "")
-        + "\\nReviewed SHA: " + (review.sha ?? "unknown")
-        + "\\nFindings: " + (review.important ?? "unknown") + " important, " + (review.lesser ?? "unknown") + " lesser");
-    }
-    for (const [label, items] of [["Problems", result.problems], ["Remaining", result.remaining]]) {
-      if (!items.length) continue;
-      add("h3", label);
-      const list = add("ul", "");
-      for (const item of items) add("li", shown(item), list);
-    }
-    if (result.listsTruncated) add("p", "Result lists truncated.");
-  }
-  add("h3", "Recent activity");
-  const activity = snapshot.activity;
-  if (activity?.truncated) add("p", "Activity truncated; only a recent excerpt is shown.");
-  if (activity?.incomplete) add("p", "Incomplete or unreadable events skipped.");
-  if (!activity?.items.length) add("p", activity ? "No visible activity in this snapshot." : "No activity log available.");
-  for (const item of activity?.items ?? []) {
-    if (item.kind === "tool") add("div", "→ " + item.name + " · " + item.status);
-    if (item.output) add("pre", shown(item.output));
-  }
-  if (snapshot.stderr) {
-    add("h3", "Pi stderr");
-    add("pre", (snapshot.stderr.truncated ? "[Earlier stderr omitted]\\n" : "") + snapshot.stderr.text);
-  }
-}
-
-narrowPane.addEventListener("change", syncPane);
-runView.addEventListener("scroll", () => syncRunScroll());
-new ResizeObserver(() => syncRunScroll()).observe(runPane);
-runJump.addEventListener("click", () => syncRunScroll(true));
-function closePane() {
-  app.pane = undefined;
-  render();
-}
-$("pi-run-close").addEventListener("click", closePane);
-document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && openedRun) closePane();
+const runInspector = createRunInspector({
+  resolveRun, keepChatPlace, getOpener: () => app.opener,
+  onClose: () => { app.pane = undefined; render(); },
 });
 
 function current() { return app.branches.find(branch => branch.id === app.branch); }
@@ -707,9 +524,9 @@ function showPane(ref) {
   const key = ref && JSON.stringify(ref);
   if (key === shownPane) return;
   shownPane = key;
-  if (ref?.type === "pi-run") openRun(ref);
+  if (ref?.type === "pi-run") runInspector.open(ref);
   else {
-    closeRun();
+    runInspector.close();
     if (ref) notice("This page has no pane of type " + ref.type + ".");
   }
 }
@@ -786,7 +603,7 @@ function render(keep = keepAtBottom) {
   });
   $("abort").disabled = !app.live.run;
   showPane(surround.pane);
-  resolveOpenedRun();
+  runInspector.resolve();
 }
 
 // A branch switch or replacement snapshot supersedes any pending load for the old transcript.
@@ -1050,7 +867,7 @@ document.addEventListener("focusin", event => {
   if (menu.ariaExpanded === "true" && event.target !== menu && !branches.contains(event.target)) showBranches(false);
 });
 document.addEventListener("keydown", event => {
-  if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length || openedRun) return;
+  if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length || runInspector.isOpen()) return;
   showBranches(false);
   menu.focus();
 });

@@ -53,5 +53,6 @@ export function isOwnMessage(entry: EntryRecord, branchId: number): boolean {
 }
 
 export const piRunApiPath = "/api/pi-runs/";
+export const piRunInspectionHeader = "x-aipatty-run-inspection";
 /** A timestamp to the second, then eight hex digits (see the generator in pi-run.ts). */
 export const piRunId = /^\d{8}T\d{6}-[0-9a-f]{8}$/;

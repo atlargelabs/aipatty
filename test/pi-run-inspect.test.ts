@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { appendFile, link, mkdir, rename, symlink, writeFile } from "node:fs/promises";
+import { get } from "node:http";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { startApi } from "../src/api.ts";
+import { openHost } from "../src/host.ts";
+import { piRunApiPath, piRunInspectionHeader, type PiRunInspection } from "../src/protocol.ts";
+import { endTool, jsonLine, jsonLines, proseEvent, startTool, viewChild, viewJob, viewRun } from "./fixtures/pi-run-view.ts";
+import { archivedPiRun, fauxConfig, fixture } from "./helpers.ts";
+
+const marker = { [piRunInspectionHeader]: "1" };
+async function server(t: TestContext) {
+  const dir = await fixture(t);
+  const host = await openHost(fauxConfig(dir));
+  const api = await startApi(host, { ok: true, commit: "test", startedAt: "now", version: "0" }, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const origin = `http://127.0.0.1:${api.port}`;
+  return { dir, origin, url: origin + piRunApiPath + viewRun };
+}
+
+async function inspection(url: string, query: Record<string, string> = {}) {
+  const response = await fetch(url + "/inspect?" + new URLSearchParams(query), { headers: marker });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  const body = await response.text();
+  assert.ok(body.length < 140_000, "polling returns bounded summaries, not the payloads");
+  assert.doesNotMatch(body, /recorded-tool-private-fixture/);
+  return JSON.parse(body) as PiRunInspection;
+}
+
+function artifact(url: string, action: "preview" | "download", query: Record<string, string>) {
+  return fetch(`${url}/${action}?` + new URLSearchParams(query), { headers: marker });
+}
+
+test("inspection pages old activity and complete oversized records without advancing past a torn end", async t => {
+  const { dir, url } = await server(t);
+  const args = { path: "recorded-tool-private-fixture.txt", label: "snowman ☃" };
+  const first = jsonLines(proseEvent("Original assistant message outside the 24-entry tail"), startTool("first", "read", args));
+  const huge = jsonLine(endTool("first", "read", { output: "é".repeat(600_000), full: "end of the recorded structured result" }));
+  const later = jsonLines(...Array.from({ length: 135 }, (_, i) => proseEvent("Later message " + i)));
+  const partial = jsonLine(endTool("waiting", "write", { output: "final write" }));
+  const split = partial.length - 7;
+  const beginning = first + huge + '{not json}\n' + jsonLine({ type: "fixture_unknown", recorded: true }) + later
+    + jsonLine(startTool("waiting", "write", {}));
+  const archive = await archivedPiRun(dir, viewRun, { usage: { cost: { total: 0.12 } } }, beginning + partial.slice(0, split));
+  const old = await (await fetch(url)).json() as { activity: { items: unknown[] } };
+  assert.ok(!JSON.stringify(old.activity).includes("Original assistant message"));
+  const tail = (await inspection(url, { tail: "1" })).page!;
+  assert.equal(tail.earlier, true);
+  assert.equal(tail.more, false);
+  assert.equal(tail.partial, true);
+  assert.equal(tail.events.length, 60);
+  assert.equal(tail.events.at(-2)?.kind, "text");
+  assert.match(JSON.stringify(tail.events.at(-2)), /Later message 134/);
+  assert.doesNotMatch(JSON.stringify(tail.events), /Original assistant|final write/);
+  const initial = await inspection(url);
+  assert.ok(initial.files.some(file => file.name === "stderr.log" && !file.present));
+  assert.equal(initial.page?.file, "events.jsonl");
+  assert.equal(initial.page?.events[0].kind, "text");
+  const arg = initial.page!.events[1];
+  assert.equal(arg.kind, "start");
+  assert.equal(arg.end, Buffer.byteLength(first));
+  const preview = await artifact(url, "preview", { file: "events.jsonl", offset: String(arg.start), end: String(arg.end), version: initial.page!.version });
+  assert.deepEqual((await preview.json()).args, args);
+  let page = initial.page!;
+  const events = [...page.events];
+  let windows = 1;
+  while (page.more) {
+    assert.ok(++windows < 20, "every window makes progress, including the long line's interior");
+    const next = (await inspection(url, { cursor: page.cursor })).page!;
+    assert.notEqual(next.cursor, page.cursor);
+    events.push(...next.events);
+    page = next;
+  }
+  assert.ok(windows > 5);
+  const end = events.find(row => row.kind === "end" && row.id === "first")!;
+  assert.equal(end.start, Buffer.byteLength(first));
+  assert.equal(end.end, Buffer.byteLength(first + huge));
+  assert.equal(events.filter(row => row.kind === "text").length, 136);
+  assert.ok(events.some(row => row.kind === "diagnostic"));
+  const spans = { file: "events.jsonl", offset: String(end.start), end: String(end.end), version: page.version };
+  const bounded = await artifact(url, "preview", spans);
+  assert.equal((await bounded.arrayBuffer()).byteLength, 32 * 1024);
+  const full = await artifact(url, "download", spans);
+  assert.equal(full.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal(full.headers.get("content-disposition"), 'attachment; filename="events.jsonl"');
+  assert.equal(full.headers.get("cache-control"), "no-store");
+  assert.equal(full.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(await full.text(), huge);
+  assert.equal(page.partial, true);
+  assert.equal(events.filter(row => row.kind === "end").length, 1);
+  assert.equal((await inspection(url, { cursor: page.cursor })).page?.cursor, page.cursor);
+  await appendFile(join(archive, "events.jsonl"), partial.slice(split));
+  const completed = (await inspection(url, { cursor: page.cursor })).page!;
+  assert.deepEqual(completed.events, [{ kind: "end", id: "waiting", name: "write", error: false,
+    start: Buffer.byteLength(beginning), end: Buffer.byteLength(beginning + partial) }]);
+  assert.deepEqual((await inspection(url, { cursor: tail.cursor })).page?.events, completed.events);
+  assert.equal(completed.partial, false);
+  const raw = await artifact(url, "download", { file: "events.jsonl" });
+  assert.equal(await raw.text(), beginning + partial);
+
+  await rename(join(archive, "events.jsonl"), join(archive, "old.log"));
+  await writeFile(join(archive, "events.jsonl"), jsonLine(proseEvent("Replacement")));
+  const changed = await inspection(url, { cursor: completed.cursor });
+  assert.equal(changed.changed, true);
+  assert.equal(changed.page, undefined);
+  assert.equal((await artifact(url, "preview", spans)).status, 409);
+});
+
+test("inspection is confined to same-origin, independently linked, allowlisted artifacts in a validated run", async t => {
+  const { dir, origin, url } = await server(t);
+  const elsewhere = join(dir, "fixture-outside");
+  await writeFile(elsewhere, "not an archive artifact");
+  const parallel = "5beaba3f-8d18-4d6e-a404-bedd84f6a16b";
+  const foreign = "6beaba3f-8d18-4d6e-a404-bedd84f6a16b";
+  const otherId = "20260102T010101-bbbbbbbb";
+  const first = endTool("parallel", "delegate_parallel", { details: { delegateResult: [{ id: viewJob, logDir: elsewhere }, { id: parallel }] } });
+  const archive = await archivedPiRun(dir, viewRun, {}, jsonLines(first));
+  const job = join(archive, "delegates", viewJob);
+  await mkdir(job, { recursive: true });
+  await mkdir(join(archive, "delegates", parallel));
+  await symlink(job, join(archive, "delegates", foreign));
+  await writeFile(join(job, "job.json"), JSON.stringify({ id: viewJob, invocation: { name: "Fixture builder" }, logDir: elsewhere }));
+  await writeFile(join(job, viewChild), jsonLines(startTool("same-call", "read", { path: "new" }), endTool("same-call", "read", { value: "new child" })));
+  await writeFile(join(job, "child-1.log"), 'stderr from old child\n{partial\n' + jsonLines(startTool("same-call", "read", { path: "old" })) + 'torn');
+  await writeFile(join(job, "verify-123-0.log"), "test output from fixture\n");
+  await symlink(elsewhere, join(job, "prompt.md"));
+  await link(elsewhere, join(archive, "instructions.md"));
+  execFileSync("mkfifo", [join(archive, "stderr.log")]);
+  await writeFile(join(archive, "prompt.md"), "Archived parent task");
+  await writeFile(join(job, "arbitrary.log"), "not on the allowlist");
+  const other = await archivedPiRun(dir, otherId, {});
+  const foreignJob = join(other, "delegates", foreign);
+  await mkdir(foreignJob, { recursive: true });
+  await writeFile(join(foreignJob, viewChild), "another run\n");
+
+  assert.equal((await fetch(url + "/inspect")).status, 403);
+  for (const headers of [{ ...marker, Origin: "null" }, { ...marker, Origin: "https://other.example" }]) {
+    assert.equal((await fetch(url + "/inspect", { headers })).status, 403);
+  }
+  const navigation = { "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-User": "?1" };
+  assert.equal((await fetch(url + "/download?file=prompt.md", { headers: navigation })).status, 403);
+  assert.equal((await fetch(url + "/download?file=prompt.md")).status, 403);
+  const rawStatus = (options: Parameters<typeof get>[1]) => new Promise<number | undefined>((resolve, reject) => {
+    get(url, options, response => { response.resume(); resolve(response.statusCode); }).on("error", reject);
+  });
+  assert.equal(await rawStatus({ path: piRunApiPath + viewRun + "/preview?file=prompt.md", headers: { ...marker, Host: "foreign.example" } }), 403);
+  assert.equal(await rawStatus({ path: piRunApiPath + "extra/../" + viewRun + "/inspect", headers: marker }), 400);
+  const found = await inspection(url);
+  assert.deepEqual(found.delegates, [{ id: viewJob, name: "Fixture builder" }, { id: parallel }]);
+  assert.deepEqual((found.page!.events[0] as { jobs: string[] }).jobs, [viewJob, parallel]);
+  const current = await inspection(url, { job: viewJob });
+  assert.equal(current.page?.file, viewChild);
+  assert.ok(current.files.some(file => file.name === "child-1.log" && file.present));
+  const older = await inspection(url, { job: viewJob, log: "child-1.log" });
+  assert.equal(older.page?.file, "child-1.log");
+  assert.deepEqual(older.page?.events.map(row => row.kind), ["diagnostic", "diagnostic", "start"]);
+  assert.equal(older.page?.partial, true);
+  assert.equal(await (await artifact(url, "download", { job: viewJob, file: "verify-123-0.log" })).text(), "test output from fixture\n");
+  assert.equal(await (await artifact(url, "download", { file: "prompt.md" })).text(), "Archived parent task");
+  const unavailable: Record<string, string>[] = [{ file: "stderr.log" }, { file: "instructions.md" },
+    { file: "prompt.md", job: viewJob }, { file: viewChild, job: foreign }];
+  for (const query of unavailable) assert.equal((await artifact(url, "preview", query)).status, 404);
+  const notAllowed: Record<string, string>[] = [{ file: "../fixture-outside" }, { file: "arbitrary.log", job: viewJob },
+    { file: "job.json", job: "../" + foreign }, { file: "delegates/" + viewJob + "/job.json" }, { file: "prompt.md", offset: "-1" }];
+  for (const query of notAllowed) assert.equal((await artifact(url, "download", query)).status, 400);
+  await writeFile(join(archive, "result.json"), JSON.stringify({ taskId: 321, reconciled: true, outcome: { status: "completed", runId: otherId } }));
+  assert.equal((await artifact(url, "download", { job: viewJob, file: viewChild })).status, 404, "a different run's result is not admission");
+  assert.equal((await fetch(origin + piRunApiPath + otherId + "/inspect?job=" + viewJob, { headers: marker })).status, 404);
+});

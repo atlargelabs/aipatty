@@ -1,0 +1,245 @@
+import type { Stats } from "node:fs";
+import { readdir, type FileHandle } from "node:fs/promises";
+import { HttpError } from "./http.ts";
+import { absent, childDirectory, clip, object, openRunLog, parse, readAt, readLog, readRunArchive } from "./pi-run-view.ts";
+import { eventText } from "./pi-trace.ts";
+import type { PiDelegateRecord, PiEventPage, PiRecordedEvent, PiRecordedSpan, PiRunInspection } from "./protocol.ts";
+
+const parentFiles = ["events.jsonl", "prompt.md", "instructions.md", "result.json", "stderr.log"];
+const delegateFiles = ["prompt.md", "job.json", "pr-body.md"];
+const jobId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const childLog = /^child-\d{1,16}\.log$/;
+const diagnosticFile = /^(?:setup-\d{1,8}|verify-\d{1,16}-\d{1,8})\.log$/;
+const windowBytes = 256 * 1024;
+const maxRows = 60;
+const previewBytes = 32 * 1024;
+const jobBytes = 256 * 1024;
+const fileVersion = (stat: Stats) => [stat.dev, stat.ino, Math.floor(stat.birthtimeMs)].map(n => n.toString(16)).join("-");
+const versionPattern = /^[a-f0-9-]{1,64}$/;
+
+function artifactAllowed(name: string, job?: string) {
+  return job ? delegateFiles.includes(name) || childLog.test(name) || diagnosticFile.test(name) : parentFiles.includes(name);
+}
+
+function byteOffset(text: string) {
+  const n = Number(text);
+  if (!/^(?:0|[1-9]\d{0,15})$/.test(text) || !Number.isSafeInteger(n)) throw new HttpError(400, "Invalid log byte offset");
+  return n;
+}
+
+function parameters(action: InspectionAction, params: URLSearchParams) {
+  const names = action === "inspect" ? ["job", "log", "cursor", "tail"] : ["job", "file", "offset", "end", "version"];
+  for (const key of params.keys()) {
+    if (!names.includes(key) || params.getAll(key).length !== 1) throw new HttpError(400, "Invalid run inspection parameters");
+  }
+  const job = params.get("job") ?? undefined;
+  if (job !== undefined && !jobId.test(job)) throw new HttpError(400, "Invalid delegate ID");
+  const log = params.get("log") ?? undefined;
+  if (log !== undefined && (!job || !childLog.test(log))) throw new HttpError(400, "Invalid child log");
+  const name = params.get("file") ?? undefined;
+  if (action !== "inspect" && (!name || !artifactAllowed(name, job))) throw new HttpError(400, "Unknown run artifact");
+  const cursor = params.get("cursor"), tail = params.get("tail");
+  if (tail !== null && (tail !== "1" || cursor !== null)) throw new HttpError(400, "Invalid event tail request");
+  const stamp = cursor?.split(":");
+  if (stamp && (stamp.length !== 3 || !versionPattern.test(stamp[0]))) throw new HttpError(400, "Invalid event cursor");
+  const position = stamp ? byteOffset(stamp[1]) : 0;
+  const scan = stamp ? byteOffset(stamp[2]) : position;
+  if (scan < position || (scan !== position && scan - position < windowBytes)) throw new HttpError(400, "Invalid event cursor");
+  const version = params.get("version");
+  if (version !== null && !versionPattern.test(version)) throw new HttpError(400, "Invalid artifact version");
+  const offset = byteOffset(params.get("offset") ?? "0");
+  const endParam = params.get("end");
+  const end = endParam !== null ? byteOffset(endParam) : undefined;
+  return { job, log, name, stamp, position, scan, tail: tail === "1", version, offset, end };
+}
+
+async function delegateRecord(dir: string, id: string): Promise<PiDelegateRecord> {
+  const raw = parse((await readLog(dir, "job.json", jobBytes))?.text);
+  if (!raw || raw.id !== id) return { id };
+  const invocation = object(raw.invocation);
+  const finished = typeof raw.finishedAt === "string" ? Date.parse(raw.finishedAt) : NaN;
+  return {
+    id, name: clip(invocation?.name, 160)?.text, profile: clip(raw.profileName, 100)?.text,
+    task: clip(invocation?.task, 1600), summary: clip(raw.summary, 2300), execution: clip(raw.execution, 80)?.text,
+    parentId: typeof raw.parentId === "string" && jobId.test(raw.parentId) ? raw.parentId : undefined,
+    finishedAt: Number.isFinite(finished) ? finished : undefined,
+  };
+}
+
+async function listDelegates(parent: string | undefined) {
+  const delegates: PiDelegateRecord[] = [];
+  if (!parent) return delegates;
+  const dirs = await readdir(parent, { withFileTypes: true }).catch(absent) ?? [];
+  for (const item of dirs) {
+    if (!item.isDirectory() || !jobId.test(item.name)) continue;
+    const dir = await childDirectory(parent, item.name);
+    if (dir) delegates.push(await delegateRecord(dir, item.name));
+  }
+  return delegates.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+async function listFiles(dir: string | undefined, job?: string) {
+  const known = job ? delegateFiles : parentFiles;
+  const found = dir ? await readdir(dir, { withFileTypes: true }).catch(absent) ?? [] : [];
+  const names = new Set(found.filter(file => artifactAllowed(file.name, job)).map(file => file.name));
+  const allowed = [...new Set([...known, ...[...names].sort()])];
+  const files = [];
+  for (const name of allowed) {
+    const opened = names.has(name) && dir ? await openRunLog(dir, name) : undefined;
+    await opened?.file.close();
+    files.push({ name, present: !!opened });
+  }
+  return files;
+}
+
+function linkedJobs(name: string, details: Record<string, unknown> | undefined) {
+  const result = details?.delegateResult;
+  const list = name === "delegate" ? [result] : name === "delegate_parallel" && Array.isArray(result) ? result : [];
+  return [...new Set(list.flatMap(row => {
+    const id = object(row)?.id;
+    return typeof id === "string" && jobId.test(id) ? [id] : [];
+  }))];
+}
+
+function projection(bytes: Buffer, span: PiRecordedSpan): PiRecordedEvent | undefined {
+  const text = bytes.toString("utf8");
+  if (!text.trim()) return undefined;
+  const event = parse(text);
+  if (!event) return { ...span, kind: "diagnostic", label: "Unstructured or unreadable log line" };
+  const message = object(event.message);
+  if (event.type === "message_end" && message?.role === "assistant") {
+    const output = clip(eventText(message.content), 1800);
+    if (output) return { ...span, kind: "text", output };
+  }
+  const kind = event.type === "tool_execution_start" ? "start" : event.type === "tool_execution_end" ? "end"
+    : event.type === "message_end" && message?.role === "toolResult" ? "tool-result" : undefined;
+  if (!kind) return undefined; // updates, duplicates of whole turns, and unknown types remain in the raw log
+  const tool = kind === "tool-result" ? message! : event;
+  const fullName = typeof tool.toolName === "string" ? tool.toolName : undefined;
+  const name = fullName?.slice(0, 160) ?? "Unknown tool";
+  const id = fullName === name && typeof tool.toolCallId === "string" && tool.toolCallId.length <= 1024 ? tool.toolCallId : undefined;
+  const error = typeof tool.isError === "boolean" ? tool.isError : undefined;
+  const jobs = linkedJobs(name, object((kind === "tool-result" ? tool : object(event.result))?.details));
+  return { ...span, kind, name, id, error, jobs: jobs.length ? jobs : undefined };
+}
+
+// Pi emits these three header fields before the arguments/result. Only use identity when we see that
+// exact JSON prefix; other large records still get a byte-exact link, not a guessed type or association.
+function largeProjection(bytes: Buffer, span: PiRecordedSpan): PiRecordedEvent {
+  const string = '"(?:[^"\\\\\x00-\x1f]|\\\\.)*"';
+  const header = new RegExp(`^\\s*\\{\\s*"type"\\s*:\\s*"tool_execution_(start|end)"\\s*,\\s*"toolCallId"\\s*:\\s*(${string})\\s*,\\s*"toolName"\\s*:\\s*(${string})\\s*,`);
+  const match = header.exec(bytes.toString("utf8", 0, Math.min(bytes.length, 4096)));
+  if (match) {
+    try {
+      const id = JSON.parse(match[2]) as string;
+      const name = JSON.parse(match[3]) as string;
+      return { ...span, kind: match[1] === "start" ? "start" : "end", id: id.length <= 1024 && name.length <= 160 ? id : undefined, name: name.slice(0, 160) };
+    } catch { /* a malformed header isn't identity */ }
+  }
+  return { ...span, kind: "diagnostic", label: "Large recorded event" };
+}
+
+/** A live entry point (or Jump to latest) needs no walk over older records. Keep only complete rows. */
+async function eventTail(file: FileHandle, name: string, version: string, size: number): Promise<PiEventPage> {
+  const base = Math.max(0, size - windowBytes);
+  const bytes = await readAt(file, base, size - base);
+  let from = 0, earlier = base > 0;
+  if (base && (await readAt(file, base - 1, 1))[0] !== 10) {
+    const lf = bytes.indexOf(10);
+    // No boundary in the tail window yet. Don't commit a cursor inside an unfinished large record.
+    if (lf < 0) return { file: name, version, events: [], cursor: "", more: false, partial: true, earlier };
+    from = lf + 1;
+  }
+  const events: PiRecordedEvent[] = [];
+  for (let lf = bytes.indexOf(10, from); lf >= 0; lf = bytes.indexOf(10, from)) {
+    const event = projection(bytes.subarray(from, lf), { start: base + from, end: base + lf + 1 });
+    if (event) {
+      if (events.length === maxRows) {
+        events.shift();
+        earlier = true;
+      }
+      events.push(event);
+    }
+    from = lf + 1;
+  }
+  const position = base + from;
+  return { file: name, version, events, cursor: `${version}:${position}:${position}`, more: false, partial: position < size, earlier };
+}
+
+async function eventPage(dir: string, name: string, query: ReturnType<typeof parameters>): Promise<PiEventPage | undefined> {
+  const opened = await openRunLog(dir, name);
+  if (!opened) return undefined;
+  const { file, stat } = opened;
+  try {
+    const version = fileVersion(stat);
+    if (query.tail) return await eventTail(file, name, version, stat.size);
+    let { position, scan } = query;
+    if ((query.stamp && query.stamp[0] !== version) || scan > stat.size) return undefined;
+    if (position && (await readAt(file, position - 1, 1))[0] !== 10) throw new HttpError(400, "Cursor is not on a record boundary");
+    const bytes = await readAt(file, scan, Math.min(windowBytes, stat.size - scan));
+    if (bytes.length < Math.min(windowBytes, stat.size - scan)) return undefined;
+    const events: PiRecordedEvent[] = [];
+    let from = 0;
+    while (from < bytes.length && events.length < maxRows) {
+      const lf = bytes.indexOf(10, from);
+      if (lf < 0) break;
+      const span = { start: position, end: scan + lf + 1 };
+      const event = position < scan
+        ? largeProjection(await readAt(file, position, 4096), span)
+        : projection(bytes.subarray(from, lf), span);
+      if (event) events.push(event);
+      from = lf + 1;
+      position = span.end;
+    }
+    const readEnd = scan + bytes.length;
+    const rowLimit = events.length === maxRows;
+    // If a whole window is inside one line, continue looking for its LF on the next request. The
+    // committed position is still the start of that record, even when the writer is currently idle.
+    const partial = !rowLimit && readEnd === stat.size && position < readEnd;
+    scan = !from && (position < scan || bytes.length === windowBytes) ? readEnd : position;
+    return { file: name, version, events, cursor: `${version}:${position}:${scan}`, more: !partial && position < stat.size, partial };
+  } finally {
+    await file.close();
+  }
+}
+
+export type InspectionAction = "inspect" | "preview" | "download";
+
+export function runInspector(dataDir: string, repo: string, activeSince: (id: string) => number | undefined) {
+  return async (runId: string, action: InspectionAction, params: URLSearchParams) => {
+    const query = parameters(action, params);
+    const archive = await readRunArchive(dataDir, repo, runId, () => activeSince(runId));
+    if (!archive) throw new HttpError(404, "Pi run archive unavailable (not found, removed, or missing its result record)");
+    const { dir: runDir, snapshot } = archive;
+    const delegatesDir = runDir && await childDirectory(runDir, "delegates");
+    const dir = query.job ? delegatesDir && await childDirectory(delegatesDir, query.job) : runDir;
+    if (query.job && !dir) throw new HttpError(404, "Delegate directory not recorded or removed from this run");
+    if (action === "inspect") {
+      const files = await listFiles(dir, query.job);
+      const logs = files.filter(file => file.present && childLog.test(file.name)).map(file => file.name)
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const log = query.job ? query.log ?? logs.at(-1) : "events.jsonl";
+      const page = dir && log ? await eventPage(dir, log, query) : undefined;
+      const delegates = await listDelegates(delegatesDir);
+      const inspection: PiRunInspection = {
+        ...snapshot, files, page, changed: !!query.stamp && !page, delegates,
+        delegate: query.job ? delegates.find(job => job.id === query.job) ?? { id: query.job } : undefined,
+      };
+      return { inspection };
+    }
+    const opened = dir && query.name && await openRunLog(dir, query.name);
+    if (!opened) throw new HttpError(404, "Artifact not recorded or removed");
+    const { file, stat } = opened;
+    const version = fileVersion(stat);
+    try {
+      const end = query.end ?? stat.size;
+      if (query.version !== null && query.version !== version) throw new HttpError(409, "Artifact was replaced; reopen the log");
+      if (end > stat.size || query.offset > end) throw new HttpError(416, "Recorded bytes no longer available");
+      const size = action === "preview" ? Math.min(previewBytes, end - query.offset) : end - query.offset;
+      return { artifact: { file, name: query.name!, start: query.offset, size, end, version } };
+    } catch (error) {
+      await file.close();
+      throw error;
+    }
+  };
+}
