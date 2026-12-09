@@ -189,7 +189,8 @@ test("Accounts grouped parser rejects contextual denomination codes and unexpect
     "All transactions in USDT unless otherwise noted", "All transactions in usdt unless otherwise noted",
     "Transactions in usdt", "Current Account - USDT", "Current Account - usdt unless otherwise noted",
     "Transactions in zqx", "Basic Current Account — qvzx", "Payments (in cad)", "Debits in [rub]",
-    "Peso Savings Account", "Dirham Current Account", "Peso Checking Account — Overview",
+    "Peso Savings Account", "Dirham Current Account", "Peso Checking Account — Overview", "Peso Business Account",
+    "Rub Business Account", "Cad only",
     "Cad Savings Account — Domestic", "Transactions in bitcoin",
     "All transactions in\n    btc unless otherwise noted",
     "All transactions in\nusd unless otherwise noted", "All transactions in\n\n    usd unless otherwise noted",
@@ -218,6 +219,10 @@ test("Accounts recognizes reconciled grouped PDFs with a structured envelope", i
     const withOrdinaryProse = printed.replace("Use them to find what was paid in and paid out.", "You can find payments in the app.");
     assert.notEqual(withOrdinaryProse, printed);
     assert.deepEqual(parseGroupedStatement(withOrdinaryProse, "GBP"), reference);
+    const town = "Exampleton ZY1 9ZZ";
+    const withShortTown = printed.replace(town, "Cobb ZY1 9ZZ".padEnd(town.length));
+    assert.notEqual(withShortTown, printed);
+    assert.deepEqual(parseGroupedStatement(withShortTown, "GBP"), reference);
   }
 });
 

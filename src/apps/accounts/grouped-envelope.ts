@@ -100,7 +100,9 @@ const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
 const unitQualifier = new RegExp(`\\b(?:(?:account|statement)(?: +(?:details|summary))?|${amountLabels}|${paymentLabels}) *([\\[(])([^\\])]*)([\\])]|$)`, "giu");
 const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
 const accountTitle = "(?:(?:current|savings|checking) +)?(?:account|statement)";
-const namedForeignTitle = new RegExp(`\\b${unitName} +${accountTitle}\\b`, "iu");
+// A known denomination can precede product wording without relying on the product's name.
+const namedForeignTitle = new RegExp(`\\b(?:${unitName}|${[...currencyCodes].join("|")}) +` +
+  `(?:[\\p{L}][\\p{L}'’&-]* +){0,5}(?:account|statement)\\b(?: +details)?(?:$| *[:(–—-])`, "iu");
 const titlePrefixCode = new RegExp(`\\b(${codeToken}) +${accountTitle}\\b(?: +details)?`, "giu");
 const titleSuffixUnit = new RegExp(`\\b${accountTitle}(?: +details)? *[:=–—−-] *(${sterling}|${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "giu");
 function validTitleCode(code: string, endsTitle: boolean) {
@@ -110,7 +112,7 @@ function validTitleCode(code: string, endsTitle: boolean) {
   return !codeLike || sterlingUnit.test(code);
 }
 const bareCurrencyCode = new RegExp(`\\b${codeToken}\\b`, "giu");
-const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
+const standaloneCurrencyCode = /^([A-Z]{3})(?: +(?:only|unless\b.*))?[.,;]?$/giu;
 // Brochure prose can mention payment columns, but not reproduce their captions or numeric rows.
 const tableCaption = /^(?:Date|Payment type and details|Paid in|Paid out|Balance|Balance (?:brought|carried) forward|Opening Balance|Closing Balance|Payments In|Payments Out)$/iu;
 const tableCue = /\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b/iu;
@@ -164,7 +166,10 @@ function ambiguousRegions(rows: Cell[][]) {
           /(?:\b(?:in|as)|[:=])$/iu.test(slot) && currencyCue(slot);
       });
     })) return true;
-    previous = fields;
+    // A right-aligned value completes its summary caption on this physical line.
+    // Don't join that caption to the next line (which may start in another column).
+    previous = fields.filter((field, i) => !fields[i + 1] || !summaryLabel.test(field.text) ||
+      !summaryLine.test(`${field.text} ${fields[i + 1].text}`));
   }
   return false;
 }
