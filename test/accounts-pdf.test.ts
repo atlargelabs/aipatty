@@ -323,6 +323,29 @@ test("Accounts extracts all 160 grouped PDF transactions locally and previews th
   assert.equal(faux.state.callCount, 0);
 });
 
+test("Accounts imports all transactions in HSBC_Example_Statement.pdf without a model", integration, async t => {
+  const [pdf, expectedCsv] = await Promise.all([
+    readFile(new URL("./fixtures/HSBC_Example_Statement.pdf", import.meta.url)),
+    readFile(new URL("./fixtures/HSBC_Example_Statement.csv", import.meta.url), "utf8"),
+  ]);
+  // The companion CSV was checked against the PDF independently of the app's extractor.
+  const expected = parseCsv(expectedCsv, "GBP");
+  assert.equal(expected.invalid, 0);
+  assert.equal(expected.rows.length, 160);
+  const fields = (rows: StatementRow[]) => rows.map(({ datetime, paymentType, details, amountIn, amountOut }) =>
+    ({ datetime, paymentType, details, amountIn, amountOut }));
+  const expectedFields = fields(expected.rows).map(row => ({ ...row, details: row.details.replaceAll(" / ", "\n") }));
+
+  const { faux, disclose, extract, ledger } = await open(t);
+  const { consent } = await disclose();
+  const response = await extract(pdf, { consent });
+  assert.equal(faux.state.callCount, 0, "the example PDF should be handled by the local parser");
+  const extracted = await responseStatus(response, 200);
+  assert.deepEqual(fields(extracted.rows), expectedFields);
+  assert.deepEqual(fields(parseCsv(extracted.csv, "GBP").rows), expectedFields);
+  assert.deepEqual(await ledger(), []);
+});
+
 test("Accounts refuses uncertain grouped layouts locally and only calls the consented fallback once", integration, async t => {
   const { faux, disclose, extract, ledger } = await open(t);
   const { consent } = await disclose();
