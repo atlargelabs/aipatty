@@ -140,9 +140,9 @@ Return only one JSON object, no Markdown: {"status":"complete","currency":"${cod
 Each row must contain exactly five strings in that order. Use ISO calendar dates; infer a year or date/decimal convention only when the statement makes it clear. Keep type and details as printed (empty type only if absent); keep wrapped details, quotes and punctuation with their own transaction. Preserve statement order and duplicate transactions.
 The operator selected ${code}. Use it for unlabeled transaction amounts; if printed currency contradicts that selection or indicates mixed currencies, report incomplete. Never convert currencies. Use plain nonnegative decimal strings with a decimal dot, no signs, symbols or grouping, and at most ${currencies[code]} fractional digits. Exactly one side is positive and the unused side is "0". Map a single signed amount or credit/debit notation to the right direction only if the layout and sign convention are clear.
 Follow each page's own column positions and map amounts by the column, not the payment type. If the statement groups transactions by date, a blank date inherits the group's last printed transaction date, including on a continuation page when the group continues. Opening, closing, brought-forward and carried-forward balance dates are not new transaction dates. A transaction's amount may be printed on a later line of its description; join its lines before deciding an amount is missing. These are possible layouts, not rules for all banks. Ignore informational pages that contain no transactions.
-A balance column is optional and may be blank. Never infer an amount from a balance. Never emit balances, opening/closing balances, subtotals, headers, footers or other non-transactions.
+A balance column is optional and may be blank. Never infer an amount from a balance. Never emit balances, opening/closing balances, subtotals, headers, footers or other non-transactions. Leave out an entry printed with a zero amount, such as a 0.00 fee line: it moves no money and is not a reason to report incomplete.
 If the statement prints opening and closing balances or totals paid in and out, check your rows against them before answering and re-read the pages if they do not agree.
-Return exactly {"status":"incomplete"} instead of partial rows if any transaction cannot be read confidently, any layout, date, currency or direction is unclear, any transaction is missing an amount or moves zero money, there are no transactions, there are more than ${maxRows} rows, or you cannot fit all rows in the response.`;
+Return exactly {"status":"incomplete"} instead of partial rows if any transaction cannot be read confidently, any layout, date, currency or direction is unclear, any transaction is missing an amount, there are no transactions, there are more than ${maxRows} rows, or you cannot fit all rows in the response.`;
 }
 
 function validateReply(reply: AssistantMessage, code: Currency) {
@@ -162,13 +162,16 @@ function validateReply(reply: AssistantMessage, code: Currency) {
   for (const row of result.rows) {
     if (!Array.isArray(row) || row.length !== 5 || !row.every(value => typeof value === "string") || !validDay(row[0]) ||
         !row.slice(3).every(value => /^\d+(?:\.\d+)?$/u.test(value))) throw invalid();
+    // A statement can print 0.00 entries (a waived fee, say). The ledger holds only rows that move money, so skip them.
+    if (row.slice(3).every(value => /^[0.]+$/u.test(value))) continue;
     lines.push(row.map(value => '"' + value.replaceAll('"', '""') + '"').join(","));
   }
+  if (lines.length === 1) throw invalid();
   const csv = lines.join("\n");
   let parsed;
   try { parsed = parseCsv(csv, code); }
   catch { throw invalid(); }
-  if (parsed.invalid || parsed.rows.length !== result.rows.length) throw invalid();
+  if (parsed.invalid || parsed.rows.length !== lines.length - 1) throw invalid();
   return { csv, rows: parsed.rows };
 }
 
