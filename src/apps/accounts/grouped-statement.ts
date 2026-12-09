@@ -115,7 +115,22 @@ const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text)
   !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
   !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, titleCurrencyCode);
 
-type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string] };
+type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string]; identifiers: Map<string, string> };
+function matchIdentifier(summary: Summary, label: string, value: string) {
+  const key = label.toLowerCase().replaceAll(" ", "");
+  if (!identifierValues[key].test(value)) return false;
+  if (key === "contacttel" || key === "textphone") return true;
+  const normalized = value.replace(/[ -]/gu, "").toUpperCase();
+  // A GB IBAN includes the sort code and account number, even when only one page lists them separately.
+  const fields = key === "iban" ? [[key, normalized], ["sortcode", normalized.slice(8, 14)], ["accountnumber", normalized.slice(14)]] :
+    [[key, normalized]];
+  for (const [field, value] of fields) {
+    const previous = summary.identifiers.get(field);
+    if (previous !== undefined && previous !== value) return false;
+    summary.identifiers.set(field, value);
+  }
+  return true;
+}
 type TextColumns = { date: number; type: number; details: number };
 const near = (start: number, column: number) => Math.abs(start - column) <= 1;
 function textColumns(lines: string[], grid: Layout): TextColumns | undefined {
@@ -152,7 +167,7 @@ function preamble(lines: string[], summary: Summary, isPageLabel: (text: string)
     const asOf = printedDate.exec(text.replace(/^Statement date:? +/iu, ""));
     if (/^Statement date:? +/iu.test(text)) return !!asOf && !!dayOf(asOf[1], asOf[2]);
     const id = identifier.exec(text);
-    if (id) return identifierValues[id[1].toLowerCase().replaceAll(" ", "")].test(id[2]);
+    if (id) return matchIdentifier(summary, id[1], id[2]);
     return sterlingNote.test(text) || isPageLabel(text);
   }
   for (const line of lines) {
@@ -191,7 +206,7 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
   const pages = text.split("\f");
   if (pages.pop() !== "" || !pages.length) return;
   const rows: GroupedRow[] = [];
-  const summary: Summary = {};
+  const summary: Summary = { identifiers: new Map() };
   let info = false, carried = false, expectsTable = false;
   let initial: bigint | undefined, running: bigint | undefined;
   let paidIn = 0n, paidOut = 0n;
@@ -271,7 +286,12 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
       }
       if (!opened || row.out && row.incoming || hasForeignCode(row.body, markedCurrencyCode)) return;
       const [first, second] = row.parts;
-      if (first && near(first.start, columns.type)) {
+      const startsTransaction = first && near(first.start, columns.type);
+      // Don't absorb an extra denomination field into the narrative. The first description
+      // cell can contain a currency-related merchant name; the detached cells are ambiguous.
+      if (row.parts.slice(startsTransaction ? 2 : 1).some(part => currencyCue(part.text) ||
+          namedCurrency.test(part.text) || hasForeignCode(part.text, /\b[A-Z]{3}\b/giu))) return;
+      if (startsTransaction) {
         if (!second || !near(second.start, columns.details) || first.text.length > 8 ||
             !finish() || !day && !row.day) return;
         if (row.day && day && row.day < day) return;

@@ -226,8 +226,8 @@ test("Accounts refuses uncertain grouped layouts locally and only calls the cons
   const fallback = [splitRows[0]];
   const damages: Damage[] = ["opening", "closing", "checkpoint", "amount column", "amountless type", "orphan", "preamble orphan",
     "preamble orphan from previous page", "info row", "info continuation", "no heading", "currency code", "currency name",
-    "amount currency", "amount label", "plural currency", "detached currency", "detached currency name", "currency beside identifier",
-    "info currency", "date", "summary", "page number", "slash page label", "split page label", "truncated footer",
+    "amount currency", "amount label", "plural currency", "detached currency", "detached currency name", "detached currency label",
+    "currency beside identifier", "info currency", "account number", "date", "summary", "page number", "slash page label", "split page label", "truncated footer",
     "truncated carry"];
   for (const [i, damage] of damages.entries()) {
     const pdf = groupedPdf(damage);

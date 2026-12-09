@@ -44,9 +44,9 @@ it expects separate paid-out, paid-in and balance columns, distinct payment type
 rows on each table page. If the last table ends in a carried balance instead of an explicit closing balance, local
 extraction also requires the printed statement closing balance and both payment totals to reconcile. Dates must print
 a year when starting a group (`d MMM yy` assumes 2000–2099, or use `d MMM yyyy`).
-Unclear denomination or footer text that could be part of the table rules out local extraction. A reconciled local result
-must pass the normal CSV validator and transaction limit; if not, the import stops. No rows from an uncertain local parse
-are used.
+Unclear denomination, conflicting printed account identifiers or footer text that could be part of the table rules out
+local extraction. A reconciled local result must pass the normal CSV validator and transaction limit; if not, the import
+stops. No rows from an uncertain local parse are used.
 
 For unrecognized or unreconciled tables, the disclosed model gets one standalone request for that PDF: only the
 extracted text (which can include private information), selected currency and extraction instructions, not the file.
