@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFile, link, mkdir, rename, symlink, writeFile } from "node:fs/promises";
+import { appendFile, link, mkdir, rename, symlink, utimes, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -101,6 +101,16 @@ test("inspection pages old activity and complete oversized records without advan
   assert.equal(completed.partial, false);
   const raw = await artifact(url, "download", { file: "events.jsonl" });
   assert.equal(await raw.text(), beginning + partial);
+
+  const name = join(archive, "prompt.md");
+  await writeFile(name, "a".repeat(40_000));
+  const preRewrite = await artifact(url, "preview", { file: "prompt.md" });
+  const preRewriteVersion = preRewrite.headers.get("x-aipatty-artifact-version")!;
+  assert.equal((await preRewrite.text()).length, 32 * 1024);
+  await writeFile(name, "b".repeat(40_000));
+  await utimes(name, new Date(2026, 0, 1), new Date(2026, 0, 1));
+  const rewritten = await artifact(url, "preview", { file: "prompt.md", offset: "32768", version: preRewriteVersion });
+  assert.equal(rewritten.status, 409, "a continuation can rewrite the same prompt inode in place");
 
   await rename(join(archive, "events.jsonl"), join(archive, "old.log"));
   await writeFile(join(archive, "events.jsonl"), jsonLine(proseEvent("Replacement")));

@@ -157,8 +157,9 @@ can have its own tools' results rendered as Markdown, as Gym does.
 Use **Open Pi run** on a `pi` call's result, or on its dashed card while it runs, to inspect that run beside the
 conversation. On a narrow screen it uses the full screen; Close or Esc goes back to the same place in chat. Inherited calls open the original run.
 The **Timeline** shows assistant text, outcome, and folded groups of tool calls. Open a call to read its recorded
-arguments and result. A pending result has not arrived while that log is still active; a missing result cannot be
-reconstructed. Confirmed PR and issue links, the PR head, and the reviewed SHA are from **the time of the run**, not
+arguments and result. The pane distinguishes a pending result, a result not loaded yet, and a result that was not
+recorded. A child log can have no result yet without a recorded status for its attempt. Confirmed PR and issue links,
+the PR head, and the reviewed SHA are from **the time of the run**, not
 current GitHub state. **Files & raw** exposes available prompts, instructions, result and usage records, stderr, and
 raw logs, including events the Timeline does not interpret. Open a file to preview it in pages or download its
 recorded bytes. Output never archived, such as a workspace spill, is not recovered, and a torn final line is only

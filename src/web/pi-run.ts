@@ -84,6 +84,7 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
   const next = button(controls, "Load next page", () => void read());
   next.hidden = true;
   const restart = button(controls, "Start of preview", () => {
+    if (loading) return;
     offset = start;
     if (!record) version = undefined;
     decoder = new TextDecoder();
@@ -93,6 +94,7 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
   async function read() {
     if (loading || ctx.signal.aborted) return;
     loading = true;
+    next.ariaDisabled = restart.ariaDisabled = "true";
     text(hint, "Loading recorded bytes…");
     try {
       const response = await request(path(ctx.runId, "preview", { ...base, offset, version }), ctx.signal);
@@ -112,7 +114,7 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
       text(hint, offset > start || more ? `Recorded bytes ${offset - start + 1}–${after - start} of ${end - start}` : "");
       text(pre, output || (bytes.byteLength ? "" : "Empty file."));
       pre.hidden = false;
-      restart.hidden = offset === start && !more;
+      restart.hidden = !!record && offset === start && !more;
       next.hidden = !more;
       if (!more && document.activeElement === next) pre.focus({ preventScroll: true });
       offset = after;
@@ -124,6 +126,7 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
       }
     } finally {
       loading = false;
+      next.ariaDisabled = restart.ariaDisabled = "false";
     }
   }
   return () => { if (!loaded) void read(); };
@@ -146,6 +149,15 @@ interface ToolRow {
   linked: Set<string>;
 }
 
+const unmatched = {
+  pending: ["Pending result", "The run is active and no result has been recorded for this call yet."],
+  unknown: ["No result yet", "No result has been seen. The parent is active; this attempt’s status is not recorded."],
+  more: ["Result not loaded", "More records are available. Load the next event page to continue."],
+  missing: ["Result not recorded", "No matching complete result was recorded in this log."],
+  changed: ["Log unavailable", "This log was replaced or removed. Reopen the inspector to read the current archive."],
+} as const;
+type Unmatched = keyof typeof unmatched;
+
 class Timeline {
   readonly node: HTMLElement;
   private readonly log: HTMLElement;
@@ -153,11 +165,10 @@ class Timeline {
   private readonly pending = new Set<ToolRow>();
   private readonly delegateRows = new Set<ToolRow>();
   private group?: { rows: HTMLElement; count: HTMLElement; size: number };
-  private active = false;
+  private unmatched: Unmatched = "missing";
   cursor?: string;
   more = false;
   earlier = false;
-  changed = false;
 
   readonly file: string;
   readonly mode: LogMode;
@@ -193,11 +204,9 @@ class Timeline {
   }
 
   private status(row: ToolRow) {
-    text(row.status, row.end ? row.end.error === true ? "Error" : row.end.error === false ? "Finished" : "Result recorded"
-      : this.active && !this.changed ? "Pending result" : "Result not recorded");
-    if (!row.end) text(row.result.firstElementChild as HTMLElement, this.active && !this.changed
-      ? "The run is active and no result has been recorded for this call yet."
-      : "No matching result was recorded in this log.");
+    const [label, detail] = unmatched[this.unmatched];
+    text(row.status, row.end ? row.end.error === true ? "Error" : row.end.error === false ? "Finished" : "Result recorded" : label);
+    if (!row.end) text(row.result.firstElementChild as HTMLElement, detail);
   }
 
   private bind(row: ToolRow, event: Tool, version: string, argument: boolean) {
@@ -211,15 +220,15 @@ class Timeline {
     if (row.node.open) load();
   }
 
-  apply(page: PiEventPage | undefined, active: boolean, changed: boolean, jobs: ReadonlyMap<string, PiDelegateRecord>) {
-    const statusChanged = this.active !== active || this.changed !== changed;
-    this.active = active;
-    this.changed = changed;
-    if (statusChanged) for (const row of this.pending) this.status(row);
+  apply(page: PiEventPage | undefined, state: Unmatched, jobs: ReadonlyMap<string, PiDelegateRecord>) {
+    if (state !== this.unmatched) {
+      this.unmatched = state;
+      for (const row of this.pending) this.status(row);
+    }
+    this.more = page?.more ?? false;
     if (page?.earlier) this.earlier = true;
     if (page && page.cursor !== this.cursor) {
       this.cursor = page.cursor;
-      this.more = page.more;
       for (const event of page.events) {
         if (event.kind === "text" || event.kind === "diagnostic") {
           this.group = undefined;
@@ -289,6 +298,7 @@ interface Scope {
   logMessage: HTMLElement;
   browseStart: HTMLButtonElement;
   loadMore: HTMLButtonElement;
+  topOnDraw?: boolean;
   loaded: boolean;
 }
 
@@ -372,11 +382,12 @@ export function createRunInspector(options: Options) {
     hide(jump, hidden);
   }
 
-  function keepPlace(change: () => void) {
+  function keepPlace(change: () => void, goToTop = false) {
     const follow = current?.scope.section === "timeline" && atBottom() && !reading();
     // Let scroll anchoring keep a reader's position through insertions above the viewport. Don't replace old rows.
     change();
-    if (follow) view.scrollTop = view.scrollHeight;
+    if (goToTop) view.scrollTop = 0;
+    else if (follow) view.scrollTop = view.scrollHeight;
     syncJump();
   }
 
@@ -430,6 +441,7 @@ export function createRunInspector(options: Options) {
       if (file) {
         stopRequest(o);
         selectLog(o, scope, file);
+        scope.topOnDraw = scope.mode === "chronological" && !scope.stream?.cursor;
         view.scrollTop = 0;
         void poll(o);
       }
@@ -466,6 +478,7 @@ export function createRunInspector(options: Options) {
     }
     scope.mode = mode;
     if (file) selectLog(o, scope, file);
+    scope.topOnDraw = mode === "chronological" && !scope.stream?.cursor;
     view.focus({ preventScroll: true });
     view.scrollTop = mode === "latest" ? view.scrollHeight : 0;
     void poll(o);
@@ -556,8 +569,9 @@ export function createRunInspector(options: Options) {
     const currentFile = scope.stream?.file;
     const currentChildIsFinished = scope.job && snapshot.delegate?.finishedAt !== undefined && currentFile
       && snapshot.delegate.finishedAt >= Number(currentFile.slice(6, -4));
-    const canBePending = o.active && (!scope.job || (currentFile === latest && !currentChildIsFinished));
-    scope.stream?.apply(page, canBePending, !!snapshot.changed, o.jobs);
+    const state = snapshot.changed ? "changed" : page?.more ? "more" : !o.active ? "missing" : !scope.job ? "pending"
+      : currentFile === latest && !currentChildIsFinished ? "unknown" : "missing";
+    scope.stream?.apply(page, state, o.jobs);
     if (!page?.more && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
     hide(scope.loadMore, !page?.more);
     hide(scope.browseStart, !scope.stream?.earlier);
@@ -594,16 +608,18 @@ export function createRunInspector(options: Options) {
       const ms = snapshot.durationMs ?? o.run.durationMs;
       status(snapshot.runId + " · " + snapshot.status.replaceAll("_", " "),
         ms === undefined ? "" : " · " + Math.floor(ms / 60_000) + "m " + Math.floor(ms / 1000) % 60 + "s");
-      keepPlace(() => draw(o, scope, snapshot));
+      const liveFollow = scope.mode === "latest" && scope.section === "timeline" && atBottom() && !reading();
+      keepPlace(() => draw(o, scope, snapshot), scope.topOnDraw === true && scope.section === "timeline" && view.scrollTop === 0);
+      scope.topOnDraw = false;
       const latest = scope.job ? childFiles(snapshot.files).at(-1) : undefined;
       if (scope.followNewest && latest && latest !== scope.stream?.file && scope.section === "timeline" && atBottom() && !reading()) {
         selectLog(o, scope, latest);
         drain = true;
       } else {
         // A final write can span another page. A live reader should reach it without clicking after settlement.
-        o.draining = (follow || o.draining === true) && !o.active && snapshot.page?.more === true;
+        o.draining = liveFollow && (follow || o.draining === true) && !o.active && snapshot.page?.more === true;
         drain = o.draining;
-        if (o.active && scope.mode === "latest" && snapshot.page?.more) delay = 100;
+        if (o.active && liveFollow && snapshot.page?.more) delay = 100;
       }
     } catch (error) {
       if (!valid()) return;

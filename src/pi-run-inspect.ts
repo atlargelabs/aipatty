@@ -15,7 +15,13 @@ const maxRows = 60;
 const previewBytes = 32 * 1024;
 const jobBytes = 256 * 1024;
 const fileVersion = (stat: Stats) => [stat.dev, stat.ino, Math.floor(stat.birthtimeMs)].map(n => n.toString(16)).join("-");
-const versionPattern = /^[a-f0-9-]{1,64}$/;
+const versionPattern = /^[a-f0-9-]{1,112}$/;
+// Event spans must survive appends. Other artifacts can be rewritten in the same inode on a continuation.
+function artifactVersion(name: string, stat: Stats) {
+  const version = fileVersion(stat);
+  return name === "events.jsonl" || childLog.test(name) ? version
+    : [version, ...[stat.size, Math.round(stat.mtimeMs * 1000), Math.round(stat.ctimeMs * 1000)].map(n => n.toString(16))].join("-");
+}
 
 function artifactAllowed(name: string, job?: string) {
   return job ? delegateFiles.includes(name) || childLog.test(name) || diagnosticFile.test(name) : parentFiles.includes(name);
@@ -227,16 +233,17 @@ export function runInspector(dataDir: string, repo: string, activeSince: (id: st
       };
       return { inspection };
     }
-    const opened = dir && query.name && await openRunLog(dir, query.name);
+    const name = query.name!;
+    const opened = dir && await openRunLog(dir, name);
     if (!opened) throw new HttpError(404, "Artifact not recorded or removed");
     const { file, stat } = opened;
-    const version = fileVersion(stat);
+    const version = artifactVersion(name, stat);
     try {
       const end = query.end ?? stat.size;
-      if (query.version !== null && query.version !== version) throw new HttpError(409, "Artifact was replaced; reopen the log");
+      if (query.version !== null && query.version !== version) throw new HttpError(409, "Artifact changed. Start the preview again.");
       if (end > stat.size || query.offset > end) throw new HttpError(416, "Recorded bytes no longer available");
       const size = action === "preview" ? Math.min(previewBytes, end - query.offset) : end - query.offset;
-      return { artifact: { file, name: query.name!, start: query.offset, size, end, version } };
+      return { artifact: { file, name, start: query.offset, size, end, version } };
     } catch (error) {
       await file.close();
       throw error;

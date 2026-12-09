@@ -254,7 +254,7 @@ async function handleHttp(
     res.setHeader("Cache-Control", "no-store");
     requireMethod(req, res, "GET");
     const site = req.headers["sec-fetch-site"];
-    if (site !== undefined && site !== "same-origin") throw new HttpError(403, "Run inspection is same-origin only");
+    if (site === "cross-site" || site === "same-site") throw new HttpError(403, "Run inspection is same-origin only");
     const [id, action, extra] = pathname.slice(piRunApiPath.length).split("/");
     if (rawPath !== pathname || !piRunId.test(id) || extra !== undefined) throw new HttpError(400, "Invalid Pi run path");
     if (action === undefined && req.url === pathname) {
@@ -264,6 +264,7 @@ async function handleHttp(
       return;
     }
     if (action !== "inspect" && action !== "preview" && action !== "download") throw new HttpError(400, "Unknown run inspection route");
+    if (site !== undefined && site !== "same-origin") throw new HttpError(403, "Run inspection is same-origin only");
     const marker = req.headersDistinct[piRunInspectionHeader];
     // A native download streams to disk without a giant Blob in the browser. Only a user-activated
     // navigation from this origin (not opaque-origin Pages, a cross-site link, or a direct URL) can do this.

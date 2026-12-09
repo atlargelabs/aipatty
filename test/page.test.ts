@@ -1035,7 +1035,9 @@ test("Pi calls open the exact archive across pages and forks, without rebuilding
   const duplicate = "20260101T040404-dddddddd";
   const markup = '<img src="x" onerror="window.bad = true">';
   const firstArchive = await archivedPiRun(dir, first, { summary: "First archive " + markup }, jsonLines(
-    proseEvent("Visible activity"), ...Array.from({ length: 76 }, (_, i) => proseEvent(`Activity line ${i + 1}`)),
+    proseEvent("Visible activity"), ...Array.from({ length: 58 }, (_, i) => proseEvent(`Activity line ${i + 1}`)),
+    startTool("later", "read", { path: "page-boundary.md" }), endTool("later", "read", { content: [{ type: "text", text: "In the next page" }] }),
+    ...Array.from({ length: 18 }, (_, i) => proseEvent(`Activity line ${i + 59}`)),
   ));
   await writeFile(join(firstArchive, "stderr.log"), "x".repeat(15_000) + "recent diagnostic");
   await archivedPiRun(dir, second, { summary: "Second archive", status: "failed", durationMs: 65_000 });
@@ -1123,6 +1125,8 @@ test("Pi calls open the exact archive across pages and forks, without rebuilding
   assert.ok(content.includes(markup) && content.includes("Visible activity"));
   await shows("More recorded events");
   assert.doesNotMatch(await paneText(), /Activity line 76/);
+  await browser.evaluate(`document.querySelector('.run-group > summary').click()`);
+  assert.match(await browser.evaluate<string>(`document.querySelector('#pi-run-view').innerText`), /Result not loaded/);
   await browser.evaluate(`document.querySelector('#pi-run-jump').click()`);
   await shows("Activity line 76");
   assert.equal(await browser.evaluate(`document.querySelector('#pi-run-view').innerText.includes('Visible activity')`), false);
@@ -1239,6 +1243,7 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
   await next();
   assert.equal(await browser.evaluate("window.liveButton.isConnected"), true, "a change of the live state keeps the card's button");
   const initialSnapshot = snapshot("first output", 1);
+  initialSnapshot.page!.earlier = true;
   await reply({ ...initialSnapshot, durationMs: 1000 });
   const initial = await atLatest("first output 39");
   await browser.viewport(1100, 470);
@@ -1288,6 +1293,12 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
   await browser.key("Enter");
   await atLatest("final output 39");
   assert.equal(await browser.evaluate(`document.activeElement.id`), "pi-run-view");
+  await click(".run-browse");
+  await next();
+  assert.equal(new URL((await requests()).at(-1)!, 'http://localhost').search, "");
+  await reply(snapshot("start of saved log", 1, { status: "completed" }));
+  const beginning = await until(pane, value => value.text.includes("start of saved log"));
+  assert.equal(beginning.top, 0, "Browse from start stays at the top even when the first page overflows");
 
   const stale = count;
   await click(liveRun);
@@ -1362,7 +1373,7 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
   const delegateStart = startTool("calendar-review", "delegate", { profile: "worker", name: "release-check", task: "Verify the Calendar reminder example." });
   await writeFile(events, jsonLines(proseEvent("I’ll review the draft and ask a delegate to verify the example."),
     startTool("read-notes", "read", { path: "docs/calendar-release-notes.md" })) + parentEnd.slice(0, -3));
-  await writeFile(join(runDir, "prompt.md"), task);
+  await writeFile(join(runDir, "prompt.md"), task.padEnd(32_767, " ") + "☃ second preview page");
   await writeFile(join(job, "prompt.md"), "Verify the Calendar reminder example.");
   const childEnd = jsonLine(endTool("test", "bash", { content: [{ type: "text", text: "Type check passed. Reminder example is valid." }], details: { exitCode: 0 } }));
   await writeFile(child, jsonLines(proseEvent("The sample uses a supported reminder offset. I’ll run the project checks."),
@@ -1421,7 +1432,7 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
   await click(`${stream} .run-group > summary`);
   await click(`${parentTool} > summary`);
   await shows("npm run check");
-  await shows("Pending result");
+  await shows("No result yet");
   assert.doesNotMatch(await visible(), /Previous attempt result/);
   await browser.evaluate(`{
     const details = document.querySelector('${parentTool}');
@@ -1489,6 +1500,24 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
   assert.equal(saved, jsonLine(startTool("test", "bash", { command: "npm run check" })));
   await click("#pi-run-back");
   assert.equal(await browser.evaluate(`document.activeElement === document.querySelector('${exactCall} .run-tool-links button') && window.parentDetails.open`), true);
+
+  // Keep a preview's byte offset and UTF-8 decoder intact during a delayed second page.
+  await click("#pi-run-files");
+  await browser.evaluate(`{
+    window.fixtureFetch = window.fetch;
+    window.fetch = (url, init) => new URL(url, location.origin).searchParams.get('offset') === '32768'
+      ? new Promise(resolve => { window.releasePreview = () => resolve(window.fixtureFetch(url, init)); }) : window.fixtureFetch(url, init);
+    [...document.querySelectorAll('${scope} .run-artifacts summary')].find(row => row.textContent.includes('Task prompt')).click();
+  }`);
+  await shows("Recorded bytes 1–32768");
+  const promptRow = `${scope} .run-artifacts details[open]`;
+  await click(`${promptRow} .run-preview-controls button:first-of-type`);
+  await until(() => browser.evaluate(`typeof window.releasePreview === 'function'`));
+  assert.equal(await browser.evaluate(`document.querySelector('${promptRow} button:last-of-type').ariaDisabled`), "true");
+  await click(`${promptRow} .run-preview-controls button:last-of-type`);
+  await browser.evaluate(`window.releasePreview(); window.fetch = window.fixtureFetch; undefined`);
+  await shows("Recorded bytes 32769");
+  assert.equal(await browser.evaluate(`document.querySelector('${promptRow} pre').textContent`), "☃ second preview page");
   assert.deepEqual(browser.errors, []);
 });
 
