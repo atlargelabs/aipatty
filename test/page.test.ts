@@ -3067,6 +3067,79 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   assert.deepEqual(browser.errors, []);
 });
 
+test("Accounts regex editor validates and previews explicitly, then edits a paused rule without changing its example", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}/apps/accounts/`;
+  async function post(path: string, body: object) {
+    const response = await fetch(base + "api/" + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  const input = { account: "Example current", currency: "GBP", csv: "date,details,amount,transaction_id\n" +
+    "2026-02-02,AMAZON MKTPLACE EXAMPLE123,-3,seed\n2026-02-01,AMAZON MKTPLACE EXAMPLE456,-2,past\n" };
+  const { token } = await post("import/preview", input);
+  await post("import/commit", { ...input, token });
+  const browser = await openBrowser(t);
+  await browser.viewport(375, 780);
+  const { evaluate } = browser;
+  const wait = (source: string) => until(() => evaluate<boolean>(source));
+  const tap = (selector: string) => evaluate(click(selector));
+  const hasText = (id: string, text: string) => wait(`document.getElementById(${JSON.stringify(id)}).textContent.includes(${JSON.stringify(text)})`);
+  const set = (id: string, value: string) => evaluate(`{
+    const input = document.getElementById(${JSON.stringify(id)});
+    input.value = ${JSON.stringify(value)};
+    for (const kind of ['input', 'change']) input.dispatchEvent(new Event(kind, { bubbles: true }));
+  }`);
+  await browser.navigate(base + "#ledger");
+  await wait("document.querySelectorAll('.ledger-card').length === 2");
+  await tap(".ledger-card:first-child button");
+  await hasText("edit-original", "EXAMPLE123");
+  assert.equal(await evaluate("document.getElementById('match-mode').value"), "exact");
+  await set("edit-kind", "expense");
+  await set("edit-category", "Household");
+  await set("edit-subcategory", "Other");
+  await set("edit-merchant", "Example merchant");
+  await set("match-mode", "regex");
+  await set("rule-pattern", "(a+)+");
+  await tap("#preview-matches");
+  await hasText("edit-status", "Groups");
+  assert.equal(await evaluate("document.getElementById('save-edit').disabled"), true);
+  await set("rule-pattern", "^AMAZON MKTPLACE EXAMPLE[0-9]+$");
+  await tap("#preview-matches");
+  await hasText("match-rows", "EXAMPLE456");
+  assert.equal(await evaluate("document.getElementById('backfill-all-label').hidden"), true);
+  await tap("#match-rows input");
+  await set("rule-pattern", "^AMAZON MKTPLACE EXAMPLE\\d+$");
+  assert.equal(await evaluate("document.querySelectorAll('#match-rows input').length"), 0);
+  await tap("#preview-matches");
+  await hasText("edit-status", "Nothing has been saved");
+  assert.equal(await evaluate("document.querySelector('#match-rows input').checked"), false);
+  const ledger = async () => (await (await fetch(base + "api/ledger")).json()).rows;
+  assert.deepEqual((await ledger()).map((row: { provenance: string }) => row.provenance), ["review", "review"]);
+  await tap("#match-rows input");
+  await tap("#save-rule");
+  await tap("#save-edit");
+  await hasText("notice", "1 other rows updated. Rule saved and enabled.");
+  await tap(".accounts-header a[href='#rules']");
+  await hasText("rules-rows", "Regex on original details");
+  await tap(".rule-card button:first-child");
+  await hasText("rules-rows", "Paused");
+  await tap(".rule-card button:nth-child(2)");
+  await hasText("edit-rule", "Editing the paused rule");
+  assert.equal(await evaluate("document.getElementById('rule-pattern').value"), "^AMAZON MKTPLACE EXAMPLE\\d+$");
+  await set("edit-merchant", "Updated rule only");
+  await tap("#preview-matches");
+  await hasText("edit-status", "Nothing has been saved");
+  await tap("#save-edit");
+  await hasText("rules-rows", "Updated rule only");
+  await hasText("rules-rows", "Paused");
+  assert.deepEqual((await ledger()).map((row: { merchant: string }) => row.merchant), ["Example merchant", "Example merchant"]);
+  assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+  assert.deepEqual(browser.errors, []);
+});
+
 test("Accounts PDF on a phone discloses the model and shows every candidate before confirmation", { skip: !chrome || !hasPoppler, timeout: 60_000 }, async t => {
   const dir = await fixture(t);
   const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-accounts" }] });

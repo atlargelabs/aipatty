@@ -362,7 +362,10 @@ confirm.addEventListener("click", async () => {
 
 const dialog = $("edit-dialog"), editFields = $("edit-fields"), editKind = $("edit-kind"), editCategory = $("edit-category"),
   editSubcategory = $("edit-subcategory"), editMerchant = $("edit-merchant"), saveRule = $("save-rule"), backfillAll = $("backfill-all");
-let editContext, editSequence = 0;
+const matchMode = $("match-mode"), rulePattern = $("rule-pattern"), previewMatches = $("preview-matches"), saveEdit = $("save-edit");
+let editPath, editContext, editSequence = 0;
+const rulePath = rule => `${rule.matchMode === "regex" ? "regex-rules" : "rules"}/${rule.id}`;
+const matchDraft = () => ({ matchMode: matchMode.value, pattern: matchMode.value === "regex" ? rulePattern.value : null });
 
 function renderEditOriginal(row) {
   const original = $("edit-original");
@@ -375,19 +378,25 @@ function matchChecks() { return [...$("match-rows").querySelectorAll("input")]; 
 function pastSelection() { return backfillAll.checked ? "all" : matchChecks().filter(input => input.checked).map(input => Number(input.value)); }
 function editEffect() {
   if (!editContext) return;
+  const { target, rule, token } = editContext;
   const canTeach = editKind.value !== "unassigned";
+  const conflict = target && rule && (target.id !== rule.id || target.matchMode !== rule.matchMode);
   if (!canTeach) {
     saveRule.checked = backfillAll.checked = false;
     for (const input of matchChecks()) input.checked = false;
   }
-  saveRule.disabled = backfillAll.disabled = !canTeach;
+  saveEdit.disabled = !token || !!target && (!canTeach || !!conflict);
+  saveRule.disabled = backfillAll.disabled = !canTeach || !token;
   for (const input of matchChecks()) input.disabled = !canTeach || backfillAll.checked;
+  if (!token) { $("edit-effect").textContent = "Preview these match settings before saving."; return; }
   const past = pastSelection();
   const count = past === "all" ? editContext.eligible : past.length;
   const now = outcome({ kind: editKind.value, category: editCategory.value, subcategory: editSubcategory.value, merchant: editMerchant.value.trim() });
-  $("edit-effect").textContent = `Approve this row as ${now}. ` +
-    (count ? `${count} other selected rows will get the same values, marked Automatic. ` : "No other rows will change. ") +
-    (saveRule.checked ? "New exact matches will get these values automatically." : editContext.rule ? "The existing rule will not change." : "No rule will be saved.");
+  $("edit-effect").textContent = (target ? "The example transaction will not change. " : `Approve this row as ${now}. `) +
+    (count ? `${count} other selected rows will get the same values, marked Automatic, even if another rule would win on import. ` : "No other rows will change. ") +
+    (conflict ? "Another rule already uses this match. Choose another pattern or edit that rule from the list." : target
+      ? `Save the rule as ${now}. It will stay ${target.paused ? "paused" : "active"}.`
+      : saveRule.checked ? "Save and enable this rule for future imports." : rule ? "The existing rule will not change." : "No rule will be saved.");
 }
 function categoryOptions(category = editCategory.value, subcategory = editSubcategory.value) {
   const labels = editKind.value === "income" ? ["Income"] : editKind.value === "expense" || editKind.value === "refund"
@@ -396,26 +405,28 @@ function categoryOptions(category = editCategory.value, subcategory = editSubcat
   editCategory.disabled = !labels.length;
   pairControls(setup.taxonomy, editCategory, editSubcategory, subcategory);
 }
-function renderEditor(data) {
-  const { row, rule, matches, eligible, automatic } = data;
-  renderEditOriginal(row);
-  const excluded = row.amountIn ? ["expense"] : ["income", "refund"];
-  options(editKind, Object.entries(setup.kinds).filter(([kind]) => !excluded.includes(kind)), null, row.kind);
-  categoryOptions(row.category, row.subcategory);
-  editMerchant.value = row.merchant ?? (row.details ?? "").normalize("NFC").replace(/\s+/gu, " ").trim()
-    .slice(0, editMerchant.maxLength).replace(/[\uD800-\uDBFF]$/u, "").trimEnd();
-  saveRule.checked = backfillAll.checked = false;
-  $("edit-rule").textContent = `Only ${row.amountIn ? "money in" : "money out"} in this account with the same bank details can match. ` +
-    (rule ? `Current ${rule.paused ? "paused" : "active"} rule: ${outcome(rule)}. Saving a rule here replaces it.` : "No rule has been saved for these bank details.");
-  $("match-summary").textContent = `${eligible} eligible past matches (${automatic} already automatic). ${data.protected} operator-approved matches are protected.`;
+function renderMatches() {
+  const { row, rule, target, token, matches = [], eligible = 0, automatic } = editContext;
+  const regex = matchMode.value === "regex";
+  $("pattern-fields").hidden = !regex;
+  $("backfill-all-label").hidden = regex;
+  backfillAll.checked = false;
+  $("edit-rule").textContent = `Only ${row.amountIn ? "money in" : "money out"} in this account can match. ` +
+    (regex ? "Regex uses original details without normalizing whitespace." : "Exact ignores case and normalizes whitespace.") +
+    (target ? ` Editing the ${target.paused ? "paused" : "active"} rule: ${outcome(target)}.` : rule
+      ? ` Current ${rule.paused ? "paused" : "active"} rule: ${outcome(rule)}. Saving and enabling replaces it.` : "");
+  $("match-summary").textContent = token
+    ? `${eligible} eligible past matches (${automatic} already automatic). ${editContext.protected} operator-approved matches are protected.`
+      + (regex && eligible ? " Only listed rows can be selected." : "")
+    : "Run Preview matches to see eligible past transactions.";
   $("match-details").hidden = !eligible;
-  $("match-details").open = false;
+  $("match-details").open = regex && !!eligible;
   $("match-heading").textContent = `Choose past matches · showing ${matches.length} of ${eligible}`;
   $("match-rows").replaceChildren(...matches.map(match => {
     const label = node("label", undefined, "check match-row");
     const input = node("input"); input.type = "checkbox"; input.value = match.id;
     const body = node("span");
-    body.append(node("strong", `${match.datetime} · ${amount(match)}`), node("span", short(match.details), "bank-details"),
+    body.append(node("strong", `${match.datetime} · ${amount(match)}`), node("span", match.details, "bank-details"),
       node("small", `${outcome(match)} · ${provenance[match.provenance]}`));
     label.append(input, body);
     return label;
@@ -423,15 +434,35 @@ function renderEditor(data) {
   editEffect();
 }
 
-async function openEdit(id) {
+function renderEditor(data) {
+  const { row, target } = data;
+  const fields = target ?? row;
+  renderEditOriginal(row);
+  const excluded = row.amountIn ? ["expense"] : ["income", "refund"];
+  options(editKind, Object.entries(setup.kinds).filter(([kind]) => !excluded.includes(kind)), null, fields.kind);
+  categoryOptions(fields.category, fields.subcategory);
+  editMerchant.value = fields.merchant ?? (target ? "" : row.details.normalize("NFC").replace(/\s+/gu, " ").trim()
+    .slice(0, editMerchant.maxLength).replace(/[\uD800-\uDBFF]$/u, "").trimEnd());
+  matchMode.value = data.matchMode;
+  rulePattern.value = data.pattern ?? "";
+  saveRule.checked = false;
+  $("save-rule-label").hidden = !!target;
+  $("edit-heading").textContent = target ? "Edit rule · example transaction" : "Review transaction";
+  saveEdit.textContent = target ? "Save rule" : "Approve and save";
+  previewMatches.disabled = false;
+  renderMatches();
+}
+
+async function openEditor(path) {
   const sequence = ++editSequence;
+  editPath = path;
   editContext = undefined;
   editFields.hidden = true;
   $("cancel-edit").disabled = false;
-  setStatus("edit-status", "Loading original details and exact matches…");
+  setStatus("edit-status", "Loading original details…");
   if (!dialog.open) dialog.showModal();
   try {
-    const data = await api("transactions/" + id);
+    const data = await api(path);
     if (sequence !== editSequence || !dialog.open) return;
     editContext = data;
     renderEditor(data);
@@ -441,6 +472,40 @@ async function openEdit(id) {
     if (sequence === editSequence && dialog.open) setStatus("edit-status", error.message, true);
   }
 }
+function openEdit(id) { return openEditor("transactions/" + id); }
+function clearMatchPreview() {
+  const { row, target } = editContext;
+  editContext = { row, target };
+  renderMatches();
+}
+function changeDraft() {
+  if (!editContext) return;
+  editSequence++;
+  previewMatches.disabled = false;
+  clearMatchPreview();
+  setStatus("edit-status", "");
+}
+matchMode.addEventListener("change", changeDraft);
+rulePattern.addEventListener("input", changeDraft);
+previewMatches.addEventListener("click", async () => {
+  if (!editContext || previewMatches.disabled) return;
+  const sequence = ++editSequence;
+  previewMatches.disabled = true;
+  clearMatchPreview();
+  setStatus("edit-status", "Previewing matches…");
+  try {
+    const data = await api(editPath + "/preview", null, "POST", matchDraft());
+    if (sequence !== editSequence || !dialog.open) return;
+    editContext = data;
+    renderEditOriginal(data.row);
+    renderMatches();
+    setStatus("edit-status", "Matches previewed. Nothing has been saved.");
+  } catch (error) {
+    if (sequence === editSequence && dialog.open) setStatus("edit-status", error.message, true);
+  } finally {
+    if (sequence === editSequence) previewMatches.disabled = false;
+  }
+});
 $("cancel-edit").addEventListener("click", () => dialog.close());
 dialog.addEventListener("cancel", event => { if (editFields.disabled) event.preventDefault(); });
 editKind.addEventListener("change", () => categoryOptions());
@@ -449,15 +514,16 @@ editFields.addEventListener("change", editEffect);
 editMerchant.addEventListener("input", editEffect);
 $("edit-form").addEventListener("submit", async event => {
   event.preventDefault();
-  if (!editContext || editFields.disabled) return;
-  const input = { token: editContext.token, kind: editKind.value, category: editCategory.value, subcategory: editSubcategory.value,
+  if (!editContext?.token || editFields.disabled || saveEdit.disabled) return;
+  const input = { ...matchDraft(), token: editContext.token, kind: editKind.value, category: editCategory.value, subcategory: editSubcategory.value,
     merchant: editMerchant.value.trim(), past: pastSelection(), saveRule: saveRule.checked };
   editFields.disabled = $("cancel-edit").disabled = true;
   setStatus("edit-status", "Saving classification…");
   try {
-    const result = await api("transactions/" + editContext.row.id, null, "PUT", input);
+    const result = await api(editPath, null, "PUT", input);
     dialog.close();
-    setStatus("notice", `Transaction approved. ${result.updated} other rows updated.${result.savedRule ? " Rule saved and enabled." : ""}`);
+    setStatus("notice", editContext.target ? `Rule saved. ${result.updated} other rows updated.` :
+      `Transaction approved. ${result.updated} other rows updated.${result.savedRule ? " Rule saved and enabled." : ""}`);
     openPanel();
   } catch (error) { setStatus("edit-status", error.message, true); }
   finally { editFields.disabled = $("cancel-edit").disabled = false; }
@@ -474,14 +540,15 @@ async function rules(offset = ruleOffset) {
     $("rules-rows").replaceChildren(...(data.rows.length ? data.rows.map(rule => {
       const article = node("article", undefined, "panel rule-card");
       article.append(node("h3", `${rule.paused ? "Paused" : "Active"} · ${rule.account} · ${rule.currency} · ${rule.incoming ? "money in" : "money out"}`),
-        node("p", rule.descriptor, "bank-details"), node("p", outcome(rule), "muted"));
+        node("p", rule.matchMode === "regex" ? `Regex on original details · Priority #${rule.id} (lower wins)` : "Exact details · First priority", "muted"),
+        node("p", rule.pattern ?? rule.descriptor, "bank-details"), node("p", outcome(rule), "muted"));
       const actions = node("div", undefined, "actions");
       const toggle = button(rule.paused ? "Resume" : "Pause", async () => {
         toggle.disabled = true;
-        try { await api("rules/" + rule.id, null, "PUT", { paused: !rule.paused }); await rules(); }
+        try { await api(rulePath(rule), null, "PUT", { paused: !rule.paused }); await rules(); }
         catch (error) { setStatus("rules-status", error.message, true); toggle.disabled = false; }
       });
-      actions.append(toggle, button("Edit rule", () => void openEdit(rule.exampleId)));
+      actions.append(toggle, button("Edit rule", () => void openEditor(rulePath(rule))));
       article.append(actions);
       return article;
     }) : [node("p", "No rules yet. Review a transaction and choose to save its match for future imports.", "panel")]));

@@ -4,6 +4,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
 import { AccountsError, categoryPair, classification, currency, key, maxLedger, name, needsReviewSQL, unassigned,
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
+import { compileRulePattern, regexBudget } from "./rule-pattern.ts";
 
 const schema = `
   CREATE TABLE IF NOT EXISTS accounts (
@@ -31,6 +32,15 @@ const schema = `
     kind TEXT NOT NULL, category TEXT, subcategory TEXT, merchant TEXT, paused INTEGER NOT NULL DEFAULT 0,
     UNIQUE (account_id, descriptor_key, incoming)
   ) STRICT;
+  -- Additive migration: older releases still see only exact rules and can reset the ledger.
+  CREATE TABLE IF NOT EXISTS regex_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    pattern TEXT NOT NULL, incoming INTEGER NOT NULL,
+    example_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, category TEXT, subcategory TEXT, merchant TEXT, paused INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account_id, incoming, pattern)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS transactions_scope_recent ON transactions(account_id, (amount_in > 0), day DESC, statement_time DESC, id DESC);
 `;
 
 const ledgerColumns = `t.id, t.account_id AS accountId, a.name AS account, a.currency,
@@ -39,17 +49,25 @@ const ledgerColumns = `t.id, t.account_id AS accountId, a.name AS account, a.cur
   t.provenance, t.revision, ${needsReviewSQL} AS needsReview`;
 const accountsJoin = `FROM transactions t JOIN accounts a ON a.id = t.account_id`;
 const recentFirst = `ORDER BY t.day DESC, t.statement_time DESC, t.id DESC`;
-const matchWhere = `account_id = ? AND descriptor_key = ? AND (amount_in > 0) = ?`;
+const matchScope = `account_id = ? AND (amount_in > 0) = ?`;
 export const ledgerPageSize = 40;
 export const matchLimit = 25;
 const rulePageSize = 30;
+export const regexRuleLimit = 16;
 const importSampleLimit = 12;
 
 type Account = { id: number; name: string; currency: Currency };
 export type LedgerRow = Original & Fields & { id: number; accountId: number; account: string; currency: Currency;
   provenance: Provenance; revision: number; needsReview: number };
 export type ReportRow = Fields & Pick<LedgerRow, "day" | "amountIn" | "amountOut" | "needsReview">;
-type Rule = Fields & { id: number; paused: number; exampleId: number };
+export type MatchMode = "exact" | "regex";
+type MatchSpec = { matchMode: MatchMode; pattern: string | null };
+type Rule = Fields & MatchSpec & { id: number; paused: number; exampleId: number };
+type RuleRef = { matchMode: MatchMode; id: number };
+const ruleTable = { exact: "rules", regex: "regex_rules" } as const;
+const ruleKey = { exact: "descriptor_key", regex: "pattern" } as const;
+const ruleColumns = (mode: MatchMode) => `id, kind, category, subcategory, merchant, paused, example_id AS exampleId,
+  '${mode}' AS matchMode, ${mode === "exact" ? "NULL" : "pattern"} AS pattern`;
 type ImportItem = { row: StatementRow; overlap: boolean; ledgerMatch: number | undefined; rule: Rule | undefined };
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -122,8 +140,27 @@ export function openAccountsStore(dir: string) {
     return row;
   }
 
-  const findRule = db.prepare(`SELECT id, kind, category, subcategory, merchant, paused, example_id AS exampleId
-    FROM rules WHERE account_id = ? AND descriptor_key = ? AND incoming = ?`);
+  const findExact = db.prepare(`SELECT ${ruleColumns("exact")} FROM rules WHERE account_id = ? AND incoming = ? AND descriptor_key = ?`);
+  const findRegex = db.prepare(`SELECT ${ruleColumns("regex")} FROM regex_rules WHERE account_id = ? AND incoming = ? AND pattern = ?`);
+  const activeRegex = db.prepare(`SELECT ${ruleColumns("regex")} FROM regex_rules WHERE account_id = ? AND incoming = ? AND paused = 0 ORDER BY id`);
+
+  function importMatcher(account: Account | undefined) {
+    const spend = regexBudget();
+    const byDirection = new Map<number, { rule: Rule; test: ReturnType<typeof compileRulePattern> }[]>();
+    return (row: StatementRow, descriptor: string) => {
+      if (!account) return;
+      const incoming = Number(row.amountIn > 0);
+      const exact = findExact.get(account.id, incoming, descriptor) as Rule | undefined;
+      if (exact?.paused === 0) return exact;
+      let patterns = byDirection.get(incoming);
+      if (!patterns) {
+        const rules = activeRegex.all(account.id, incoming) as Rule[];
+        patterns = rules.map(rule => ({ rule, test: compileRulePattern(rule.pattern) }));
+        byDirection.set(incoming, patterns);
+      }
+      return patterns.find(({ test }) => test(row.details, spend))?.rule;
+    };
+  }
 
   function checkImportAccount(accountName: unknown, currencyCode: unknown) {
     const selectedCurrency = currency(currencyCode);
@@ -146,6 +183,7 @@ export function openAccountsStore(dir: string) {
   function importPlan(input: Record<string, unknown>, batch: boolean) {
     const { selectedCurrency, label, accountKey, account } = checkImportAccount(input.account, input.currency);
     const files: unknown[] = batch ? batchFiles(input.files) : [input.csv];
+    const matchRule = importMatcher(account);
     let size = Number(db.prepare("SELECT count(*) AS count FROM transactions").get()!.count);
     // Simulate only earlier valid files; no SQLite writes and no same-file overlap checks.
     const digests = new Set<string>();
@@ -194,8 +232,7 @@ export function openAccountsStore(dir: string) {
         const prior = candidates.get(candidate);
         const ledgerMatch = matchInLedger(row, descriptor, candidate);
         const overlap = ledgerMatch !== undefined || (sourceId === null ? prior !== undefined : prior === true);
-        const match = account && findRule.get(account.id, descriptor, Number(!!row.amountIn)) as Rule | undefined;
-        items.push({ row, overlap, ledgerMatch, rule: match?.paused === 0 ? match : undefined });
+        items.push({ row, overlap, ledgerMatch, rule: matchRule(row, descriptor) });
       }
       if (items.length && size + items.length > maxLedger) {
         const message = `The ledger can hold at most ${maxLedger} transactions.`;
@@ -295,70 +332,136 @@ export function openAccountsStore(dir: string) {
     return { currency: currency(input.currency), transactions: rows.slice(0, 10), more: rows.length > 10 };
   }
 
-  function editor(id: number) {
-    const row = getRow(id);
-    const args = [row.accountId, key(row.details), Number(!!row.amountIn)] as const;
-    const rule = findRule.get(...args) as Rule | undefined;
-    const clause = `${matchWhere} AND t.id <> ?`;
-    const counts = db.prepare(`SELECT count(*) AS total, count(*) FILTER (WHERE provenance = 'approved') AS protected,
-      count(*) FILTER (WHERE provenance = 'automatic') AS automatic, max(id) AS newest, sum(revision) AS revision
-      FROM transactions t WHERE ${clause}`).get(...args, id)!;
-    const matches = db.prepare(`SELECT ${ledgerColumns} ${accountsJoin}
-      WHERE ${clause} AND provenance <> 'approved' ${recentFirst} LIMIT ?`).all(...args, id, matchLimit) as LedgerRow[];
-    return { args, row, rule, matches, eligible: Number(counts.total) - Number(counts.protected),
-      protected: Number(counts.protected), automatic: Number(counts.automatic), token: hash([row, rule, counts]) };
+  function getRule({ matchMode, id }: RuleRef) {
+    const rule = db.prepare(`SELECT ${ruleColumns(matchMode)} FROM ${ruleTable[matchMode]} WHERE id = ?`).get(id) as Rule | undefined;
+    if (!rule) throw new AccountsError("This rule was not found. Reload the rules list.");
+    return rule;
   }
 
-  function editPreview(id: number) {
-    const { args: _args, ...preview } = editor(id);
-    return preview;
+  function editor(row: LedgerRow, input: Record<string, unknown>, target?: Rule) {
+    const matchMode = input.matchMode === undefined ? target?.matchMode ?? "exact" : input.matchMode;
+    if (matchMode !== "exact" && matchMode !== "regex") throw new AccountsError("Select Exact details or Regex on original details.");
+    const rawPattern = input.pattern === undefined ? target?.pattern : input.pattern;
+    const test = matchMode === "regex" ? compileRulePattern(rawPattern) : undefined;
+    const pattern = test ? rawPattern as string : null;
+    const spec = { matchMode, pattern } as const;
+    const spend = regexBudget();
+    if (test && !test(row.details, spend)) {
+      throw new AccountsError("This regex does not match the original details shown above. Adjust the pattern or choose Exact details.");
+    }
+
+    const scope = [row.accountId, Number(row.amountIn > 0)] as const;
+    const descriptor = key(row.details);
+    const rule = (test ? findRegex.get(...scope, pattern) : findExact.get(...scope, descriptor)) as Rule | undefined;
+    const clause = `${matchScope} AND t.id <> ?${test ? "" : " AND descriptor_key = ?"}`;
+    const args = test ? [...scope, row.id] : [...scope, row.id, descriptor];
+    const candidates = db.prepare(`SELECT t.id, t.provenance, t.revision${test ? ", t.details" : ""}
+      FROM transactions t WHERE ${clause} ${recentFirst}`).iterate(...args) as Iterable<Pick<LedgerRow, "id" | "provenance" | "revision" | "details">>;
+    const matches: LedgerRow[] = [];
+    const snapshot = [];
+    let eligible = 0, protectedCount = 0, automatic = 0;
+    for (const candidate of candidates) {
+      if (test && !test(candidate.details, spend)) continue;
+      snapshot.push([candidate.id, candidate.revision, candidate.provenance]);
+      if (candidate.provenance === "approved") { protectedCount++; continue; }
+      eligible++;
+      if (candidate.provenance === "automatic") automatic++;
+      if (matches.length < matchLimit) matches.push(getRow(candidate.id));
+    }
+    const preview = { row, rule, target, ...spec, matches, eligible, protected: protectedCount, automatic,
+      token: hash([row, target, rule, spec, snapshot]) };
+    return { preview, scope, descriptor, clause, args };
+  }
+
+  function editPreview(id: number, input: Record<string, unknown> = {}) {
+    return editor(getRow(id), input).preview;
+  }
+
+  function rulePreview(ref: RuleRef, input?: Record<string, unknown>) {
+    const target = getRule(ref);
+    const row = getRow(target.exampleId);
+    // Open the editor even if the stored regex would now exceed the past-match scan budget.
+    if (!input && target.matchMode === "regex") {
+      return { row, target, rule: target, matchMode: target.matchMode, pattern: target.pattern, token: null };
+    }
+    return editor(row, input ?? {}, target).preview;
   }
 
   function edit(id: number, input: Record<string, unknown>) {
+    return atomic(() => applyEdit(editor(getRow(id), input), input));
+  }
+
+  function editRule(ref: RuleRef, input: Record<string, unknown>) {
     return atomic(() => {
-      const context = editor(id);
-      if (input.token !== context.token) throw new AccountsError("This edit preview has changed. Reopen the transaction to review it again.");
-      const fields = classification(input, context.row.amountIn);
-      const selection = input.past ?? [];
-      const allowed = new Set(context.matches.map(row => row.id));
-      if (selection !== "all" && (!Array.isArray(selection) || selection.length > matchLimit || selection.some(id => !allowed.has(id)))) {
-        throw new AccountsError("Select only eligible transactions from the preview.");
-      }
-      if (fields.kind === "unassigned" && (input.saveRule === true || selection.length)) {
-        throw new AccountsError("Choose a transaction kind before teaching a rule or updating past matches.");
-      }
-      const values = fieldsValues(fields);
-      const set = "SET kind = ?, category = ?, subcategory = ?, merchant = ?, revision = revision + 1";
-      db.prepare(`UPDATE transactions ${set}, provenance = 'approved' WHERE id = ?`).run(...values, id);
-      let updated = 0;
-      if (selection === "all") {
-        updated = Number(db.prepare(`UPDATE transactions ${set}, provenance = 'automatic'
-          WHERE ${matchWhere} AND id <> ? AND provenance <> 'approved'`).run(...values, ...context.args, id).changes);
-      } else if (selection.length) {
-        const update = db.prepare(`UPDATE transactions ${set}, provenance = 'automatic' WHERE id = ?`);
-        for (const past of new Set<number>(selection)) updated += Number(update.run(...values, past).changes);
-      }
-      if (input.saveRule === true) {
-        db.prepare(`INSERT INTO rules (account_id, descriptor_key, incoming, example_id, kind, category, subcategory, merchant)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account_id, descriptor_key, incoming)
-          DO UPDATE SET example_id = excluded.example_id, kind = excluded.kind, category = excluded.category,
-            subcategory = excluded.subcategory, merchant = excluded.merchant, paused = 0`).run(...context.args, id, ...values);
-      }
-      return { updated, savedRule: input.saveRule === true };
+      const target = getRule(ref);
+      return applyEdit(editor(getRow(target.exampleId), input, target), input);
     });
+  }
+
+  function applyEdit({ preview, scope, descriptor, clause, args }: ReturnType<typeof editor>, input: Record<string, unknown>) {
+    const { row, rule, target, matchMode, pattern, matches, token } = preview;
+    if (input.token !== token) throw new AccountsError("This edit preview has changed. Preview matches again before saving.");
+    const fields = classification(input, row.amountIn);
+    const selection = input.past ?? [];
+    const allowed = new Set(matches.map(row => row.id));
+    if (matchMode === "regex" && selection === "all") throw new AccountsError(`Select specific regex matches from the preview (up to ${matchLimit}).`);
+    if (selection !== "all" && (!Array.isArray(selection) || selection.length > matchLimit || selection.some(id => !allowed.has(id)))) {
+      throw new AccountsError("Select only eligible transactions from the preview.");
+    }
+    const saveRule = !!target || input.saveRule === true;
+    if (fields.kind === "unassigned" && (saveRule || selection.length)) {
+      throw new AccountsError("Choose a transaction kind before teaching a rule or updating past matches.");
+    }
+    if (target && rule && (target.matchMode !== rule.matchMode || target.id !== rule.id)) {
+      throw new AccountsError("Another rule already uses this match. Edit that rule in the Rules list or choose a different pattern.");
+    }
+    const values = fieldsValues(fields);
+    if (saveRule) {
+      const table = ruleTable[matchMode];
+      const matcher = pattern ?? descriptor;
+      const paused = target?.paused ?? 0;
+      if (rule) {
+        db.prepare(`UPDATE ${table} SET example_id = ?, kind = ?, category = ?, subcategory = ?, merchant = ?, paused = ? WHERE id = ?`)
+          .run(row.id, ...values, paused, rule.id);
+      } else if (target?.matchMode === matchMode) {
+        db.prepare(`UPDATE ${table} SET ${ruleKey[matchMode]} = ?, kind = ?, category = ?, subcategory = ?, merchant = ? WHERE id = ?`)
+          .run(matcher, ...values, target.id);
+      } else {
+        if (matchMode === "regex" && Number(db.prepare("SELECT count(*) AS count FROM regex_rules WHERE account_id = ? AND incoming = ?")
+          .get(...scope)!.count) >= regexRuleLimit) {
+          throw new AccountsError(`This account and direction already have ${regexRuleLimit} regex rules. Edit an existing pattern or change a regex rule to Exact details before adding another.`);
+        }
+        db.prepare(`INSERT INTO ${table} (account_id, incoming, ${ruleKey[matchMode]}, example_id, kind, category, subcategory, merchant, paused)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...scope, matcher, row.id, ...values, paused);
+        if (target) db.prepare(`DELETE FROM ${ruleTable[target.matchMode]} WHERE id = ?`).run(target.id);
+      }
+    }
+    const set = "SET kind = ?, category = ?, subcategory = ?, merchant = ?, revision = revision + 1";
+    if (!target) db.prepare(`UPDATE transactions ${set}, provenance = 'approved' WHERE id = ?`).run(...values, row.id);
+    let updated = 0;
+    if (selection === "all") {
+      updated = Number(db.prepare(`UPDATE transactions AS t ${set}, provenance = 'automatic'
+        WHERE ${clause} AND provenance <> 'approved'`).run(...values, ...args).changes);
+    } else if (selection.length) {
+      const update = db.prepare(`UPDATE transactions ${set}, provenance = 'automatic' WHERE id = ? AND provenance <> 'approved'`);
+      for (const past of new Set<number>(selection)) updated += Number(update.run(...values, past).changes);
+    }
+    return { updated, savedRule: saveRule };
   }
 
   function rules(rawOffset: unknown) {
     const offset = offsetOf(rawOffset);
-    const rows = db.prepare(`SELECT r.id, r.example_id AS exampleId, r.descriptor_key AS descriptor,
-      r.incoming, r.kind, r.category, r.subcategory, r.merchant, r.paused, a.name AS account, a.currency
-      FROM rules r JOIN accounts a ON a.id = r.account_id ORDER BY r.id DESC LIMIT ? OFFSET ?`).all(rulePageSize + 1, offset);
+    const list = (mode: MatchMode) => `SELECT ${ruleColumns(mode)}, account_id, incoming,
+      ${mode === "exact" ? "descriptor_key" : "NULL"} AS descriptor FROM ${ruleTable[mode]}`;
+    const rows = db.prepare(`SELECT r.*, a.name AS account, a.currency
+      FROM (${list("exact")} UNION ALL ${list("regex")}) r JOIN accounts a ON a.id = r.account_id
+      ORDER BY r.exampleId DESC, r.id DESC, r.matchMode LIMIT ? OFFSET ?`).all(rulePageSize + 1, offset);
     return { rows: rows.slice(0, rulePageSize), offset, next: rows.length > rulePageSize ? offset + rulePageSize : null };
   }
 
-  function pauseRule(id: number, input: Record<string, unknown>) {
+  function pauseRule(id: number, input: Record<string, unknown>, matchMode: MatchMode = "exact") {
     if (typeof input.paused !== "boolean") throw new AccountsError("Choose whether to pause this rule.");
-    const result = db.prepare("UPDATE rules SET paused = ? WHERE id = ?").run(Number(input.paused), id);
+    const result = db.prepare(`UPDATE ${ruleTable[matchMode]} SET paused = ? WHERE id = ?`).run(Number(input.paused), id);
     if (!result.changes) throw new AccountsError("This rule was not found. Reload the rules list.");
     return { paused: input.paused };
   }
@@ -366,7 +469,7 @@ export function openAccountsStore(dir: string) {
   /** Empties the ledger. Rules point at an example transaction and import digests would make a re-import look like a retry, so they go too. */
   function reset() {
     return atomic(() => {
-      db.exec("DELETE FROM rules; DELETE FROM batches;");
+      db.exec("DELETE FROM rules; DELETE FROM regex_rules; DELETE FROM batches;");
       const { changes } = db.prepare("DELETE FROM transactions").run();
       db.exec("DELETE FROM accounts");
       return { deleted: Number(changes) };
@@ -374,7 +477,7 @@ export function openAccountsStore(dir: string) {
   }
 
   return { accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
-    ledger, reportRows, transactionSummaries, editPreview, edit, rules, pauseRule, reset,
+    ledger, reportRows, transactionSummaries, editPreview, edit, rules, rulePreview, editRule, pauseRule, reset,
     close: () => db.close() };
 }
 

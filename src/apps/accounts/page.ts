@@ -1,6 +1,7 @@
 import { brandStylePath } from "../../web/brand.ts";
 import { maxBatchCsvBytes, maxBatchFiles, maxCsvBytes, maxImportRows } from "./csv.ts";
 import { maxName } from "./model.ts";
+import { maxRulePattern } from "./rule-pattern.ts";
 
 export const page = `<!doctype html>
 <html lang="en">
@@ -127,7 +128,7 @@ export const page = `<!doctype html>
       </details>
     </section>
     <section id="rules" aria-labelledby="rules-heading" hidden>
-      <div class="intro"><h2 id="rules-heading">Matching rules</h2><p>Rules are taught in the ledger. They match one account, one direction and the same bank details, ignoring case and whitespace. No model is trained or called.</p></div>
+      <div class="intro"><h2 id="rules-heading">Matching rules</h2><p>Rules are taught in the ledger and scoped to one account and direction. For imports, an active exact rule wins; otherwise the oldest matching active regex wins. Paused rules are skipped. No model is trained or called.</p></div>
       <p id="rules-status" class="notice" role="status"></p>
       <div id="rules-rows" class="ledger-rows"></div>
       <div id="rules-pages" class="actions pages"></div>
@@ -158,17 +159,28 @@ export const page = `<!doctype html>
           <p class="muted">For a savings transfer, mark only the savings-account side as Savings and its counterpart as Transfer. For card repayments, mark both sides Transfer. Mark store credits as Refund and use the original spending category.</p>
           <div class="rule-preview">
             <h3>Teach or apply this match</h3>
+            <label>Match mode <select id="match-mode"><option value="exact">Exact details</option><option value="regex">Regex on original details</option></select></label>
+            <div id="pattern-fields" hidden>
+              <label>Regex pattern <input id="rule-pattern" type="text" maxlength="${maxRulePattern}" autocomplete="off" spellcheck="false" aria-describedby="pattern-help" placeholder="^AMAZON MKTPLACE EXAMPLE[0-9]+$"></label>
+              <p id="pattern-help" class="muted">Matches anywhere in the original details (including spacing), unless anchored with <code>^</code> or <code>$</code>. ASCII letter case is ignored; other characters are unchanged.</p>
+              <details>
+                <summary>Supported regex syntax</summary>
+                <p>Use plain text, <code>.</code> (one non-newline character), classes like <code>[A-Z0-9]</code> or <code>[^0-9]</code>, or <code>\\d</code>, <code>\\w</code>, <code>\\s</code> (ASCII). Use <code>?</code>, <code>*</code> or <code>+</code> after one character, dot or class. Escape punctuation such as <code>\\.</code> for a literal period; use <code>\\t</code>, <code>\\r</code> and <code>\\n</code> for line whitespace. No groups, alternatives, counted repeats or flags. Enter the pattern without slash delimiters.</p>
+                <p>For example, <code>^AMAZON MKTPLACE EXAMPLE[0-9]+$</code> matches <code>AMAZON MKTPLACE EXAMPLE123</code> and <code>AMAZON MKTPLACE EXAMPLE456</code>.</p>
+              </details>
+            </div>
+            <button id="preview-matches" type="button">Preview matches</button>
             <p id="edit-rule"></p>
-            <label class="check"><input id="save-rule" type="checkbox"> Save and enable this rule for future imports</label>
-            <p id="match-summary"></p>
+            <label id="save-rule-label" class="check"><input id="save-rule" type="checkbox"> Save and enable this rule for future imports</label>
+            <p id="match-summary" role="status"></p>
             <details id="match-details" hidden>
               <summary id="match-heading">Choose past matches</summary>
-              <label class="check"><input id="backfill-all" type="checkbox"> Apply to all eligible past matches</label>
+              <label id="backfill-all-label" class="check"><input id="backfill-all" type="checkbox"> Apply to all eligible past matches</label>
               <div id="match-rows"></div>
             </details>
             <p id="edit-effect" class="notice" aria-live="polite"></p>
           </div>
-          <button type="submit" class="primary">Approve and save</button>
+          <button id="save-edit" type="submit" class="primary">Approve and save</button>
         </fieldset>
       </form>
     </dialog>

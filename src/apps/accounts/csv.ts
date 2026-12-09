@@ -99,7 +99,7 @@ function minorUnits(input: string, digits: number, label: string, signed: boolea
 }
 
 function textField(text: string, label: string, max: number, multiline = false) {
-  if (text.length > max || (multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u : /[\u0000-\u001f\u007f]/u).test(text)) {
+  if (text.length > max || !text.isWellFormed() || (multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u : /[\u0000-\u001f\u007f]/u).test(text)) {
     throw new AccountsError(`${label} must be ${multiline ? "text" : "single-line text"} up to ${max} characters.`);
   }
   return text;

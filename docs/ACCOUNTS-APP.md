@@ -121,15 +121,48 @@ a per-file hash for exact retries, not the uploaded files.
   for editing, validation and reports. Every category has **Other** (including Income, where it replaces “Other income”).
   Choose it deliberately; ambiguity stays **Needs review**. A blank category or subcategory on income, expenses or
   refunds remains in review, even after saving other fields. A transfer or savings movement doesn't need a category.
-- The row you edit becomes **Operator-approved**. To classify other rows, open **Choose past matches**, select specific
-  rows from the bounded preview (up to 25), or explicitly apply to all eligible matches. Read the projected effect before
-  saving. Those rows are marked **Automatic**, not approved. Previously operator-approved rows are never changed in bulk.
-- To teach future imports, check **Save and enable this rule**. This matches the **same account**, **same direction** and
-  **same original details**, ignoring case and repeated whitespace. It does not strip reference suffixes or match similar
-  merchants. There is no model training or provider call. Future hits are **Automatic** and can be edited individually.
-- **Rules** can pause/resume future application without changing earlier rows. **Edit rule** takes you to its example.
-  Saving a rule again for the same match replaces its result; optionally select older automatic rows to update as well.
-  If you made a mistake, correct the classification or rule and preview a new backfill. There is no undo history.
+- The transaction you explicitly save from the ledger becomes **Operator-approved**. To teach future imports, also check
+  **Save and enable this rule**. Both match modes are scoped to the example's **account and money direction**. **Exact details**
+  is the default: NFC-normalize the original details, trim surrounding whitespace, collapse runs of whitespace to one
+  space and ignore case. Exact does not remove suffixes. **Regex on original details** can match variable suffixes.
+- Changing mode or pattern clears the selection. Click **Preview matches** to validate the draft and see the most recent
+  eligible rows and the number of protected matches. Select individual rows (up to 25); exact mode also offers an explicit
+  **Apply to all eligible past matches** option. Regex backfill applies only to the rows you can see and select;
+  narrow the pattern to surface older matches if the preview is full. Read the projected effect before saving. This is an explicit decision about older rows, not an import: it can reclassify a selected
+  **Automatic** row even if another rule would win on import. Previously **Operator-approved** rows are never changed in
+  bulk. Previewing alone never changes any transactions or rules.
+- For new imports, an **active exact rule wins**. Otherwise the **oldest matching active regex rule** wins (the lowest regex
+  priority number in **Rules**). Paused rules are skipped, so pausing a rule may reveal a fallback. Pattern edits and
+  pause/resume do not move a regex rule in priority; switching into regex creates a new priority. The same resolver is
+  used for preview and commit. Preview again if the rule decision for any new row changes, even outside the import sample.
+  Future hits are **Automatic**, not approved, and can still be edited individually. No model is trained or called.
+- **Rules** can pause/resume future application without changing earlier rows. **Edit rule** loads the rule's saved fields,
+  not the classification currently on its example transaction. Saving from **Rules** keeps the example and the rule's
+  paused/active state unchanged; any backfill must be selected separately. In the ledger, teaching the same exact key or
+  identical regex text again updates and enables that rule rather than creating a duplicate. If the preview changes before
+  saving, preview matches again and reselect the rows. There is no undo history.
+
+### Regex syntax and limits
+
+The regex runs on **original details**, not the merchant, payment type or the normalized exact key. Leading and trailing
+spaces, repeated whitespace, and line breaks in CSV details matter. It searches anywhere in that text unless you use `^`
+(absolute start) or `$` (absolute end, even when details contain line breaks). ASCII letters match either case. Other characters
+are case-sensitive and aren't Unicode-normalized. Enter the pattern without slash delimiters or flags. The pattern must
+match the example shown in the editor.
+
+- Use literal text, `.` (one Unicode character except CR, LF or Unicode line/paragraph separators), classes such as
+  `[A-Z0-9]` or `[^0-9]`, and ASCII shorthands `\d` (digits), `\w` (letters, digits and underscore) and `\s` (space,
+  tab, LF, CR, vertical tab and form feed). Inside brackets, use literals and ascending ASCII letter/digit ranges, not
+  shorthand classes. Escape literal brackets and hyphens inside a class.
+- Use `?` (zero or one), `*` (zero or more), or `+` (one or more) directly after a literal, dot or class. Escape special
+  characters for literals, e.g. `\.` and `\\`. Use `\t`, `\r` and `\n` for tab, carriage return and line feed. Groups,
+  alternatives (`|`), counted repeats (`{n}`), backreferences, lookaround and flags aren't supported, nor are patterns
+  that can match an empty string.
+- For example, `^AMAZON MKTPLACE EXAMPLE[0-9]+$` matches both `AMAZON MKTPLACE EXAMPLE123` and
+  `AMAZON MKTPLACE EXAMPLE456`. With the anchors it does not match a longer description containing those words.
+- Patterns are single-line, up to 160 UTF-16 units, with at most 16 regex rules (including paused rules) per account and
+  money direction. The matcher doesn't backtrack and limits total work per operation. If a broad pattern or batch reaches
+  that limit, nothing is saved. Narrow the pattern with a literal prefix, pause broad rules, or preview smaller import batches.
 
 ## Read the overview
 
@@ -156,8 +189,10 @@ a per-file hash for exact retries, not the uploaded files.
 for Faux, or `apps/accounts/` under the configured data directory). It is not part of `/upgrade`'s conversation backup.
 For a private backup, stop the aipatty server cleanly, wait for it to exit, then copy `accounts.sqlite` to a securely
 stored location. Don't copy just the main SQLite file while the server is running (recent writes can be in its WAL).
-The data lives outside a release and survives restarts and release switches. Before a manual downgrade that keeps the
-conversation database but removes Accounts support, `/disconnect accounts` on connected branches first.
+The data lives outside a release and survives restarts and release switches. The regex-rule migration adds new storage
+without rewriting ledger rows or exact rules. An older release with Accounts still uses exact rules only; it does not apply
+regex rules. Before a manual downgrade that keeps the conversation database but removes Accounts support,
+`/disconnect accounts` on connected branches first.
 
 Use only the existing private SSH forward or tailnet access. Accounts uses aipatty's same Host, Origin and content
 security policy; there is no extra login, port, external analytics or public link. In the Accounts page, CSV,
