@@ -53,17 +53,32 @@ export const accountsApp: ConnectedApp = {
               sendJson(res, 200, path.endsWith("preview") ? store.previewBatchImport(body) : store.commitBatchImport(body));
               return;
             }
-            const edit = /^\/api\/transactions\/([1-9]\d{0,4})$/u.exec(path);
+            const edit = /^\/api\/transactions\/([1-9]\d{0,4})(\/preview)?$/u.exec(path);
             if (edit) {
-              requireMethod(req, res, "GET", "PUT");
               const id = Number(edit[1]);
-              sendJson(res, 200, req.method === "GET" ? store.editPreview(id) : store.edit(id, await jsonBody(req)));
+              if (edit[2]) {
+                requireMethod(req, res, "POST");
+                sendJson(res, 200, store.editPreview(id, await jsonBody(req)));
+              } else {
+                requireMethod(req, res, "GET", "PUT");
+                sendJson(res, 200, req.method === "GET" ? store.editPreview(id) : store.edit(id, await jsonBody(req)));
+              }
               return;
             }
-            const rule = /^\/api\/rules\/([1-9]\d{0,4})$/u.exec(path);
+            const rule = /^\/api\/(rules|regex-rules)\/([1-9]\d{0,14})(\/preview)?$/u.exec(path);
             if (rule) {
-              requireMethod(req, res, "PUT");
-              sendJson(res, 200, store.pauseRule(Number(rule[1]), await jsonBody(req)));
+              const ref = { matchMode: rule[1] === "rules" ? "exact" : "regex", id: Number(rule[2]) } as const;
+              if (rule[3]) {
+                requireMethod(req, res, "POST");
+                sendJson(res, 200, store.rulePreview(ref, await jsonBody(req)));
+              } else {
+                requireMethod(req, res, "GET", "PUT");
+                if (req.method === "GET") sendJson(res, 200, store.rulePreview(ref));
+                else {
+                  const body = await jsonBody(req);
+                  sendJson(res, 200, Object.hasOwn(body, "paused") ? store.pauseRule(ref.id, body, ref.matchMode) : store.editRule(ref, body));
+                }
+              }
               return;
             }
             if (path === "/api/reset") {
@@ -93,7 +108,8 @@ export const accountsApp: ConnectedApp = {
                 }));
                 return;
               case "/api/rules":
-                sendJson(res, 200, store.rules(query.offset));
+                // An older open tab only knows how to act on exact rule IDs.
+                sendJson(res, 200, store.rules(query.offset, query.matchModes === "all"));
                 return;
               default: throw new HttpError(404, "Accounts page not found");
             }

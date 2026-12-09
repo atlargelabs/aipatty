@@ -336,8 +336,8 @@ notice to resend.
 
 Open `/apps/accounts/` on the private aipatty listener, or send `/connect accounts` while idle and tap **Accounts**
 above that branch's chat. Preview CSVs and searchable PDFs together for one account and currency, then confirm the batch
-once. Review the ledger with an editable Merchant suggestion when no merchant is saved, and optionally teach exact-in-account
-rules for future imports. The overview separates income, spending after refunds, savings and unassigned money, one
+once. Review the ledger with an editable Merchant suggestion when no merchant is saved, and optionally teach exact or
+regex rules for future imports in the same account and direction. The overview separates income, spending after refunds, savings and unassigned money, one
 currency at a time. Every category has an explicit **Other**; an unknown category stays in review.
 
 See the [Accounts guide](docs/ACCOUNTS-APP.md) for import formats, provider consent, overlap checks, and private
