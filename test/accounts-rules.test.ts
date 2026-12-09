@@ -185,6 +185,8 @@ test("Accounts edits the chosen rule independently of its example and retains re
   assert.ok(Number(cafeRegex.id) > id);
   switchMode({ matchMode: "regex", id: Number(cafeRegex.id) }, exact);
   assert.equal(store.editPreview(cafe).rule?.paused, 1);
+  assert.notEqual(store.editPreview(cafe).rule?.id, cafeExact.id);
+  assert.throws(() => store.pauseRule(cafeExact.id, { paused: false }), /not found/, "an open tab cannot pause a replacement under a recycled ID");
   assert.equal(row(store, "cafe").merchant, "Exact cafe");
 });
 
@@ -204,16 +206,24 @@ test("Accounts validates shared regex work and rule-count limits without partial
   assert.equal(commit(store, many).added, 90);
   assert.throws(() => store.rulePreview(ref, heavy), /work limit/);
   assert.equal(store.rulePreview(ref).token, null, "the editor can still open so the offending pattern can be changed");
-  for (let i = 0; i < regexRuleLimit - 1; i++) teach(store, seed, "Bounded example", draft(`^AB${"x?".repeat(i)}$`));
-  assert.throws(() => teach(store, seed, "Not saved", draft("^A[B]$")), /already have 16 regex rules/);
-  assert.equal(store.rules(undefined).rows.length, regexRuleLimit);
+  for (let i = 0; i < regexRuleLimit; i++) teach(store, seed, "Bounded example", draft(`^AB${"x?".repeat(i)}$`));
+  assert.throws(() => teach(store, seed, "Not saved", draft("^A[B]$")), /already have 16 active regex rules/);
+  assert.throws(() => store.pauseRule(ref.id, { paused: false }, "regex"), /already have 16 active regex rules/);
   teach(store, seed, "Updated existing", draft("^AB$"));
   assert.equal(store.editPreview(seed).row.merchant, "Updated existing");
+  const paused = store.rules(undefined).rows.find(rule => rule.pattern === "^AB$")!;
+  store.pauseRule(Number(paused.id), { paused: true }, "regex");
+  teach(store, seed, "Replacement", draft("^A[B]$"));
+  assert.throws(() => teach(store, seed, "Not re-enabled", draft("^AB$")), /already have 16 active regex rules/);
+  const replacement = store.rules(undefined).rows.find(rule => rule.pattern === "^A[B]$")!;
+  store.pauseRule(Number(replacement.id), { paused: true }, "regex");
+  assert.deepEqual(store.pauseRule(ref.id, { paused: false }, "regex"), { paused: false });
+  assert.equal(store.rules(undefined).rows.filter(rule => !rule.paused).length, regexRuleLimit);
   assert.deepEqual(store.reset(), { deleted: 91 });
   assert.deepEqual(store.rules(undefined).rows, []);
 });
 
-test("Accounts adds regex storage to an exact-only ledger without rewriting data or breaking old exact SQL", async t => {
+test("Accounts migrates an exact-only ledger without changing records or breaking old exact SQL", async t => {
   const dir = await fixture(t);
   const path = join(dir, "accounts.sqlite");
   const legacy = new DatabaseSync(path);
@@ -253,6 +263,7 @@ test("Accounts adds regex storage to an exact-only ledger without rewriting data
     assert.equal(store.previewImport(input(tx("  AMAZON  mktplace example123", "normalized"))).sample[0].classification?.merchant, "Legacy exact");
     assert.equal(store.previewImport(input(tx("PAUSED fixture", "held"))).automatic, 0);
     assert.equal(store.editPreview(initial.id).rule?.id, 9);
+    assert.equal(store.rules(undefined).rows.find(rule => rule.id === 10)?.paused, 1);
     teach(store, initial.id, "New regex", anchored);
   } finally { store.close(); }
 
@@ -270,5 +281,7 @@ test("Accounts adds regex storage to an exact-only ledger without rewriting data
       ON CONFLICT (account_id, descriptor_key, incoming) DO UPDATE SET merchant = excluded.merchant;
       DELETE FROM rules; DELETE FROM batches; DELETE FROM transactions; DELETE FROM accounts;`);
     assert.equal(rolledBack.prepare("SELECT count(*) AS n FROM regex_rules").get()?.n, 0, "old Reset cascades to regex rules");
+    assert.ok(Number(rolledBack.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'rules'").get()?.seq) >= 10,
+      "the copied exact IDs are not reused even after an old release resets the ledger");
   } finally { rolledBack.close(); }
 });

@@ -161,8 +161,8 @@ match the example shown in the editor.
   that can match an empty string.
 - For example, `^AMAZON MKTPLACE EXAMPLE[0-9]+$` matches both `AMAZON MKTPLACE EXAMPLE123` and
   `AMAZON MKTPLACE EXAMPLE456`. With the anchors it does not match a longer description containing those words.
-- Patterns are single-line, up to 160 UTF-16 units, with at most 16 regex rules (including paused rules) per account and
-  money direction. The matcher doesn't backtrack and limits total work per operation. If a broad pattern or batch reaches
+- Patterns are single-line, up to 160 UTF-16 units, with at most 16 **active** regex rules per account and money direction.
+  Pause a rule to make room for another. The matcher doesn't backtrack and limits total work per operation. If a broad pattern or batch reaches
   that limit, nothing is saved. Try an anchored literal prefix or use Exact details. For imports, you can also pause broad
   rules or preview smaller batches.
 
@@ -191,9 +191,9 @@ match the example shown in the editor.
 for Faux, or `apps/accounts/` under the configured data directory). It is not part of `/upgrade`'s conversation backup.
 For a private backup, stop the aipatty server cleanly, wait for it to exit, then copy `accounts.sqlite` to a securely
 stored location. Don't copy just the main SQLite file while the server is running (recent writes can be in its WAL).
-The data lives outside a release and survives restarts and release switches. The regex-rule migration adds new storage
-without rewriting ledger rows or exact rules. An older release with Accounts still uses exact rules only; it does not apply
-regex rules. Before a manual downgrade that keeps the conversation database but removes Accounts support,
+The data lives outside a release and survives restarts and release switches. The regex-rule migration adds new storage,
+leaves ledger rows untouched, and keeps existing exact rules and their IDs. IDs are not reused after conversion or reset.
+An older release with Accounts still uses exact rules only; it does not apply regex rules. Before a manual downgrade that keeps the conversation database but removes Accounts support,
 `/disconnect accounts` on connected branches first.
 
 Use only the existing private SSH forward or tailnet access. Accounts uses aipatty's same Host, Origin and content

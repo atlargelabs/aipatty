@@ -6,6 +6,14 @@ import { AccountsError, categoryPair, classification, currency, key, maxLedger, 
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
 import { compileRulePattern, regexBudget } from "./rule-pattern.ts";
 
+const exactRulesSchema = `CREATE TABLE IF NOT EXISTS rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL REFERENCES accounts(id),
+    descriptor_key TEXT NOT NULL, incoming INTEGER NOT NULL,
+    example_id INTEGER NOT NULL REFERENCES transactions(id),
+    kind TEXT NOT NULL, category TEXT, subcategory TEXT, merchant TEXT, paused INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account_id, descriptor_key, incoming)
+  ) STRICT;`;
+
 const schema = `
   CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE, currency TEXT NOT NULL
@@ -25,14 +33,8 @@ const schema = `
     account_id INTEGER NOT NULL REFERENCES accounts(id), digest TEXT NOT NULL,
     PRIMARY KEY (account_id, digest)
   ) STRICT;
-  CREATE TABLE IF NOT EXISTS rules (
-    id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
-    descriptor_key TEXT NOT NULL, incoming INTEGER NOT NULL,
-    example_id INTEGER NOT NULL REFERENCES transactions(id),
-    kind TEXT NOT NULL, category TEXT, subcategory TEXT, merchant TEXT, paused INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (account_id, descriptor_key, incoming)
-  ) STRICT;
-  -- Additive migration: older releases still see only exact rules and can reset the ledger.
+  ${exactRulesSchema}
+  -- Older releases still see only exact rules and can reset the ledger.
   CREATE TABLE IF NOT EXISTS regex_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     pattern TEXT NOT NULL, incoming INTEGER NOT NULL,
@@ -40,6 +42,7 @@ const schema = `
     kind TEXT NOT NULL, category TEXT, subcategory TEXT, merchant TEXT, paused INTEGER NOT NULL DEFAULT 0,
     UNIQUE (account_id, incoming, pattern)
   ) STRICT;
+  CREATE INDEX IF NOT EXISTS regex_rules_active ON regex_rules(account_id, incoming, id) WHERE paused = 0;
   CREATE INDEX IF NOT EXISTS transactions_scope_recent ON transactions(account_id, (amount_in > 0), day DESC, statement_time DESC, id DESC);
 `;
 
@@ -115,7 +118,18 @@ export function openAccountsStore(dir: string) {
   const db = new DatabaseSync(join(dir, "accounts.sqlite"));
   try {
     db.exec("PRAGMA journal_mode = WAL;");
-    db.exec(schema);
+    atomic(() => {
+      db.exec(schema);
+      const { sql } = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'rules'").get()!;
+      if (!/\bAUTOINCREMENT\b/iu.test(String(sql))) {
+        // Preserve rule IDs, but never reuse them after a conversion or reset:
+        // older Rules tabs can still address those IDs when pausing a rule.
+        const columns = "id, account_id, descriptor_key, incoming, example_id, kind, category, subcategory, merchant, paused";
+        db.exec(`ALTER TABLE rules RENAME TO legacy_rules; ${exactRulesSchema}
+          INSERT INTO rules (${columns}) SELECT ${columns} FROM legacy_rules;
+          DROP TABLE legacy_rules;`);
+      }
+    });
   } catch (error) { db.close(); throw error; }
 
   function atomic<T>(run: () => T): T {
@@ -332,6 +346,14 @@ export function openAccountsStore(dir: string) {
     return { currency: currency(input.currency), transactions: rows.slice(0, 10), more: rows.length > 10 };
   }
 
+  function checkRegexCapacity(accountId: SQLInputValue, incoming: SQLInputValue) {
+    const { count } = db.prepare("SELECT count(*) AS count FROM regex_rules WHERE account_id = ? AND incoming = ? AND paused = 0")
+      .get(accountId, incoming)!;
+    if (Number(count) >= regexRuleLimit) {
+      throw new AccountsError(`This account and direction already have ${regexRuleLimit} active regex rules. Pause an active regex rule in Rules, then try again.`);
+    }
+  }
+
   function getRule({ matchMode, id }: RuleRef) {
     const rule = db.prepare(`SELECT ${ruleColumns(matchMode)} FROM ${ruleTable[matchMode]} WHERE id = ?`).get(id) as Rule | undefined;
     if (!rule) throw new AccountsError("This rule was not found. Reload the rules list.");
@@ -400,7 +422,7 @@ export function openAccountsStore(dir: string) {
 
   function applyEdit({ preview, scope, descriptor, clause, args }: ReturnType<typeof editor>, input: Record<string, unknown>) {
     const { row, rule, target, matchMode, pattern, matches, token } = preview;
-    if (input.token !== token) throw new AccountsError("This edit preview has changed. Preview matches again before saving.");
+    if (input.token !== token) throw new AccountsError("This edit preview has changed. Preview matches again, or close and reopen the editor to get a fresh preview.");
     const fields = classification(input, row.amountIn);
     const selection = input.past ?? [];
     const allowed = new Set(matches.map(row => row.id));
@@ -420,6 +442,8 @@ export function openAccountsStore(dir: string) {
       const table = ruleTable[matchMode];
       const matcher = pattern ?? descriptor;
       const paused = target?.paused ?? 0;
+      const previous = rule ?? (target?.matchMode === matchMode ? target : undefined);
+      if (matchMode === "regex" && paused === 0 && previous?.paused !== 0) checkRegexCapacity(...scope);
       if (rule) {
         db.prepare(`UPDATE ${table} SET example_id = ?, kind = ?, category = ?, subcategory = ?, merchant = ?, paused = ? WHERE id = ?`)
           .run(row.id, ...values, paused, rule.id);
@@ -427,10 +451,6 @@ export function openAccountsStore(dir: string) {
         db.prepare(`UPDATE ${table} SET ${ruleKey[matchMode]} = ?, kind = ?, category = ?, subcategory = ?, merchant = ? WHERE id = ?`)
           .run(matcher, ...values, target.id);
       } else {
-        if (matchMode === "regex" && Number(db.prepare("SELECT count(*) AS count FROM regex_rules WHERE account_id = ? AND incoming = ?")
-          .get(...scope)!.count) >= regexRuleLimit) {
-          throw new AccountsError(`This account and direction already have ${regexRuleLimit} regex rules. Edit an existing pattern or change a regex rule to Exact details before adding another.`);
-        }
         db.prepare(`INSERT INTO ${table} (account_id, incoming, ${ruleKey[matchMode]}, example_id, kind, category, subcategory, merchant, paused)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...scope, matcher, row.id, ...values, paused);
         if (target) db.prepare(`DELETE FROM ${ruleTable[target.matchMode]} WHERE id = ?`).run(target.id);
@@ -461,10 +481,17 @@ export function openAccountsStore(dir: string) {
   }
 
   function pauseRule(id: number, input: Record<string, unknown>, matchMode: MatchMode = "exact") {
-    if (typeof input.paused !== "boolean") throw new AccountsError("Choose whether to pause this rule.");
-    const result = db.prepare(`UPDATE ${ruleTable[matchMode]} SET paused = ? WHERE id = ?`).run(Number(input.paused), id);
-    if (!result.changes) throw new AccountsError("This rule was not found. Reload the rules list.");
-    return { paused: input.paused };
+    const { paused } = input;
+    if (typeof paused !== "boolean") throw new AccountsError("Choose whether to pause this rule.");
+    return atomic(() => {
+      if (!paused && matchMode === "regex") {
+        const rule = db.prepare("SELECT account_id, incoming FROM regex_rules WHERE id = ? AND paused = 1").get(id);
+        if (rule) checkRegexCapacity(rule.account_id, rule.incoming);
+      }
+      const result = db.prepare(`UPDATE ${ruleTable[matchMode]} SET paused = ? WHERE id = ?`).run(Number(paused), id);
+      if (!result.changes) throw new AccountsError("This rule was not found. Reload the rules list.");
+      return { paused };
+    });
   }
 
   /** Empties the ledger. Rules point at an example transaction and import digests would make a re-import look like a retry, so they go too. */
