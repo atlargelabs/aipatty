@@ -449,7 +449,14 @@ test("Accounts PDF runs five requests at once and refuses a sixth, fails closed 
     assert.equal(preview.additions, 1);
   } finally { release.resolve(); }
   for (const response of await Promise.all(held)) await responseStatus(response, 502, /Waiting for PDF model response .*selected model request failed/);
+  // A 0.00 entry is dropped, not a reason to reject the statement.
+  const zero = ["2026-02-08", "DR", "Example waived fee", "0", "0.00"];
+  faux.setResponses([fauxAssistantMessage(complete("GBP", [splitRows[0], zero, ["2026-02-08", "DR", "Example waived fee", "0.00", "0"], splitRows[1]]))]);
+  const kept = await responseStatus(await run(), 200);
+  assert.deepEqual(kept.rows.map((row: { details: string }) => row.details), [splitRows[0][2], splitRows[1][2]]);
+  assert.doesNotMatch(kept.csv, /waived fee/);
   const invalid = [
+    [fauxAssistantMessage(complete("GBP", [zero])), /invalid transaction data/],
     [fauxAssistantMessage(good, { stopReason: "length" }), /stopped at its output limit/],
     [fauxAssistantMessage('{"status":"incomplete"}'), /did not return a complete set/],
     [fauxAssistantMessage('not JSON: Private diagnostic marker'), /invalid transaction data/],

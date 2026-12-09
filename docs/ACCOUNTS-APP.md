@@ -48,7 +48,8 @@ this is not a guarantee about provider retention. Use CSV if you want to keep th
 
 The model reads transaction dates, types, details and amounts by column, including signed amounts when the direction
 is clear and dates that a statement prints once per group and does not repeat after a page break. It uses the images
-for layout and the text for exact digits. Balances (including blank cells), headers and totals are not transactions.
+for layout and the text for exact digits. Balances (including blank cells), headers and totals are not transactions. Entries printed with a zero amount, such
+as a waived £0.00 fee, are left out, because every ledger row must move money.
 There is no local statement parser and Accounts does not check the model's reading against the PDF; it rejects only
 failed, incomplete or malformed results. A valid-looking result can still miss a row or get it wrong. Compare
 **all extracted transactions** to the original, including the row count, dates, types, details, amounts and directions.
