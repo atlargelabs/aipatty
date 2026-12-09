@@ -9,6 +9,7 @@ import { currencies, validDay, type Currency } from "./model.ts";
 const maxPdfBytes = 5 * 1024 * 1024;
 const maxTextBytes = 96 * 1024;
 const maxPages = 24;
+const maxConcurrent = 5; // PDFs in flight on this host; the page runs a batch at this width.
 const maxPageImageBytes = 1024 * 1024;
 const imageDpi = 100; // Enough to read statement print; a page is roughly 150 KiB as PNG.
 const maxRows = 400;
@@ -231,12 +232,12 @@ async function modelReply(chat: AppChat, model: Model<Api>, text: string, images
   return result.reply;
 }
 
-/** No ledger, uploads store or conversation writes. Keep only one PDF job in flight on this host. */
+/** No ledger, uploads store or conversation writes. Keep at most `maxConcurrent` PDF jobs in flight on this host. */
 export function pdfImport(
   chat: AppChat, checkAccount: (name: string, currency: string | null) => { selectedCurrency: Currency },
   after = AbortSignal.timeout, // Tests can fire timers once a fixture reaches the stage being tested.
 ) {
-  let busy = false;
+  let inFlight = 0;
   async function selected(branch: string | null, stage: typeof disclosure | typeof lookup) {
     const fail = (detail: string) => new HttpError(503, `${stage} — ${detail}`);
     let model;
@@ -261,7 +262,7 @@ export function pdfImport(
     if (req.method === "GET") {
       const { provider, modelId, consent } = await untilAbort(after(disclosureTimeoutMs), () => selected(branch, disclosure),
         () => new HttpError(504, `${disclosure} — checking the selected model took more than ${disclosureTimeoutMs / 1_000} seconds. Try again or use a CSV.`));
-      sendJson(res, 200, { provider, modelId, consent, consentHeader, accountHeader, maxPdfBytes, timeoutMs });
+      sendJson(res, 200, { provider, modelId, consent, consentHeader, accountHeader, maxPdfBytes, timeoutMs, maxConcurrent });
       return;
     }
     const deadlineAt = performance.now() + timeoutMs;
@@ -276,8 +277,8 @@ export function pdfImport(
     try { account = decodeURIComponent(names[0]); }
     catch { throw new HttpError(400, "Enter a valid Accounts account name."); }
     const { selectedCurrency: code } = checkAccount(account, params.get("currency"));
-    if (busy) throw new HttpError(429, "A PDF is already being processed. Wait for it to finish or use a CSV.");
-    busy = true;
+    if (inFlight >= maxConcurrent) throw new HttpError(429, `${maxConcurrent} PDFs are already being processed. Wait for one to finish or use a CSV.`);
+    inFlight++;
     const controller = new AbortController();
     const cancel = () => controller.abort();
     res.once("close", cancel);
@@ -303,7 +304,7 @@ export function pdfImport(
     } finally {
       cancel();
       res.off("close", cancel);
-      busy = false;
+      inFlight--;
     }
   };
 }

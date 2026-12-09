@@ -265,26 +265,48 @@ $("import-form").addEventListener("submit", async event => {
       if (signal.aborted) return;
       keepCsv(index, csv);
     }
-    for (const [index, file] of files.entries()) {
-      if (!isPdf(file)) continue;
-      current = fileLabel(file, index);
-      extracting = true;
-      setStatus("import-status", `${current} — Extracting PDF transactions for review…`);
-      const result = await request("import/pdf", { branch, currency: selection.currency }, {
-        method: "POST", body: file, headers: {
-          "Content-Type": "application/pdf", [accepted.consentHeader]: accepted.consent,
-          [accepted.accountHeader]: encodeURIComponent(selection.account),
-        },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(accepted.timeoutMs + pdfResponseGraceMs)]),
-      });
-      if (signal.aborted) return;
-      if (typeof result?.csv !== "string" || !Array.isArray(result.rows)) {
-        throw new Error("The browser received an unexpected PDF response from Accounts. Try again or use a CSV.");
-      }
-      keepCsv(index, result.csv);
-      extracted[index] = result.rows;
-    }
     current = "";
+    // Each PDF is its own request. Run up to the host's limit at once; the first failure cancels the rest.
+    const pdfs = [...files.entries()].filter(([, file]) => isPdf(file));
+    const siblings = new AbortController();
+    let next = 0, done = 0, failed;
+    const progress = () => setStatus("import-status", `Extracting PDF transactions for review — ${done} of ${pdfs.length} done…`);
+    const extractNext = async () => {
+      while (!failed && next < pdfs.length) {
+        const [index, file] = pdfs[next++];
+        try {
+          const result = await request("import/pdf", { branch, currency: selection.currency }, {
+            method: "POST", body: file, headers: {
+              "Content-Type": "application/pdf", [accepted.consentHeader]: accepted.consent,
+              [accepted.accountHeader]: encodeURIComponent(selection.account),
+            },
+            signal: AbortSignal.any([signal, siblings.signal, AbortSignal.timeout(accepted.timeoutMs + pdfResponseGraceMs)]),
+          });
+          if (typeof result?.csv !== "string" || !Array.isArray(result.rows)) {
+            throw new Error("The browser received an unexpected PDF response from Accounts. Try again or use a CSV.");
+          }
+          keepCsv(index, result.csv);
+          extracted[index] = result.rows;
+          done++;
+          if (!failed && !signal.aborted) progress();
+        } catch (error) {
+          if (!failed) {
+            failed = { label: fileLabel(file, index), error };
+            siblings.abort();
+          }
+        }
+      }
+    };
+    if (pdfs.length) {
+      extracting = true;
+      progress();
+      await Promise.all(Array.from({ length: Math.min(accepted.maxConcurrent, pdfs.length) }, extractNext));
+      if (signal.aborted) return;
+      if (failed) {
+        current = failed.label;
+        throw failed.error;
+      }
+    }
     validatingBatch = true;
     setStatus("import-status", "Validating the batch…");
     const data = await api("import/batch/preview", null, "POST", { ...selection, files: csvTexts }, signal);

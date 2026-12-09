@@ -3178,12 +3178,14 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   const choose = (files: string[]) => browser.chooseFiles(() => activate(browser, "#import-file"), files);
   const disclosure = (model: string) => wait(`document.querySelector('#pdf-consent-text').textContent.includes('faux/${model} for 2 selected PDFs')`);
   const observed: string[][] = [];
-  const responds = (rows: string[][]): FauxResponseFactory => ({ messages }, _options, _ctx, model) => {
-    observed.push([model.id, ...messages.filter(message => message.role === "user").map(message => contentText(message.content))]);
-    return fauxAssistantMessage(complete("GBP", rows));
+  // The two PDFs are extracted at the same time, so answer by what each request contains, not by arrival order.
+  const responds: FauxResponseFactory = ({ messages }, _options, _ctx, model) => {
+    const text = messages.filter(message => message.role === "user").map(message => contentText(message.content)).join("");
+    observed.push([model.id, text]);
+    return fauxAssistantMessage(complete("GBP", text.includes("Example separate statement row") ? extraRows : splitRows));
   };
   const holdFirstPdf = async () => {
-    faux.setResponses([responds(splitRows)]);
+    faux.setResponses([responds, responds]);
     await evaluate("window.holdReplyTo = 'pdf'");
     await tap("#pdf-consent");
     await tap("#preview-import");
@@ -3225,7 +3227,8 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   await wait("document.querySelector('#import-status').textContent.includes('Accept the disclosed model')");
   assert.equal(await evaluate("window.pdfPosts.length"), 0);
   await holdFirstPdf();
-  await wait("document.querySelector('#import-status').textContent.includes('File 1: 01-synthetic.pdf')");
+  assert.equal(await evaluate("window.pdfPosts.length"), 2, "the second PDF is uploaded while the first is still pending");
+  await wait("document.querySelector('#import-status').textContent.includes('1 of 2 done')");
   await evaluate("document.querySelector('#import-form').dispatchEvent(new Event('submit', { cancelable: true }))");
   await choose([csv, bad]);
   assert.equal(await evaluate("window.heldAborted && !document.querySelector('#pdf-consent').checked"), true);
@@ -3236,7 +3239,7 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   assert.match(await evaluate<string>("document.querySelector('#preview-summary').textContent"), /1 invalid/);
   assert.match(await evaluate<string>("document.querySelector('#preview-errors').innerText"), /Batch preview validation failed\. No files were imported/);
   assert.equal(await evaluate("document.querySelector('#commit-import').hidden"), true);
-  assert.equal(faux.state.callCount, 1, "neither the cancelled preview nor the CSV-only selection starts another PDF");
+  assert.equal(faux.state.callCount, 2, "neither the cancelled preview nor the CSV-only selection starts another PDF");
   assert.equal(await ledger(), 0);
 
   await choose([csv]);
@@ -3248,21 +3251,22 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   await evaluate("window.releaseReply()");
   await disclosure("faux-accounts");
   assert.equal(await evaluate("document.querySelector('#import-preview').hidden"), true, "a late preview cannot resurrect the stale selection");
-  await holdFirstPdf();
+  await tap("#pdf-consent");
   await host.setModel({ provider: "faux", modelId: "faux-1" }, branch);
-  await evaluate("window.releaseReply()");
-  await wait("document.querySelector('#import-status').textContent.includes('File 3: 03-synthetic.pdf — PDF model lookup — the selected PDF model changed')");
+  await tap("#preview-import");
+  await wait("/File [13]: 0[13]-synthetic\\.pdf — PDF model lookup — the selected PDF model changed/.test(document.querySelector('#import-status').textContent)");
   await disclosure("faux-1");
   assert.equal(await evaluate("document.querySelector('#import-preview').hidden && !document.querySelector('#pdf-consent').checked"), true);
-  assert.equal(faux.state.callCount, 2, "the second PDF was not sent to the newly selected model");
+  assert.equal(faux.state.callCount, 2, "no PDF was sent to the newly selected model without fresh consent");
 
-  faux.setResponses([responds(splitRows), responds(extraRows)]);
+  faux.setResponses([responds, responds]);
   await tap("#pdf-consent");
   await tap("#preview-import");
   await wait("!document.querySelector('#import-preview').hidden");
   assert.deepEqual(observed.map(([model]) => model), ["faux-accounts", "faux-accounts", "faux-1", "faux-1"]);
-  assert.match(observed[2][1], /Example last page row/);
-  assert.match(observed[3][1], /Example separate statement row/);
+  const lastTwo = observed.slice(2).map(([, text]) => text).sort((a, b) => Number(a.includes("separate")) - Number(b.includes("separate")));
+  assert.match(lastTwo[0], /Example last page row/);
+  assert.match(lastTwo[1], /Example separate statement row/);
   const posts = await evaluate<string[][]>("window.pdfPosts");
   assert.deepEqual(posts.slice(-2).map(([file]) => file), ["01-synthetic.pdf", "03-synthetic.pdf"]);
   assert.equal(posts.at(-1)![1], posts.at(-2)![1], "both PDFs used the same disclosed consent pin");

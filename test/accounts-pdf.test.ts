@@ -61,7 +61,7 @@ async function open(t: TestContext, deadlines?: ReturnType<typeof controlledDead
     const response = await fetch(base + "import/pdf" + (branch ? `?branch=${branch}` : ""));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
-    return await response.json() as { provider: string; modelId: string; consent: string; consentHeader: string; accountHeader: string; maxPdfBytes: number; timeoutMs: number };
+    return await response.json() as { provider: string; modelId: string; consent: string; consentHeader: string; accountHeader: string; maxPdfBytes: number; timeoutMs: number; maxConcurrent: number };
   }
   const extract = (pdf: Buffer, options: { consent?: string; branch?: number; currency?: string; account?: string; origin?: string; signal?: AbortSignal } = {}) => {
     const { consent, branch, currency = "GBP", account = "Example checking", origin: source = origin, signal } = options;
@@ -404,7 +404,6 @@ test("Accounts bounds disclosure, attributes the POST deadline to lookup or mode
     const held = run(client.signal);
     try {
       const modelSignal = await Promise.race([started.promise, held.then(res => assert.fail(`Model response ended early (${res.status})`))]);
-      await responseStatus(await run(), 429, /already being processed/);
       assert.equal(modelSignal.aborted, false);
       const deadline = await timer;
       if (stop === "deadline") {
@@ -425,27 +424,31 @@ test("Accounts bounds disclosure, attributes the POST deadline to lookup or mode
   assert.deepEqual(await ledger(), [], "neither timeouts nor a successful preview write to the ledger");
 });
 
-test("Accounts PDF has one in-flight request, fails closed on model errors or invalid rows, and leaves CSV available", integration, async t => {
+test("Accounts PDF runs five requests at once and refuses a sixth, fails closed on model errors or invalid rows, and leaves CSV available", integration, async t => {
   const { faux, disclose, extract, post, ledger } = await open(t);
   const { consent } = await disclose();
   const pdf = splitPdf();
   const run = () => extract(pdf, { consent });
   const good = complete("GBP", splitRows);
-  const entered = Promise.withResolvers<void>();
+  const { maxConcurrent } = await disclose();
+  assert.equal(maxConcurrent, 5);
+  let entered = 0;
   const release = Promise.withResolvers<void>();
-  faux.setResponses([async () => {
-    entered.resolve();
+  faux.setResponses(Array.from({ length: maxConcurrent }, () => async () => {
+    entered++;
     await release.promise;
     return fauxAssistantMessage("", { stopReason: "error", errorMessage: "Private diagnostic marker" });
-  }]);
-  const held = run();
+  }));
+  const held = Array.from({ length: maxConcurrent }, run);
   try {
-    await Promise.race([entered.promise, held.then(response => assert.fail(`PDF request finished before the model was called (${response.status})`))]);
-    await responseStatus(await run(), 429, /already being processed/);
+    await Promise.race([until(() => entered === maxConcurrent),
+      Promise.race(held).then(response => assert.fail(`A PDF request finished before every model call started (${response.status})`))]);
+    await responseStatus(await run(), 429, /5 PDFs are already being processed/);
+    assert.equal(faux.state.callCount, maxConcurrent, "the refused request does not reach the model");
     const preview = await responseStatus(await post("preview", { account: "Example", currency: "GBP", csv: "date,details,amount\n2026-01-01,Example CSV,-1" }), 200);
     assert.equal(preview.additions, 1);
   } finally { release.resolve(); }
-  await responseStatus(await held, 502, /Waiting for PDF model response .*selected model request failed/);
+  for (const response of await Promise.all(held)) await responseStatus(response, 502, /Waiting for PDF model response .*selected model request failed/);
   const invalid = [
     [fauxAssistantMessage(good, { stopReason: "length" }), /stopped at its output limit/],
     [fauxAssistantMessage('{"status":"incomplete"}'), /did not return a complete set/],
