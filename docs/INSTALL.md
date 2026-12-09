@@ -302,9 +302,10 @@ There is no bank login, file watcher or arbitrary server file access.
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
 on Debian/Ubuntu). Check `pdftotext -v` on the service account's `PATH` in the environment used to start aipatty.
 Restart with that `PATH` if needed. Leave OpenAI SDK debug logging disabled (`OPENAI_LOG=off` or unset).
-PDF extraction uses the saved branch or root model and existing Pi sign-in, with explicit consent to the disclosed
-model for each batch. The provider receives only extracted text and the extraction prompt, not the PDF files. The server
-allows up to five minutes per PDF, with shorter upload and Poppler limits. If a browser or proxy drops the request earlier,
+PDF extraction requires explicit consent to the saved branch or root model for each batch. Recognized grouped GBP
+statements are reconciled locally; other PDFs fall back to the disclosed model using existing Pi sign-in. The provider
+can receive the extracted text, selected currency and extraction prompt, not the PDF files. The server allows up to
+five minutes per PDF, with shorter upload and Poppler limits. If a browser or proxy drops the request earlier,
 it may not receive the server's stage-specific error; see [PDF limits and troubleshooting](ACCOUNTS-APP.md#searchable-pdf-optional).
 CSV and host startup do not need Poppler or model access. To run the synthetic PDF integration tests locally, use the same
 `pdftotext` on `PATH`; CI installs it explicitly. The tests use faux or intercepted model calls and no live provider credentials.

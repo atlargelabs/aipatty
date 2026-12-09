@@ -146,12 +146,12 @@ async function loadPdfModel() {
   $("pdf-disclosure").hidden = !count;
   if (!count) return;
   const selected = `${count} selected PDF${count === 1 ? "" : "s"}`;
-  setStatus("pdf-model-status", `${selected}. Checking which model will receive PDF text…`);
+  setStatus("pdf-model-status", `${selected}. Checking which model may receive PDF text…`);
   try {
     const model = await api("import/pdf", { branch });
     if (sequence !== modelSequence) return;
     pdfModel = model;
-    $("pdf-consent-text").textContent = `PDF text will be sent to ${model.provider}/${model.modelId} for ${selected}. I agree for this batch.`;
+    $("pdf-consent-text").textContent = `PDF text may be sent to ${model.provider}/${model.modelId} for ${selected}. I agree for this batch.`;
     $("pdf-consent-label").hidden = false;
     setStatus("pdf-model-status", "");
   } catch (error) {

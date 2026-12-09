@@ -25,9 +25,16 @@ export function syntheticPdf(pages: readonly string[]) {
   return Buffer.from(pdf);
 }
 
+const escape = (text: string) => text.replace(/[()\\]/gu, "\\$&");
 export function textPage(...lines: string[]) {
-  const escape = (line: string) => line.replace(/[()\\]/gu, "\\$&");
   return `BT /F1 8 Tf 30 750 Td 12 TL\n${lines.map(line => `(${escape(line)}) Tj T*`).join("\n")}\nET`;
+}
+
+// Draw each table cell at its own position so Poppler must reconstruct the whitespace between cells.
+export function gridPage(lines: string[], leading = 12) {
+  const operators = lines.flatMap((line, y) => [...line.matchAll(/\S+(?: \S+)*/gu)].map(cell =>
+    `1 0 0 1 ${(30 + cell.index * 4.8).toFixed(1)} ${750 - y * leading} Tm (${escape(cell[0])}) Tj`));
+  return `BT /F1 8 Tf\n${operators.join("\n")}\nET`;
 }
 
 const columns = (date: string, type: string, details: string, incoming = "", outgoing = "", balance = "") =>

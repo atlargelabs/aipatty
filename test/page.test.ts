@@ -2340,7 +2340,7 @@ test("Accounts PDF on a phone discloses the model and shows every candidate befo
   await browser.chooseFiles(() => activate(browser, "#import-file"), [pdf]);
   await wait("document.getElementById('pdf-model-status').textContent.includes('Synthetic disclosure failure')");
   await tap("#preview-import");
-  await wait("document.getElementById('pdf-consent-text').textContent.includes('PDF text will be sent to faux/faux-accounts')");
+  await wait("document.getElementById('pdf-consent-text').textContent.includes('PDF text may be sent to faux/faux-accounts')");
   await wait("document.getElementById('import-status').textContent.includes('Accept the disclosed model')");
   assert.equal(faux.state.callCount, 0);
   await tap("#pdf-consent");

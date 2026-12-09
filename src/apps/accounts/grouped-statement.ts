@@ -1,0 +1,235 @@
+import { validDay, type Currency } from "./model.ts";
+
+export type GroupedRow = [day: string, paymentType: string, details: string, amountIn: string, amountOut: string];
+type Statement = { rows: GroupedRow[]; openingMinor: bigint; closingMinor: bigint };
+type Cell = { text: string; start: number; end: number };
+type Money = { decimal: string; minor: bigint };
+const headings = /^ *(Date) {2,}(Payment +type +and +details) {2,}(Paid +out) {2,}(Paid +in) {2,}(Balance) *$/diu;
+const opening = /^(?:Balance +brought +forward|Opening +balance)$/iu;
+const closing = /^(?:Balance +carried +forward|Closing +balance)$/iu;
+const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".toLowerCase().split(" ");
+const datePart = "[0-9]{1,2} +[A-Za-z]{3}";
+const yearPart = "(?:[0-9]{4}|[0-9]{2})";
+const printedDate = new RegExp(`^(${datePart}) +(${yearPart})$`, "iu");
+const printedPeriod = new RegExp(`^(?:Statement period:? +)?(${datePart})(?: +(${yearPart}))? +to +(${datePart}) +(${yearPart})$`, "iu");
+const wiggle = 2; // Poppler's text grid may round the right edge of a value differently from the heading.
+
+function dayOf(date: string, year: string) {
+  const [day, month] = date.toLowerCase().split(/ +/u);
+  const n = months.indexOf(month) + 1;
+  const iso = `${year.length === 2 ? "20" + year : year}-${String(n).padStart(2, "0")}-${day.padStart(2, "0")}`;
+  return validDay(iso) ? iso : undefined;
+}
+
+function money(text: string) {
+  const value = /^(-?)(\d{1,12}|\d{1,3}(?:,\d{3}){1,3})\.(\d{2})$/u.exec(text);
+  if (!value) return;
+  const [, sign, pounds, pennies] = value;
+  const digits = pounds.replaceAll(",", "");
+  return { decimal: sign + digits + "." + pennies, minor: BigInt(sign + digits + pennies) };
+}
+
+function cells(line: string): Cell[] {
+  return [...line.matchAll(/\S+(?: \S+)*/gu)].map(m => ({ text: m[0], start: m.index, end: m.index + m[0].length }));
+}
+
+function layout(header: RegExpExecArray) {
+  const [, date, details, out, incoming, balance] = header.indices!;
+  const ends = [out[1], incoming[1], balance[1]];
+  if (ends.some((end, i) => i > 0 && end - ends[i - 1] <= 2 * wiggle)) return;
+  return { date: date[0], detailsEnd: details[1], moneyStart: out[0], ends };
+}
+
+type Layout = NonNullable<ReturnType<typeof layout>>;
+function readLine(line: string, grid: Layout) {
+  const parts = cells(line);
+  const values: (Money | undefined)[] = [];
+  let column = grid.ends.length;
+  while (parts.length) {
+    const last = parts.at(-1)!;
+    if (last.end <= grid.moneyStart) break;
+    const index = grid.ends.findIndex(end => Math.abs(end - last.end) <= wiggle);
+    const value = money(last.text);
+    if (index < 0 || index >= column || !value || index < 2 && value.minor <= 0n) return;
+    values[index] = value;
+    column = index;
+    parts.pop();
+  }
+  let day: string | undefined;
+  const first = parts[0];
+  if (first && first.start <= grid.date + wiggle) {
+    const match = printedDate.exec(first.text);
+    if (first.start < grid.date - wiggle || !match || !(day = dayOf(match[1], match[2]))) return;
+    parts.shift();
+  }
+  // A detached date or amount in the wrong column is not a fragment of the narrative.
+  if (parts.some(part => printedDate.test(part.text) || money(part.text))) return;
+  const [out, incoming, balance] = values;
+  return { parts, day, out, incoming, balance, body: parts.length ? line.slice(parts[0].start, parts.at(-1)!.end) : "" };
+}
+
+const pageLabel = /^Page(?: +Number)? *:? +(\d+)(?: +of +(\d+))?$/iu;
+const nextPage = /^\(continued on (?:the )?next page\)$/iu;
+const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
+const summaryLine = /^(Opening Balance|Closing Balance|Payments In|Payments Out):? +£?([-\d,.]+)$/iu;
+const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
+const otherMetadata = /^(?:(?:Sort *code|Account number|Contact tel|Text phone):? +[+\d][\d -]*|(?:IBAN|BIC):? +[A-Z]{2}[A-Z0-9 ]+|Currency:? +GBP)$/iu;
+const currencyCodes = new Set(Intl.supportedValuesOf("currency"));
+// Outside the table, don't treat lines with date, amount or heading cues as metadata or prose.
+const tableCue = /(?:\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b|^(?:\d{1,2} +[A-Za-z]{3,}\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b|Statement +(period|date)\b|Currency\b)|(?:^|\s)[-+£]?\d[\d,]*[.,]\d{1,3}(?![\d%]))/iu;
+const plain = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text);
+const foreignCurrency = (text: string) => [...text.matchAll(/\b[A-Z]{3}\b/gu)].some(m => m[0] !== "GBP" && currencyCodes.has(m[0]));
+
+type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string] };
+function preamble(lines: string[], summary: Summary, isPageLabel: (text: string) => boolean) {
+  function note(text: string) {
+    const total = summaryLine.exec(text);
+    if (total) {
+      const key = summaryKeys[total[1].toLowerCase() as keyof typeof summaryKeys];
+      const value = money(total[2]);
+      if (!value || summary[key] !== undefined && summary[key] !== value.minor) return false;
+      summary[key] = value.minor;
+      return true;
+    }
+    const period = printedPeriod.exec(text);
+    if (period) {
+      const [, from, fromYear, to, toYear] = period;
+      const end = dayOf(to, toYear);
+      const start = dayOf(from, fromYear ?? toYear);
+      if (!end || !start) return false;
+      const first = fromYear || start <= end ? start : dayOf(from, String(Number(end.slice(0, 4)) - 1));
+      if (!first || first > end || summary.period && (summary.period[0] !== first || summary.period[1] !== end)) return false;
+      summary.period = [first, end];
+      return true;
+    }
+    const asOf = printedDate.exec(text.replace(/^Statement date:? +/iu, ""));
+    if (/^Statement date:? +/iu.test(text)) return !!asOf && !!dayOf(asOf[1], asOf[2]);
+    return otherMetadata.test(text) || isPageLabel(text);
+  }
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text) continue;
+    if (note(text)) continue;
+    const first = cells(text)[0];
+    // The statement summary can run beside a mailing address, with a visible gap between them.
+    if (!plain(first.text) || pageLabel.test(text) || first.end < text.length && !note(text.slice(first.end).trimStart())) return false;
+  }
+  return true;
+}
+
+function informational(lines: string[], isPageLabel: (text: string) => boolean) {
+  const content = lines.map(line => line.trimEnd()).filter(line => line && !isPageLabel(line.trimStart()));
+  if (!content.length || !infoHeading.test(content[0].trimStart())) return false;
+  const margin = content[0].search(/\S/u);
+  return content.every(line => Math.abs(line.search(/\S/u) - margin) <= 1 && !pageLabel.test(line.trimStart()) &&
+    plain(line.trimStart()) && cells(line).length === 1);
+}
+
+/** Reads Poppler `pdftotext -layout -enc UTF-8` text. Returns all reconciled GBP rows, or undefined
+ * for an unrecognized or ambiguous document. No I/O. Callers apply the PDF and CSV import limits. */
+export function parseGroupedStatement(text: string, currency: Currency): Statement | undefined {
+  if (currency !== "GBP" || foreignCurrency(text) ||
+      /(?!£)\p{Sc}|[^\S \n\f]|[\u0000-\u0008\u000e-\u001f\u007f\uFFFD]|[\u{10000}-\u{10FFFF}]/u.test(text)) return;
+  const pages = text.split("\f");
+  if (pages.pop() !== "" || !pages.length) return;
+  const rows: GroupedRow[] = [];
+  const summary: Summary = {};
+  let info = false, carried = false, expectsTable = false;
+  let initial: bigint | undefined, running: bigint | undefined;
+  let paidIn = 0n, paidOut = 0n;
+  let day: string | undefined;
+  let typeOffset: number | undefined, detailsOffset: number | undefined;
+  for (const [p, page] of pages.entries()) {
+    const isPageLabel = (text: string) => {
+      const match = pageLabel.exec(text);
+      return !!match && Number(match[1]) === p + 1 && (!match[2] || Number(match[2]) === pages.length);
+    };
+    const lines = page.split("\n");
+    const head = lines.findIndex(line => headings.test(line));
+    if (head < 0) {
+      if (initial === undefined || expectsTable || !informational(lines, isPageLabel)) return;
+      info = true;
+      continue;
+    }
+    const grid = layout(headings.exec(lines[head])!);
+    if (info || initial !== undefined && !carried || !grid || !preamble(lines.slice(0, head), summary, isPageLabel)) return;
+    expectsTable = false;
+    let opened = false, closed = false;
+    let tx: { type: string; details: string[]; out?: Money; incoming?: Money; balance?: Money } | undefined;
+    const firstRow = rows.length;
+    function finish() {
+      if (!tx) return true;
+      if (!day || running === undefined || (tx.out === undefined) === (tx.incoming === undefined)) return false;
+      const credit = tx.incoming?.minor ?? 0n, debit = tx.out?.minor ?? 0n;
+      running += credit - debit;
+      if (tx.balance && tx.balance.minor !== running) return false;
+      paidIn += credit;
+      paidOut += debit;
+      rows.push([day, tx.type, tx.details.join("\n"), tx.incoming?.decimal ?? "0", tx.out?.decimal ?? "0"]);
+      tx = undefined;
+      return true;
+    }
+    for (let i = head + 1; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (closed) {
+        if (isPageLabel(trimmed)) continue;
+        if (nextPage.test(trimmed)) {
+          if (!carried || p === pages.length - 1) return;
+          expectsTable = true;
+          continue;
+        }
+        if (!informational(lines.slice(i), isPageLabel)) return;
+        break;
+      }
+      const row = readLine(line, grid);
+      if (!row) return;
+      if (opening.test(row.body) || closing.test(row.body)) {
+        if (row.out || row.incoming || !row.balance || !finish()) return;
+        if (opening.test(row.body)) {
+          if (opened || running !== undefined && (row.balance.minor !== running || /^Opening\b/iu.test(row.body))) return;
+          initial ??= row.balance.minor;
+          running = row.balance.minor;
+          opened = true;
+        } else {
+          if (!opened || row.balance.minor !== running || rows.length === firstRow) return;
+          closed = true;
+          carried = !/^Closing\b/iu.test(row.body);
+        }
+        // Dates on controls are validated as dates but do not start a date group.
+        continue;
+      }
+      if (!opened || row.out && row.incoming) return;
+      const [first, second] = row.parts;
+      const typeStart = first ? first.start - grid.date : 0;
+      const isType = first && (typeOffset === undefined || Math.abs(typeStart - typeOffset) <= 1);
+      if (isType) {
+        if (!second || second.start >= grid.detailsEnd || first.text.length > 8 || !finish() || !day && !row.day) return;
+        const detailStart = second.start - grid.date;
+        if (detailsOffset !== undefined && Math.abs(detailStart - detailsOffset) > 1) return;
+        // Learn the two starts from the first dated transaction, not the combined heading.
+        typeOffset ??= typeStart;
+        detailsOffset ??= detailStart;
+        if (row.day && day && row.day < day) return;
+        day = row.day ?? day;
+        tx = { type: first.text, details: [line.slice(second.start, row.parts.at(-1)!.end)],
+          out: row.out, incoming: row.incoming, balance: row.balance };
+      } else {
+        if (!tx || row.day || first && Math.abs(typeStart - detailsOffset!) > 1 ||
+            !first && (row.incoming || row.out || !row.balance || !(tx.out || tx.incoming))) return;
+        if ((row.out || row.incoming) && (tx.out || tx.incoming) || row.balance && tx.balance) return;
+        if (first) tx.details.push(row.body);
+        tx.out ??= row.out;
+        tx.incoming ??= row.incoming;
+        tx.balance ??= row.balance;
+      }
+    }
+    if (!closed) return;
+  }
+  if (initial === undefined || running === undefined || summary.opening !== undefined && summary.opening !== initial ||
+      summary.closing !== undefined && summary.closing !== running || summary.in !== undefined && summary.in !== paidIn ||
+      summary.out !== undefined && summary.out !== paidOut ||
+      summary.period && rows.some(([date]) => date < summary.period![0] || date > summary.period![1])) return;
+  return { rows, openingMinor: initial, closingMinor: running };
+}

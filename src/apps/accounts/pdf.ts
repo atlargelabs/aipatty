@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError, requireMethod, sendJson } from "../../http.ts";
 import type { AppChat } from "../app.ts";
 import { parseCsv } from "./csv.ts";
+import { parseGroupedStatement } from "./grouped-statement.ts";
 import { currencies, validDay, type Currency } from "./model.ts";
 
 const maxPdfBytes = 5 * 1024 * 1024;
@@ -113,6 +114,7 @@ function instructions(code: Currency) {
 Return only one JSON object, no Markdown: {"status":"complete","currency":"${code}","rows":[["YYYY-MM-DD","transaction type","transaction details","amount in","amount out"]]}.
 Each row must contain exactly five strings in that order. Use ISO calendar dates; infer a year or date/decimal convention only when the statement makes it clear. Keep type and details as printed (empty type only if absent); keep wrapped details, quotes and punctuation with their own transaction. Preserve statement order and duplicate transactions.
 The operator selected ${code}. Use it for unlabeled transaction amounts; if printed currency contradicts that selection or indicates mixed currencies, report incomplete. Never convert currencies. Use plain nonnegative decimal strings with a decimal dot, no signs, symbols or grouping, and at most ${currencies[code]} fractional digits. Exactly one side is positive and the unused side is "0". Map a single signed amount or credit/debit notation to the right direction only if the layout and sign convention are clear.
+Follow each page's own column positions and map amounts by the column, not the payment type. If the statement groups transactions by date, a blank date inherits the group's last printed transaction date, including on a continuation page when the group continues. Opening, closing, brought-forward and carried-forward balance dates are not new transaction dates. A transaction's amount may be printed on a later line of its description; join its lines before deciding an amount is missing. These are possible layouts, not rules for all banks. Ignore informational pages that contain no transactions.
 A balance column is optional and may be blank. Never infer an amount from a balance. Never emit balances, opening/closing balances, subtotals, headers, footers or other non-transactions.
 Return exactly {"status":"incomplete"} instead of partial rows if any transaction cannot be read confidently, any layout, date, currency or direction is unclear, any transaction is missing an amount or moves zero money, there are no transactions, there are more than ${maxRows} rows, or you cannot fit all rows in the response.`;
 }
@@ -129,9 +131,13 @@ function validateReply(reply: AssistantMessage, code: Currency) {
   if (result?.status === "incomplete") throw incomplete();
   if (result?.status !== "complete" || result.currency !== code || Object.keys(result).length !== 3 ||
       !Array.isArray(result.rows) || !result.rows.length) throw invalid();
-  if (result.rows.length > maxRows) throw tooLarge(`${maxRows} transactions`);
+  return validateRows(result.rows, code);
+}
+
+function validateRows(rows: unknown[], code: Currency) {
+  if (rows.length > maxRows) throw tooLarge(`${maxRows} transactions`);
   const lines = ["date,payment_type,details,amount_in,amount_out"];
-  for (const row of result.rows) {
+  for (const row of rows) {
     if (!Array.isArray(row) || row.length !== 5 || !row.every(value => typeof value === "string") || !validDay(row[0]) ||
         !row.slice(3).every(value => /^\d+(?:\.\d+)?$/u.test(value))) throw invalid();
     lines.push(row.map(value => '"' + value.replaceAll('"', '""') + '"').join(","));
@@ -140,7 +146,7 @@ function validateReply(reply: AssistantMessage, code: Currency) {
   let parsed;
   try { parsed = parseCsv(csv, code); }
   catch { throw invalid(); }
-  if (parsed.invalid || parsed.rows.length !== result.rows.length) throw invalid();
+  if (parsed.invalid || parsed.rows.length !== rows.length) throw invalid();
   return { csv, rows: parsed.rows };
 }
 
@@ -263,9 +269,18 @@ export function pdfImport(
       const text = await phase(conversion, () => searchableText(pdf, signal, after));
       const { model, consent } = await phase(lookup, () => selected(branch, lookup));
       if (accepted[0] !== consent) throw new HttpError(409, `${lookup} — the selected PDF model changed. Accept the newly disclosed model and try again.`);
-      const reply = await phase(waiting, () => modelReply(chat, model, text, code, signal));
-      const result = await phase(validation, async () => validateReply(reply, code));
-      sendJson(res, 200, result);
+      const local = await phase(validation, async () => {
+        const statement = parseGroupedStatement(text, code);
+        if (!statement) return;
+        try { return validateRows(statement.rows, code); }
+        catch (error) { if (!(error instanceof HttpError)) throw error; }
+      });
+      if (local) {
+        sendJson(res, 200, local);
+      } else {
+        const reply = await phase(waiting, () => modelReply(chat, model, text, code, signal));
+        sendJson(res, 200, await phase(validation, async () => validateReply(reply, code)));
+      }
     } finally {
       cancel();
       res.off("close", cancel);

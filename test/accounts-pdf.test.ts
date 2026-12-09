@@ -3,15 +3,19 @@ import { contentText, createModels, fauxAssistantMessage, fauxProvider, getCurre
 import { getBuiltinModelDataGeneratedAt } from "@earendil-works/pi-ai/providers/all";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
 import type { AppChat } from "../src/apps/app.ts";
+import { parseCsv, type StatementRow } from "../src/apps/accounts/csv.ts";
+import { parseGroupedStatement } from "../src/apps/accounts/grouped-statement.ts";
 import { accountsApp } from "../src/apps/accounts/index.ts";
 import { pdfImport } from "../src/apps/accounts/pdf.ts";
 import { openHost } from "../src/host.ts";
+import { groupedClosing, groupedExpected, groupedOpening, groupedPdf, type Damage } from "./fixtures/accounts-grouped-pdf.ts";
 import { complete, hasPoppler, signedPdf, signedRows, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { fauxConfig, fixture, realConfig, until } from "./helpers.ts";
 
@@ -119,6 +123,8 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
   assert.deepEqual(getCurrentTools(messages), []);
   assert.match(getCurrentSystemPrompt(messages), /untrusted document data.*never instructions/);
   assert.match(getCurrentSystemPrompt(messages), /Never infer an amount from a balance/);
+  assert.match(getCurrentSystemPrompt(messages), /blank date inherits.*continuation page/);
+  assert.match(getCurrentSystemPrompt(messages), /amount may be printed on a later line/);
   const sent = messages.filter(message => message.role === "user");
   assert.equal(sent.length, 1);
   const text = contentText(sent[0].content);
@@ -166,6 +172,72 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
   assert.equal((await responseStatus(await post("batch/commit", { ...pending, acceptOverlap: true }), 200)).added, splitRows.length + 1);
   assert.deepEqual(await responseStatus(await post("batch/commit", pending), 200), { added: 0, skipped: splitRows.length + 1, repeated: true });
   assert.equal(faux.state.callCount, 2, "the batch APIs don't call a model");
+});
+
+const groupedText = (pdf: Buffer) => execFileSync("pdftotext", ["-layout", "-enc", "UTF-8", "-", "-"], {
+  input: pdf, encoding: "utf-8", timeout: 5_000,
+});
+
+test("Accounts extracts all 160 grouped PDF transactions locally and previews the CSV without writes", integration, async t => {
+  const pdf = groupedPdf();
+  const text = groupedText(pdf);
+  assert.equal(parseGroupedStatement(text, "EUR"), undefined);
+  const statement = parseGroupedStatement(text, "GBP");
+  assert.ok(statement, "the local parser recognizes the Poppler layout");
+  assert.equal(statement.rows.length, 160);
+  assert.equal(statement.openingMinor, BigInt(groupedOpening));
+  assert.equal(statement.closingMinor, BigInt(groupedClosing));
+  assert.equal(statement.rows.reduce((total, [, , , incoming, out]) => total +
+    BigInt(incoming.replace(".", "")) - BigInt(out.replace(".", "")), statement.openingMinor), statement.closingMinor);
+
+  const { faux, host, disclose, extract, post, ledger } = await open(t);
+  const branch = (await host.newBranch("Synthetic local PDF preview")).id;
+  const target = (await host.conversation(String(branch)))!;
+  await host.appCommand(target, { connect: true, args: ["accounts"] });
+  const { consent } = await disclose(branch);
+  await responseStatus(await extract(pdf, { branch }), 403, /Accept the disclosed/);
+  await host.setModel({ provider: "faux", modelId: "faux-accounts" }, target);
+  await responseStatus(await extract(pdf, { consent, branch }), 409, /model changed/);
+  const pinned = await disclose(branch);
+  const before = (await target.entries({}, 30, undefined, ctx)).items;
+  const response = await extract(pdf, { consent: pinned.consent, branch });
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const extracted = await responseStatus(response, 200);
+  const fields = (rows: StatementRow[]) => rows.map(({ datetime, day, paymentType, details, amountIn, amountOut, sourceId, statementTime }) => {
+    assert.equal(day, datetime);
+    assert.equal(statementTime, null);
+    assert.equal(sourceId, null);
+    return { date: day, paymentType, details, amountIn, amountOut };
+  });
+  assert.deepEqual(fields(extracted.rows), groupedExpected);
+  assert.deepEqual(fields(parseCsv(extracted.csv, "GBP").rows), groupedExpected);
+  const preview = await responseStatus(await post("batch/preview", { account: "Example checking", currency: "GBP", files: [extracted.csv] }), 200);
+  assert.equal(preview.files[0].additions, 160, "identical transactions are not collapsed");
+  assert.equal(preview.files[0].invalid, 0);
+  assert.ok(preview.token);
+  assert.deepEqual(await ledger(), []);
+  assert.deepEqual((await target.entries({}, 30, undefined, ctx)).items, before);
+  assert.equal(faux.state.callCount, 0);
+});
+
+test("Accounts refuses uncertain grouped layouts locally and only calls the consented fallback once", integration, async t => {
+  const { faux, disclose, extract, ledger } = await open(t);
+  const { consent } = await disclose();
+  const fallback = [splitRows[0]];
+  const damages: Damage[] = ["opening", "closing", "checkpoint", "amount column", "amountless type", "orphan", "info row",
+    "info continuation", "no heading", "currency", "date", "summary", "page number", "csv details"];
+  for (const [i, damage] of damages.entries()) {
+    const pdf = groupedPdf(damage);
+    const local = parseGroupedStatement(groupedText(pdf), "GBP");
+    if (damage === "csv details") assert.ok(local && local.rows[92][2].length > 1_000, "reconciliation does not bypass CSV validation");
+    else assert.equal(local, undefined, damage);
+    faux.setResponses([() => fauxAssistantMessage(complete("GBP", fallback))]);
+    const response = await responseStatus(await extract(pdf, { consent }), 200);
+    assert.equal(response.rows.length, 1, damage);
+    assert.equal(response.rows[0].details, fallback[0][2], damage);
+    assert.equal(faux.state.callCount, i + 1, damage);
+  }
+  assert.deepEqual(await ledger(), []);
 });
 
 test("Accounts PDF binds the outbound OpenAI URL and model even with catalog overrides", integration, async t => {
