@@ -184,11 +184,13 @@ test("Accounts grouped parser rejects contextual denomination codes and unexpect
   for (const note of ["All transactions in usd unless otherwise noted", "Amounts are quoted in usd unless otherwise noted",
     "Transactions in cad apply here", "Payments in nzd will be indicated separately", "All transactions in xau where indicated",
     "All transactions settled in usd unless otherwise noted", "These records are maintained in usd for reporting",
+    "All transactions use usd for settlement", "All transactions use rub for settlement",
     "All transactions in\nusd unless otherwise noted", "All transactions in\n\n    usd unless otherwise noted",
     "These are quoted\nin usd unless otherwise noted"]) {
     assert.equal(parseGroupedStatement(`${note}\n${text}`, "GBP"), undefined, note);
   }
-  assert.ok(parseGroupedStatement(`Use the contact form in all cases.\n${text}`, "GBP"));
+  assert.ok(parseGroupedStatement(`Use the contact form in all cases.\nTry the help desk; ask for Bob.\n${text}`, "GBP"));
+  assert.ok(parseGroupedStatement(`Use the contact form in\n    all cases.\n${text}`, "GBP"));
   const controls = [0xfffd, 0x0b, 0x200b, ...Array.from({ length: 9 }, (_, i) => i),
     ...Array.from({ length: 18 }, (_, i) => i + 0x0e), ...Array.from({ length: 33 }, (_, i) => i + 0x7f)];
   for (const code of controls) {
@@ -203,6 +205,9 @@ test("Accounts recognizes reconciled grouped PDFs with a structured envelope", i
   for (const [redacted, rates] of [[false, true], [true, false]]) {
     const printed = groupedText(structuredGroupedPdf(redacted, rates));
     assert.deepEqual(parseGroupedStatement(printed, "GBP"), reference, "the envelope does not change any transaction");
+    const withPostcode = printed.replace(/Registered office: 42 Example Approach$/mu, "42 Example Approach, ZY1 9ZZ");
+    assert.notEqual(withPostcode, printed);
+    assert.deepEqual(parseGroupedStatement(withPostcode, "GBP"), reference);
   }
 });
 
@@ -226,7 +231,10 @@ test("Accounts declines ambiguous structured envelopes, even when the table reco
     ["page omitted from numbering", /^.*Page 3 of 5.*$/mu, ""],
     ["duplicate page label", "Page 4 of 5", "Page 4 of 5\nPage 4 of 5"],
     ["unexpected printed sheet count", "Synthetic checking statement", "Sheet 1 of 2"],
+    ["unexpected prefixed sheet count", "Synthetic checking statement", "Statement Sheet No. 7 of 9"],
     ["payment-like page companion", /Registered office: 42 Example Approach( +Page 5 of 5)/u, "Wire Sample payment 635$1"],
+    ["wrapped denomination in page companion", /Registered office: 42 Example Approach( +Page 5 of 5)/u,
+      "All transactions in\nrub unless otherwise noted$1"],
     ["table captions in prose columns", "Use them to find what was paid in and paid out.", "Paid in"],
     ["dated transaction in prose", "Rates may change on 6 May 2027.", "6 May 2027 TFR Synthetic payment"],
     ["aligned transaction in prose", "Use them to find what was paid in and paid out.", "Wire    Sample payment    6.35"],
@@ -245,6 +253,9 @@ test("Accounts declines ambiguous structured envelopes, even when the table reco
     assert.notEqual(altered, printed, name);
     assert.ok(parseGroupedStatement(altered, "GBP") === undefined, name);
   }
+  const movedLabel = printed.replace(/^.*Page 1 of 5$/mu, "");
+  assert.ok(parseGroupedStatement(`Page 1 of 5    Statement date: 11 Feb 2027\n${movedLabel}`, "GBP"));
+  assert.ok(parseGroupedStatement(`Wire Sample payment 635    Page 1 of 5\n${movedLabel}`, "GBP") === undefined);
   const [, , , , infoPage] = printed.split("\f");
   assert.equal(parseGroupedStatement(printed.slice(0, -infoPage.length - 1), "GBP"), undefined, "missing printed page");
   assert.equal(parseGroupedStatement(`${printed}${infoPage}\f`, "GBP"), undefined, "extra page");

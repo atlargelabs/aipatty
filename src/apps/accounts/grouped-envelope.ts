@@ -27,7 +27,8 @@ export function cells(line: string): Cell[] {
 }
 
 export const pageLabel = /^Page(?: +(?:Number|No\.?))? *[:#]? +(\d+)(?: *(?:of|\/) *(\d+))?$/iu;
-const printedPageCue = /^(?:(?:Statement +)?Page\b|Pg\b|Sheet\b(?: +(?:Number|No\.?))? *[:#]? *\d)|\b(?:page|sheet) +\d+ *(?:of|\/) *\d+/iu;
+const sheetNumber = "Sheet\\b(?: +(?:Number|No\\.?))? *[:#]? *\\d+";
+const printedPageCue = new RegExp(`^(?:(?:Statement +)?(?:Page\\b|${sheetNumber})|Pg\\b)|\\b(?:Page +\\d+|${sheetNumber}) *(?:of|/) *\\d+`, "iu");
 const pageCue = /^(?:\d+ *(?:of|\/) *\d+$)|\b(?:page|sheet) +\d/iu;
 const nextPage = /^\(?(?:continued|continues) +on +(?:the +)?next +page\)?\.?$/iu;
 const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +page)\b/iu;
@@ -63,11 +64,12 @@ const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
 const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
 const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
 const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:shown|stated|quoted|expressed|printed|presented|reported|given|settled|recorded|set +out) +(?:in|as)\b|\b(?:in|as) +p\b/iu;
-const unitCode = /\b(?:in|as) +([A-Z]{3})\b/giu;
 const statedUnitCode = /\b(?:in|as) +([A-Z]{3})(?: +only)?[.,;]?$/giu;
-const ordinaryCodeWords = new Set(["all", "bam", "bob", "cop", "cup", "gel", "mad", "mop", "pen", "top", "try"]);
-const transactionUnitCode = /\b(?:transactions?|payments?|debits?|credits?)(?: *[:=–—-] *| +(?:(?:is|are|was|were|(?:can|may|must|should|will) +be) +)?(?:(?:made|booked|posted|processed|paid|charged) +)?(?:in|as) +)([A-Z]{3})\b/giu;
-const leadingUnitCode = /^(?:(?:in|as) +)?([A-Z]{3})\b/giu;
+// These actual currency codes can also be words or names. Outside a denomination slot,
+// don't turn e.g. "in all cases", "Bob", or "try" into evidence of a foreign currency.
+const ordinaryCodeWords = new Set(["all", "bam", "bob", "cad", "cop", "cup", "gel", "mad", "mop", "pen", "ron", "rub", "sos", "top", "try"]);
+const transactionUnitCode = /\b(?:transactions?|payments?|debits?|credits?)(?: *[:=–—-] *| +uses? +| +(?:(?:is|are|was|were|(?:can|may|must|should|will) +be) +)?(?:(?:made|booked|posted|processed|paid|charged) +)?(?:in|as) +)([A-Z]{3})\b/giu;
+const leadingUnitCode = /^(?:(in|as|uses?) +)?([A-Z]{3})\b/iu;
 const amountLabels = "amounts?|balances?|figures?|values?|totals?|units?";
 const amountLabel = new RegExp(`\\b(?:${amountLabels})\\b`, "iu");
 function currencyCue(text: string) {
@@ -87,6 +89,7 @@ function validTitleCode(code: string) {
   const codeLike = code === upper || currencyCodes.has(upper);
   return !codeLike || sterlingUnit.test(code);
 }
+const bareCurrencyCode = /\b[A-Z]{3}\b/giu;
 const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
 // Brochure prose can mention payment columns, but not reproduce their captions or numeric rows.
 const tableCaption = /^(?:Date|Payment type and details|Paid in|Paid out|Balance|Balance (?:brought|carried) forward|Opening Balance|Closing Balance|Payments In|Payments Out)$/iu;
@@ -94,19 +97,20 @@ const tableCue = /\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +
 const numericCue = /^(?:[-+]?\d|Statement +(period|date)\b)|\d[\d,]*[.,]\d|£ *[-+]?\d|\d *%/iu;
 const hasForeignCode = (text: string, pattern: RegExp) =>
   [...text.matchAll(pattern)].some(match => currencyCodes.has((match[1] ?? match[0]).toUpperCase()));
-const foreignUnit = (text: string) => hasForeignCode(text, transactionUnitCode) || hasForeignCode(text, statedUnitCode) ||
-  [...text.matchAll(unitCode)].some(([, unit]) => currencyCodes.has(unit.toUpperCase()) && !ordinaryCodeWords.has(unit.toLowerCase()));
-// An unmarked code uses ISO capitalisation; ordinary lowercase words like "all" aren't codes.
-// Look for either case in explicit currency contexts, and decline unknown denomination labels.
+const foreignUnit = (text: string) => hasForeignCode(text, transactionUnitCode) || hasForeignCode(text, statedUnitCode);
+const bareForeignCode = (text: string) => [...text.matchAll(bareCurrencyCode)].some(([code]) =>
+  currencyCodes.has(code.toUpperCase()) && (code === code.toUpperCase() || !ordinaryCodeWords.has(code.toLowerCase())));
+// An unmistakable code can occur in prose without a particular verb or punctuation.
+// For word-like codes use ISO capitalization or an explicit denomination context.
 const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.test(text) &&
-  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
+  !bareForeignCode(text) && !hasForeignCode(text, markedCurrencyCode) &&
   !hasForeignCode(text, standaloneCurrencyCode) && !foreignUnit(text) &&
   [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
   [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
 
 const streetAddress = /^[1-9]\d{0,4}[A-Z]? +[\p{L}][\p{L} .’'-]* +(?:Avenue|Approach|Close|Court|Drive|Gardens|Grove|Hill|Lane|Place|Road|Square|Street|Terrace|Way)$/iu;
-const plainProse = (text: string, address = false) => /\p{L}/u.test(text) && !tableCaption.test(text) && !tableCue.test(text) &&
-  (!numericCue.test(text) || address && streetAddress.test(text)) &&
+const plainProse = (text: string, verifiedAddress = false) => /\p{L}/u.test(text) && !tableCaption.test(text) && !tableCue.test(text) &&
+  (verifiedAddress || !numericCue.test(text)) &&
   !summaryTitle.test(text) && !/^Overdraft Limit\b/iu.test(text) &&
   !continuationCue.test(text) && !printedPageCue.test(text) && !pageCue.test(text) && !identityCue.test(text) &&
   (!identifier.test(text) || /^Contact us$/iu.test(text)) && !identifierValues.iban.test(text) && !identifierValues.bic.test(text) &&
@@ -120,13 +124,34 @@ type PageLabel = (text: string) => boolean;
 const near = (a: number, b: number) => Math.abs(a - b) <= 2;
 const aligned = (a: Cell, b: Cell) => near(a.start, b.start) || near(a.end, b.end) || near((a.start + a.end) / 2, (b.start + b.end) / 2);
 
-function splitDenomination(field: Cell, fragments: Cell[]) {
-  return hasForeignCode(field.text, leadingUnitCode) && fragments.some(other => {
-    // A wrap may be indented. Even across ambiguous columns, don't ignore a code that
-    // completes a denomination claim in an adjacent fragment.
-    const joined = `${other.text} ${field.text}`;
-    return currencyCue(joined) || foreignUnit(joined);
-  });
+function ambiguousRegions(rows: Cell[][]) {
+  let previous: Cell[] = [];
+  for (const fields of rows) {
+    if (!fields.length) continue;
+    // No envelope slot needs more cells than a split pair of labels and values plus an
+    // independent margin. Bound the scan before comparing adjoining fragments.
+    if (fields.length > 5) return true;
+    // An adjacent fragment can complete a denomination claim, even with a hanging indent.
+    if (fields.some((field, i) => {
+      const unit = leadingUnitCode.exec(field.text);
+      return unit && currencyCodes.has(unit[2].toUpperCase()) && [...previous, ...fields.slice(0, i)].some(other => {
+        const slot = unit[1] ? `${other.text} ${unit[1]}` : other.text;
+        return hasForeignCode(`${other.text} ${unit[0]}`, transactionUnitCode) ||
+          /(?:\b(?:in|as)|[:=])$/iu.test(slot) && currencyCue(slot);
+      });
+    })) return true;
+    previous = fields;
+  }
+  return false;
+}
+
+function addressOrProse(text: string) {
+  // Recognize only conventional numbers in otherwise unlabelled metadata. Exact labelled
+  // numeric fields (totals, contacts, identity etc.) are validated in their own slots.
+  const address = text.replace(/^(?:(?:Registered|Head|Main) +)?Office(?: +address)? *:? +/iu, "")
+    .replace(/\b[A-Z]{1,2}\d[A-Z\d]? +\d[A-Z]{2}$/iu, "").trim();
+  const parts = address.split(/ *, */u);
+  return parts.every(part => !/\d/u.test(part) || streetAddress.test(part)) && plainProse(text, parts.some(part => streetAddress.test(part)));
 }
 
 export function confirmedEnvelope(summary: Summary, tablePages: number) {
@@ -153,8 +178,8 @@ export function preamble(lines: string[], summary: Summary, isPageLabel: PageLab
   // Consume only exact slots. Keep positional cells so a caption cannot borrow a value from
   // the other column or from a later physical line.
   const regions = lines.map(cells);
+  if (ambiguousRegions(regions)) return false;
   let strip = false, inSummary = false, summaryEdge: number | undefined;
-  let previous: Cell[] = [];
   const captions = new Set<string>();
   function note(text: string, end: number) {
     if (summaryTitle.test(text)) {
@@ -192,8 +217,6 @@ export function preamble(lines: string[], summary: Summary, isPageLabel: PageLab
   }
   for (const [i, fields] of regions.entries()) {
     if (!fields.length) continue;
-    const preceding = previous;
-    previous = fields;
     if (identityStrip.test(lines[i].trim())) {
       const [name, sort, account, sheet, extra] = regions[i + 1] ?? [];
       if (strip || extra || !sheet || ![name, sort, account, sheet].every((field, j) => aligned(field, fields[j])) ||
@@ -237,13 +260,11 @@ export function preamble(lines: string[], summary: Summary, isPageLabel: PageLab
         notes++;
       } else {
         // Unlabelled text at either page's body columns might be an orphaned detail wrap.
-        if (continuation && field.start >= continuation[0] && field.start <= continuation[1] || !plainProse(field.text, j === 0) ||
-            splitDenomination(field, [...preceding, ...fields.slice(0, j)])) return false;
+        if (continuation && field.start >= continuation[0] && field.start <= continuation[1] || !addressOrProse(field.text)) return false;
         prose.push(field);
       }
     }
-    if (prose.length > 1 || prose.length && fields.length > 1 &&
-        (!notes || prose[0] !== fields[0] && /\d/u.test(prose[0].text))) return false;
+    if (prose.length > 1 || prose.length && fields.length > 1 && !notes) return false;
   }
   return true;
 }
@@ -270,42 +291,32 @@ function brochure(content: Cell[][], trailingPage: boolean) {
     const [left, right] = heading;
     if (heading.length !== 2 || !/^Interest$/iu.test(left.text) || !paymentsHeading.test(right.text) ||
         !safeDenomination(right.text) || !body.length) return false;
-    return body.every((fields, i) => {
+    return body.every(fields => {
       const [first, second] = fields;
       if (fields.length > 2 || (second ? !near(first.start, left.start) || !near(second.start, right.start) :
         !near(first.start, left.start) && !near(first.start, right.start))) return false;
-      return fields.every((cell, j) => brochureProse(cell.text) &&
-        !splitDenomination(cell, [...(body[i - 1] ?? []), ...fields.slice(0, j)]));
+      return fields.every(cell => brochureProse(cell.text));
     });
   }
   if (heading.length !== 1 || !important.test(heading[0].text) || !safeDenomination(heading[0].text) || !body.length) return false;
   let rateColumns: Cell[] | undefined;
   let rateRows = 0;
-  for (const [i, fields] of body.entries()) {
+  for (const fields of body) {
     if (rateColumns) {
       if (++rateRows > 4 || !rates(fields, rateColumns)) return false;
     } else if (fields.length === 2 && /^Credit Interest Rates$/iu.test(fields[0].text) && /^Debit Interest Rates$/iu.test(fields[1].text) &&
         near(fields[0].start, heading[0].start)) {
       rateColumns = fields;
-    } else if (fields.length !== 1 || !near(fields[0].start, heading[0].start) || !brochureProse(fields[0].text) ||
-        splitDenomination(fields[0], body[i - 1] ?? [])) {
+    } else if (fields.length !== 1 || !near(fields[0].start, heading[0].start) || !brochureProse(fields[0].text)) {
       return false;
     }
   }
   return !rateColumns || rateRows > 0;
 }
 
-function footerCompanion(text: string) {
-  if (!plainProse(text, true)) return false;
-  // Ordinary text is fine; numbers must be part of a street address or UK postcode,
-  // not an unvalidated field hidden next to the independently verified page number.
-  const address = text.replace(/^(?:(?:Registered|Head|Main) +)?Office(?: +address)? *:? +/iu, "")
-    .replace(/\b[A-Z]{1,2}\d[A-Z\d]? +\d[A-Z]{2}$/iu, "").trim();
-  return address.split(/ *, */u).every(part => !/\d/u.test(part) || streetAddress.test(part));
-}
-
 export function readFooter(lines: string[], summary: Summary, tablePages: number, isPageLabel: PageLabel, trailingPage: boolean) {
   const content = lines.map(cells).filter(fields => fields.length);
+  if (ambiguousRegions(content)) return;
   const allowBrochure = confirmedEnvelope(summary, tablePages);
   const rest: Cell[][] = [];
   for (const [i, fields] of content.entries()) {
@@ -316,12 +327,12 @@ export function readFooter(lines: string[], summary: Summary, tablePages: number
     }
     if (!isPageLabel(label.text)) return;
     if (fields.length === 1) continue;
-    if (!allowBrochure || i !== content.length - 1 || fields.length !== 2 || !footerCompanion(fields.find(field => field !== label)!.text)) return;
+    if (!allowBrochure || i !== content.length - 1 || fields.length !== 2 || !addressOrProse(fields.find(field => field !== label)!.text)) return;
   }
   if (!rest.length) return trailingPage ? undefined : "empty";
   const [first] = rest[0];
   if (!trailingPage && rest.length === 1 && rest[0].length === 1 && nextPage.test(first.text)) return "next";
-  if (infoHeading.test(first.text) && rest.every((fields, i) => fields.length === 1 && Math.abs(fields[0].start - first.start) <= 1 &&
-      (sterlingNote.test(fields[0].text) || plainProse(fields[0].text) && !splitDenomination(fields[0], rest[i - 1] ?? [])))) return "information";
+  if (infoHeading.test(first.text) && rest.every(fields => fields.length === 1 && Math.abs(fields[0].start - first.start) <= 1 &&
+      (sterlingNote.test(fields[0].text) || plainProse(fields[0].text)))) return "information";
   if (allowBrochure && brochure(rest, trailingPage)) return "information";
 }
