@@ -73,8 +73,9 @@ const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +pa
 const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
 const summaryLine = /^(Opening Balance|Closing Balance|Payments In|Payments Out):? +£?([-\d,.]+)$/iu;
 const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
-const identifier = /^(?:Your +)?(Sort *code|(?:Account|Acct|A\/C) +(?:number|no)|Contact +tel|Text +phone|IBAN|BIC)\b\.? *:? *(.*)$/iu;
-const accountCue = /\b(?:Account|Acct|A\/C) *(?:number\b|no\b|[:#]|\d)/iu;
+const identityLabels = "Sort *code|(?:Account|Acct\\.?|A/C) +(?:number|no)|IBAN|BIC";
+const identifier = new RegExp(`^(?:(?:Your|UK) +)?(${identityLabels}|Contact +tel|Text +phone)\\b\\.? *:? *(.*)$`, "iu");
+const identityCue = new RegExp(`\\b(?:${identityLabels})\\b|\\b(?:Account|Acct\\.?|A/C) *(?:[:#]|\\d)`, "iu");
 const identifierValues: Readonly<Record<string, RegExp>> = {
   sortcode: /^\d{2}(?:[- ]?\d{2}){2}$/u,
   accountnumber: /^(?:\d{8}|\d{4} +\d{4})$/u,
@@ -102,7 +103,13 @@ const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +
 const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
 const titleQualifier = /\b(?:account|statement)(?: +(?:details|summary))? *([\[(])([^\])]*)([\])]|$)/giu;
 const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
-const titleCurrencyCode = /\b([A-Z]{3}) +(?:(?:current|savings) +)?account(?: +details)?$/giu;
+const titleCurrencyCode = /\b([A-Z]{3}) +(?:(?:current|savings) +)?(?:account|statement)(?: +details)?$/giu;
+function validTitleCode(code: string) {
+  const upper = code.toUpperCase();
+  // A capitalized code in a denomination slot isn't harmless just because ISO doesn't list it.
+  const codeLike = code === upper || currencyCodes.has(upper) || upper === "RMB" || upper === "CNH";
+  return !codeLike || sterlingUnit.test(code);
+}
 const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
 // Outside the table, don't treat lines with date, amount or heading cues as metadata or prose.
 const tableCue = /(?:\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b|^(?:\d{1,2} +[A-Za-z]{3,}\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b|Statement +(period|date)\b|Currency\b)|(?:^|\s)[-+£]?\d[\d,]*[.,]\d{1,3}(?![\d%]))/iu;
@@ -111,14 +118,14 @@ const hasForeignCode = (text: string, pattern: RegExp) =>
 // An unmarked code uses ISO capitalisation; ordinary lowercase words like "all" aren't codes.
 // Look for either case in explicit currency contexts, and decline unknown denomination labels.
 const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
-  !pageCue.test(text) && !identifier.test(text) && !accountCue.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
-  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
-  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, titleCurrencyCode) &&
+  !pageCue.test(text) && !identityCue.test(text) && !identifier.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
+  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) && !hasForeignCode(text, standaloneCurrencyCode) &&
+  [...text.matchAll(titleCurrencyCode)].every(([, code]) => validTitleCode(code)) &&
   [...text.matchAll(titleQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string]; identifiers: Map<string, string> };
 function matchIdentifier(summary: Summary, label: string, value: string) {
-  const key = label.toLowerCase().replaceAll(" ", "").replace(/^(?:acct|a\/c)/u, "account").replace(/^accountno$/u, "accountnumber");
+  const key = label.toLowerCase().replace(/[ .]/gu, "").replace(/^(?:acct|a\/c)/u, "account").replace(/^accountno$/u, "accountnumber");
   if (!identifierValues[key].test(value)) return false;
   if (key === "contacttel" || key === "textphone") return true;
   const normalized = value.replace(/[ -]/gu, "").toUpperCase();
