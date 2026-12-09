@@ -275,8 +275,11 @@ test("Accounts rules are exact, direction- and account-scoped; backfill and paus
   assert.deepEqual([preview.eligible, preview.automatic, preview.rule?.paused], [4, 2, 1]);
   store.pauseRule(ruleId, { paused: false });
   assert.throws(() => store.edit(seed, { ...expense(), token: preview.token, saveRule: true }), /preview has changed/);
-  const result = store.edit(seed, { ...expense("Household", "Other", "Market corrected"), token: store.editPreview(seed).token, past: "all", saveRule: true });
+  // The separate Rules editor retains the legacy exact backfill, even for Automatic rows.
+  const ref = { matchMode: "exact", id: ruleId } as const;
+  const result = store.editRule(ref, { ...expense("Household", "Other", "Market corrected"), token: store.rulePreview(ref).token, past: "all" });
   assert.equal(result.updated, 4);
+  assert.equal(store.editPreview(seed).row.merchant, "Example Market");
   assert.equal(store.editPreview(seed).rule?.id, ruleId, "the same rule is corrected, not duplicated");
   commit(store, input("2026-04-08,Example Market,Card,-2.35,future\n"));
   for (const id of ["old", "held", "new", "paused", "future"]) {

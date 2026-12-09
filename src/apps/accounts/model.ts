@@ -27,7 +27,12 @@ export const maxLedger = 50_000;
 // Even the gross sum of every ledger row stays below Number.MAX_SAFE_INTEGER and SQLite's integer limit.
 export const maxMinor = 90_000_000_000;
 export const maxName = 80;
-export const needsReviewSQL = `(kind = 'unassigned' OR (kind IN ('income','expense','refund') AND (category IS NULL OR subcategory IS NULL)))`;
+const categorizedKinds: readonly Kind[] = ["income", "expense", "refund"];
+export const needsReviewSQL = `(kind = 'unassigned' OR (kind IN (${categorizedKinds.map(kind => `'${kind}'`).join(",")}) AND (category IS NULL OR subcategory IS NULL)))`;
+
+export function missingCategory({ kind, category, subcategory }: Fields) {
+  return categorizedKinds.includes(kind) && (!category || !subcategory);
+}
 
 export class AccountsError extends Error {}
 

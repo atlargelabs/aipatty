@@ -296,7 +296,8 @@ database and needs no such step.
 
 Once the running release includes Accounts, visit `/apps/accounts/` on aipatty's private host or send
 `/connect accounts` while the chosen branch is idle and follow its **Accounts** link. [The Accounts guide](ACCOUNTS-APP.md)
-describes how to preview a batch of local CSVs and searchable PDFs, confirm it in one action, and set up exact or regex matching rules.
+describes how to preview a batch of local CSVs and searchable PDFs, confirm it in one action, and apply exact or regex
+matching rules to existing Unassigned transactions or future imports.
 There is no bank login, file watcher or arbitrary server file access.
 
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
