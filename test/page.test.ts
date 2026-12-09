@@ -1493,6 +1493,16 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
   assert.doesNotMatch(await visible(), /Reminder example is valid|Pending result/);
   await chooseLog("");
   await shows("Type check passed. Reminder example is valid.");
+  await browser.evaluate(`document.querySelector('${scope} select').focus();
+    document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
+  const intermediate = "child-1767319200500.log";
+  await writeFile(join(job, intermediate), "x".repeat(270_000) + "\n" + jsonLine(proseEvent("A continuation queued the final check.")));
+  await shows("A continuation queued the final check.");
+  assert.equal(await browser.evaluate(`document.activeElement === document.querySelector('${scope} select')`), true);
+  await click(`${scope} .run-browse`);
+  assert.equal(await browser.evaluate(`document.querySelector('${scope} select').value`), intermediate);
+  await chooseLog("");
+  await shows("A continuation queued the final check.");
   const continuation = "child-1767319201000.log";
   await click("#pi-run-files");
   await writeFile(join(job, continuation), jsonLines(proseEvent("I continued the check after reviewing the Markdown example."),

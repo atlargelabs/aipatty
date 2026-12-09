@@ -372,8 +372,13 @@ export function createRunInspector(options: Options) {
   const atBottom = () => view.scrollTop + bottomTolerance >= bottom();
   const reading = () => {
     const selection = window.getSelection();
-    return view.contains(document.activeElement) && document.activeElement !== view
-      || (!!selection && !selection.isCollapsed && (view.contains(selection.anchorNode) || view.contains(selection.focusNode)));
+    const focused = document.activeElement;
+    const visibleSelection = (node: Node | null) => {
+      const el = node instanceof Element ? node : node?.parentElement;
+      return !!el && view.contains(el) && el.getClientRects().length > 0;
+    };
+    return view.contains(focused) && focused !== view && focused !== current?.scope.logSelect
+      || (!!selection && !selection.isCollapsed && (visibleSelection(selection.anchorNode) || visibleSelection(selection.focusNode)));
   };
   const syncPane = () => {
     for (const el of document.querySelectorAll<HTMLElement>("header, #branches, main")) el.inert = !!current && narrow.matches;
@@ -447,14 +452,14 @@ export function createRunInspector(options: Options) {
       const o = current;
       if (!o || o.scope !== scope) return;
       scope.followNewest = !logSelect.value;
-      scope.mode = scope.followNewest && o.active ? "latest" : "chronological";
+      scope.mode = scope.followNewest ? "latest" : "chronological";
       const latest = logSelect.options[logSelect.options.length - 1]?.value;
       const file = logSelect.value || latest;
       if (file) {
         stopRequest(o);
         selectLog(o, scope, file);
         scope.topOnDraw = scope.mode === "chronological" && !scope.stream?.cursor;
-        view.scrollTop = 0;
+        view.scrollTop = scope.followNewest ? view.scrollHeight : 0;
         void poll(o);
       }
     });
@@ -481,7 +486,7 @@ export function createRunInspector(options: Options) {
   }
 
   function nextChild(scope: Scope) {
-    return scope.followNewest && scope.mode === "latest" && scope.newestChild !== scope.stream?.file ? scope.newestChild : undefined;
+    return scope.followNewest && scope.newestChild !== scope.stream?.file ? scope.newestChild : undefined;
   }
 
   function selectNewest(o: Open) {
@@ -503,7 +508,13 @@ export function createRunInspector(options: Options) {
       scope.streams.delete(key);
     }
     scope.mode = mode;
-    if (file) selectLog(o, scope, file);
+    if (file) {
+      if (scope.job && mode === "chronological") {
+        scope.followNewest = false;
+        scope.logSelect.value = file;
+      }
+      selectLog(o, scope, file);
+    }
     scope.topOnDraw = mode === "chronological" && !scope.stream?.cursor;
     view.focus({ preventScroll: true });
     view.scrollTop = mode === "latest" ? view.scrollHeight : 0;
