@@ -170,7 +170,7 @@ match the example shown in the editor.
   that can match an empty string.
 - For example, `^AMAZON MKTPLACE EXAMPLE[0-9]+$` matches both `AMAZON MKTPLACE EXAMPLE123` and
   `AMAZON MKTPLACE EXAMPLE456`. With the anchors it does not match a longer description containing those words.
-- Patterns are single-line, up to 160 UTF-16 units, with at most 16 **active** regex rules per account and money direction.
+- Patterns are single-line, up to 160 UTF-16 units, with at most 100 **active** regex rules per account and money direction.
   Pause a rule to make room for another. The matcher doesn't backtrack and limits total work per operation. If a broad pattern or batch reaches
   that limit, nothing is saved. Try an anchored literal prefix or use Exact details. For imports, you can also pause broad
   rules or preview smaller batches.

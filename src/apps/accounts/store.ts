@@ -57,7 +57,7 @@ const unassignedBackfill = "kind = 'unassigned' AND provenance <> 'approved'";
 export const ledgerPageSize = 40;
 export const matchLimit = 25;
 const rulePageSize = 30;
-export const regexRuleLimit = 16;
+export const regexRuleLimit = 100;
 const importSampleLimit = 12;
 
 type Account = { id: number; name: string; currency: Currency };

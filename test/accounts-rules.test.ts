@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { matchLimit, openAccountsStore, regexRuleLimit, type AccountsStore } from "../src/apps/accounts/store.ts";
+import { matchLimit, openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
 import { fixture } from "./helpers.ts";
 
 const header = "date,details,payment_type,amount,transaction_id\n";
@@ -318,19 +318,26 @@ test("Accounts validates shared regex work and rule-count limits without partial
   assert.equal(store.rules(undefined).rows[0].paused, 1);
   assert.throws(() => store.rulePreview(ref, heavy), /work limit/);
   assert.equal(store.rulePreview(ref).token, null, "the editor can still open so the offending pattern can be changed");
-  for (let i = 0; i < regexRuleLimit; i++) teach(store, seed, "Bounded example", draft(`^AB${"x?".repeat(i)}$`));
-  assert.throws(() => teach(store, seed, "Not saved", draft("^A[B]$")), /already have 16 active regex rules/);
-  assert.throws(() => store.pauseRule(ref.id, { paused: false }, "regex"), /already have 16 active regex rules/);
-  teach(store, seed, "Updated existing", draft("^AB$"));
+  const atCapacity = /already have 100 active regex rules/;
+  const hundredth = draft("^AB$");
+  const extra = draft("^A[B]$");
+  for (let i = 1; i < 100; i++) teach(store, seed, "Bounded example", draft(`^A[B${i}]$`));
+  assert.equal(teach(store, seed, "Hundredth", hundredth).savedRule, true);
+  assert.throws(() => teach(store, seed, "Not saved", extra), atCapacity);
+  assert.throws(() => store.pauseRule(ref.id, { paused: false }, "regex"), atCapacity);
+  teach(store, seed, "Updated existing", hundredth);
   assert.equal(store.editPreview(seed).row.merchant, "Updated existing");
-  const paused = store.rules(undefined).rows.find(rule => rule.pattern === "^AB$")!;
-  store.pauseRule(Number(paused.id), { paused: true }, "regex");
-  teach(store, seed, "Replacement", draft("^A[B]$"));
-  assert.throws(() => teach(store, seed, "Not re-enabled", draft("^AB$")), /already have 16 active regex rules/);
-  const replacement = store.rules(undefined).rows.find(rule => rule.pattern === "^A[B]$")!;
-  store.pauseRule(Number(replacement.id), { paused: true }, "regex");
+  store.pauseRule(store.editPreview(seed, hundredth).rule!.id, { paused: true }, "regex");
+  assert.equal(teach(store, seed, "Replacement", extra).savedRule, true);
+  assert.throws(() => teach(store, seed, "Not re-enabled", hundredth), atCapacity);
+  store.pauseRule(store.editPreview(seed, extra).rule!.id, { paused: true }, "regex");
   assert.deepEqual(store.pauseRule(ref.id, { paused: false }, "regex"), { paused: false });
-  assert.equal(store.rules(undefined).rows.filter(rule => !rule.paused).length, regexRuleLimit);
+  let active = 0;
+  for (let page = store.rules(undefined); ; page = store.rules(String(page.next))) {
+    active += page.rows.filter(rule => !rule.paused).length;
+    if (page.next === null) break;
+  }
+  assert.equal(active, 100);
   assert.deepEqual(store.reset(), { deleted: 91 });
   assert.deepEqual(store.rules(undefined).rows, []);
 });
