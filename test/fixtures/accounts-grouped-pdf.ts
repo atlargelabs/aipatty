@@ -32,7 +32,52 @@ export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "a
   "date" | "summary" | "page number" | "slash page label" | "split page label" | "truncated footer" | "truncated carry" |
   "missing start" | "csv details";
 
-export function groupedPdf(damage?: Damage) {
+const beside = (left: string, right: string, column = 60) => left.padEnd(column) + right;
+
+function structuredPreamble(page: number, redacted: boolean) {
+  const preamble = page === 0 ? [
+    beside("Synthetic checking statement", "Account Summary"),
+    beside("Fixture Holder", `Opening Balance${pounds(groupedOpening).padStart(36)}`),
+    beside("42 Example Approach", `Payments In${pounds(totalIn).padStart(40)}`),
+    beside("Exampleton ZY1 9ZZ", `Payments Out${pounds(totalOut).padStart(39)}`),
+    beside("Contact us: 0800 000 0000", `Closing Balance${pounds(groupedClosing).padStart(36)}`),
+    beside("Text phone    0800 000 0001", `Overdraft Limit${"0.00".padStart(36)}`),
+    beside("Statement period: 25 Jan to 11 Feb 2027", "International Bank Account Number"),
+    beside("Keep this statement for your records.", redacted ? "[REDACTED]" : "GB00 ZZZZ 0000 0000 0000 17"),
+    beside("", "Branch Identifier Code"),
+    beside("", redacted ? "********" : "ZZZZGB2L"),
+  ] : [beside("25 Jan to 11 Feb 2027", "Checking statement")];
+  const indent = " ".repeat([0, 8, 4, 6][page]);
+  const identity = (name: string, sort: string, account: string, sheet: string) =>
+    indent + name.padEnd(24) + sort.padEnd(16) + account.padEnd(20) + sheet;
+  return [...preamble, "", identity("Account Name", "Sort Code", "Account Number", "Sheet Number"),
+    identity("Fixture Holder", "00-00-00", "00000017", String(31 + page)), ""];
+}
+
+const office = "Registered office: 42 Example Approach";
+function structuredFooter(page: number, withRates: boolean) {
+  return page < 3 ? ["(continued on next page)", beside(office, `Page ${page + 1} of 5`)] : [
+    "", "Important information about your checking account",
+    "See page 5 for a guide to interest and payments.",
+    ...(withRates ? [beside("Credit Interest Rates", "Debit Interest Rates"),
+      beside("All balances    0.15%", "Arranged overdraft    17.25%")] : []),
+    "", beside("Page 4 of 5", office),
+  ];
+}
+
+function structuredInfoPage() {
+  return gridPage([
+    beside("Interest", "Payments and transfers"),
+    beside("See page 4 for more about interest.", "Payments In and Payments Out are column captions."),
+    beside("Rates may change on 6 May 2027.", "Use them to find what was paid in and paid out."),
+    beside("Get help from the contact team.", "See page 1 for the summary."),
+    "", beside(office, "Page 5 of 5"),
+  ]);
+}
+
+export const structuredGroupedPdf = (redacted = false, withRates = true) => groupedPdf(undefined, { redacted, withRates });
+
+export function groupedPdf(damage?: Damage, structured?: { redacted: boolean; withRates: boolean }) {
   let running = groupedOpening;
   let previousDate: string | undefined;
   let index = 0;
@@ -79,7 +124,9 @@ export function groupedPdf(damage?: Damage) {
       previousDate = row.date;
       running += row.amountIn - row.amountOut;
       const [first, ...wrapped] = row.details.split("\n");
-      const shift = [0, 1, -1, -1, 1][index % 5];
+      // The split envelope itself changes Poppler's grid. Keep PDF anchors stable there;
+      // the original fixture independently exercises intentional per-row shifts.
+      const shift = structured ? 0 : [0, 1, -1, -1, 1][index % 5];
       const check = index % 13 === 5 && index !== 23 || index === 7 || index === 61 ? pounds(running) : "";
       const debit = row.amountOut ? pounds(row.amountOut) : "";
       const credit = row.amountIn ? pounds(row.amountIn) : "";
@@ -117,10 +164,12 @@ export function groupedPdf(damage?: Damage) {
     }
     const footer = damage === "truncated footer" ? ["Important information", "Continued on next page"] :
       !truncated && page < 3 ? ["(continued on next page)"] : [];
-    return gridPage([...preamble, ...lines.map(line => page === 0 ? " ".repeat(8) + line : line), ...footer],
-      damage === "csv details" && page === 2 ? 9 : 12);
+    return gridPage([...(structured ? structuredPreamble(page, structured.redacted) : preamble),
+      ...lines.map(line => page === 0 ? " ".repeat(8) + line : line),
+      ...(structured ? structuredFooter(page, structured.withRates) : footer)], damage === "csv details" && page === 2 ? 9 : 12);
   });
-  if (!truncated) pages.push(textPage("Page 5 of 5", "Important information", "Contact us", "Use the contact form in all cases.",
+  if (structured) pages.push(structuredInfoPage());
+  else if (!truncated) pages.push(textPage("Page 5 of 5", "Important information", "Contact us", "Use the contact form in all cases.",
     "Interest rates", "Interest is calculated on the daily cleared balance.", "You can find the current rates in your welcome pack.",
     ...(damage === "info currency" ? ["The currency used for all figures is usd."] : []),
     ...(damage === "info row" ? ["TFR        Hidden payment                  6.35"] : []),

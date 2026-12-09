@@ -1,0 +1,309 @@
+import { validDay } from "./model.ts";
+
+type Cell = { text: string; start: number; end: number };
+type Money = { decimal: string; minor: bigint };
+const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".toLowerCase().split(" ");
+const datePart = "[0-9]{1,2} +[A-Za-z]{3}";
+const yearPart = "(?:[0-9]{4}|[0-9]{2})";
+export const printedDate = new RegExp(`^(${datePart}) +(${yearPart})$`, "iu");
+const printedPeriod = new RegExp(`^(?:Statement period:? +)?(${datePart})(?: +(${yearPart}))? +to +(${datePart}) +(${yearPart})$`, "iu");
+export function dayOf(date: string, year: string) {
+  const [day, month] = date.toLowerCase().split(/ +/u);
+  const n = months.indexOf(month) + 1;
+  const iso = `${year.length === 2 ? "20" + year : year}-${String(n).padStart(2, "0")}-${day.padStart(2, "0")}`;
+  return validDay(iso) ? iso : undefined;
+}
+
+export function money(text: string) {
+  const value = /^(-?)(\d{1,12}|\d{1,3}(?:,\d{3}){1,3})\.(\d{2})$/u.exec(text);
+  if (!value) return;
+  const [, sign, pounds, pennies] = value;
+  const digits = pounds.replaceAll(",", "");
+  return { decimal: sign + digits + "." + pennies, minor: BigInt(sign + digits + pennies) };
+}
+
+export function cells(line: string): Cell[] {
+  return [...line.matchAll(/\S+(?: \S+)*/gu)].map(m => ({ text: m[0], start: m.index, end: m.index + m[0].length }));
+}
+
+export const pageLabel = /^Page(?: +(?:Number|No\.?))? *[:#]? +(\d+)(?: *(?:of|\/) *(\d+))?$/iu;
+const pageCue = /^(?:(?:Statement +)?Page\b|Pg\b|\d+ *(?:of|\/) *\d+$)|\bpage +\d/iu;
+const nextPage = /^\(?(?:continued|continues) +on +(?:the +)?next +page\)?\.?$/iu;
+const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +page)\b/iu;
+const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
+const summaryTitle = /^Account Summary$/iu;
+const summarySlot = "Opening Balance|Closing Balance|Payments In|Payments Out|Overdraft Limit";
+const summaryLabel = new RegExp(`^(?:${summarySlot}):?$`, "iu");
+const summaryLine = new RegExp(`^(${summarySlot}):? +£?([-\\d,.]+)$`, "iu");
+const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
+const identityLabels = "Sort *code|(?:Account|Acct\\.?|A/C) +(?:number|no)|IBAN|BIC";
+const identifier = new RegExp(`^(?:(?:Your|UK) +)?(${identityLabels}|Contact +(?:tel|us)|Text +phone)\\b\\.? *:? *(.*)$`, "iu");
+const identityCue = new RegExp(`\\b(?:${identityLabels}|Account Name|Sheet Number|Branch Identifier Code)\\b|\\b(?:Account|Acct\\.?|A/C) *(?:[:#]|\\d)`, "iu");
+const identityStrip = /^(Account Name) {2,}(Sort Code) {2,}(Account Number) {2,}(Sheet Number)$/iu;
+const idCaption = /^(International Bank Account Number|Branch Identifier Code):?$/iu;
+// Only these isolated shapes stand in for a withheld identifier. They are not identity evidence.
+const redacted = /^(?:\[REDACTED\]|REDACTED|[X*•●#]{4,22}|GB[X*•●#]{20}|[X*•●#]{4}GB[X*•●#]{2,5})$/iu;
+const identifierValues: Readonly<Record<string, RegExp>> = {
+  sortcode: /^\d{2}(?:[- ]?\d{2}){2}$/u,
+  accountnumber: /^(?:\d{8}|\d{4} +\d{4})$/u,
+  contacttel: /^\+?[\d() -]{7,24}$/u,
+  contactus: /^\+?[\d() -]{7,24}$/u,
+  textphone: /^\+?[\d() -]{7,24}$/u,
+  iban: /^GB\d{2} *[A-Z]{4} *(?:\d{4} *){3}\d{2}$/iu,
+  bic: /^[A-Z]{4}GB[A-Z0-9]{2}(?:[A-Z0-9]{3})?$/iu,
+};
+const isoCurrencies = Intl.supportedValuesOf("currency").filter(code => code !== "GBP");
+// Intl omits some ISO unit codes and printing conventions.
+const currencyCodes = new Set([...isoCurrencies, "XAU", "XAG", "XPD", "XPT", "XTS", "XXX", "RMB", "CNH", "GBX"]);
+const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
+  const format = new Intl.NumberFormat("en-GB", { style: "currency", currency: code, currencyDisplay: "name" });
+  return [1, 2].map(n => format.formatToParts(n).find(part => part.type === "currency")!.value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
+}));
+const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
+const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
+const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:shown|stated|quoted|expressed|printed|presented|reported|given|set +out) +(?:in|as)\b|\b(?:in|as) +p\b/iu;
+const statedUnitCode = /\b(?:in|as) +([A-Z]{3})(?: +only)?[.,;]?$/giu;
+const transactionUnitCode = /\b(?:transactions?|payments?|debits?|credits?) +(?:(?:is|are|were) +)?(?:in|as) +([A-Z]{3})\b/giu;
+const leadingUnitCode = /^(?:(?:in|as) +)?([A-Z]{3})\b/giu;
+const amountLabels = "amounts?|balances?|figures?|values?|totals?|units?";
+const amountLabel = new RegExp(`\\b(?:${amountLabels})\\b`, "iu");
+function currencyCue(text: string) {
+  if (denominationCue.test(text)) return true;
+  const field = amountLabel.exec(text);
+  return !!field && /^(?: *[:=–—-]| +(?:is|are|p)\b)|\b(?:in|as)\b/iu.test(text.slice(field.index + field[0].length));
+}
+const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
+const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)${sterling}$`, "iu");
+const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
+const unitQualifier = new RegExp(`\\b(?:(?:account|statement)(?: +(?:details|summary))?|${amountLabels}) *([\\[(])([^\\])]*)([\\])]|$)`, "giu");
+const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
+const titleCurrencyCode = /\b(?:([A-Z]{3}) +(?:(?:current|savings) +)?(?:account|statement)(?: +details)?|(?:account|statement)(?: +details)? *[:–—-] *([A-Z]{3}))$/giu;
+function validTitleCode(code: string) {
+  const upper = code.toUpperCase();
+  // A capitalized code in a denomination slot isn't harmless just because ISO doesn't list it.
+  const codeLike = code === upper || currencyCodes.has(upper);
+  return !codeLike || sterlingUnit.test(code);
+}
+const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
+// Brochure prose can mention payment columns, but not reproduce their captions or numeric rows.
+const tableCaption = /^(?:Date|Payment type and details|Paid in|Paid out|Balance|Balance (?:brought|carried) forward|Opening Balance|Closing Balance|Payments In|Payments Out)$/iu;
+const tableCue = /\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b/iu;
+const numericCue = /^(?:[-+]?\d|Statement +(period|date)\b)|\d[\d,]*[.,]\d|£ *[-+]?\d|\d *%/iu;
+const hasForeignCode = (text: string, pattern: RegExp) =>
+  [...text.matchAll(pattern)].some(match => currencyCodes.has((match[1] ?? match[0]).toUpperCase()));
+// An unmarked code uses ISO capitalisation; ordinary lowercase words like "all" aren't codes.
+// Look for either case in explicit currency contexts, and decline unknown denomination labels.
+const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.test(text) &&
+  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
+  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, statedUnitCode) && !hasForeignCode(text, transactionUnitCode) &&
+  [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
+  [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
+
+const streetAddress = /^[1-9]\d{0,4}[A-Z]? +[\p{L}][\p{L} .’'-]* +(?:Avenue|Approach|Close|Court|Drive|Gardens|Grove|Hill|Lane|Place|Road|Square|Street|Terrace|Way)$/iu;
+const plainProse = (text: string, address = false) => /\p{L}/u.test(text) && !tableCaption.test(text) && !tableCue.test(text) &&
+  (!numericCue.test(text) || address && streetAddress.test(text)) &&
+  !summaryTitle.test(text) && !/^Overdraft Limit\b/iu.test(text) &&
+  !continuationCue.test(text) && !pageCue.test(text) && !identityCue.test(text) &&
+  (!identifier.test(text) || /^Contact us$/iu.test(text)) && !identifierValues.iban.test(text) && !identifierValues.bic.test(text) &&
+  safeDenomination(text);
+
+type SummaryKey = (typeof summaryKeys)[keyof typeof summaryKeys];
+export type Summary = Partial<Record<SummaryKey, bigint>> & {
+  period?: [string, string]; identifiers: Map<string, string>; stripPages: number; lastSheet?: bigint;
+};
+type PageLabel = (text: string) => boolean;
+const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+const aligned = (a: Cell, b: Cell) => near(a.start, b.start) || near(a.end, b.end) || near((a.start + a.end) / 2, (b.start + b.end) / 2);
+
+function wrappedDenomination(field: Cell, previous: Cell[]) {
+  return hasForeignCode(field.text, leadingUnitCode) && previous.some(other => {
+    if (!near(other.start, field.start)) return false;
+    const joined = `${other.text} ${field.text}`;
+    return currencyCue(joined) || hasForeignCode(joined, transactionUnitCode);
+  });
+}
+
+export function confirmedEnvelope(summary: Summary, tablePages: number) {
+  // The table parser verifies all four amounts against the reconciled rows before returning them.
+  return tablePages > 0 && summary.stripPages === tablePages &&
+    summary.opening !== undefined && summary.closing !== undefined && summary.in !== undefined && summary.out !== undefined;
+}
+function matchIdentifier(summary: Summary, label: string, value: string) {
+  const key = label.toLowerCase().replace(/[ .]/gu, "").replace(/^(?:acct|a\/c)/u, "account").replace(/^accountno$/u, "accountnumber");
+  if (!identifierValues[key].test(value)) return false;
+  if (key.startsWith("contact") || key === "textphone") return true;
+  const normalized = value.replace(/[ -]/gu, "").toUpperCase();
+  // A GB IBAN includes the sort code and account number, even when only one page lists them separately.
+  const fields = key === "iban" ? [[key, normalized], ["sortcode", normalized.slice(8, 14)], ["accountnumber", normalized.slice(14)]] :
+    [[key, normalized]];
+  for (const [field, value] of fields) {
+    const previous = summary.identifiers.get(field);
+    if (previous !== undefined && previous !== value) return false;
+    summary.identifiers.set(field, value);
+  }
+  return true;
+}
+export function preamble(lines: string[], summary: Summary, isPageLabel: PageLabel, continuation?: [number, number]) {
+  // Consume only exact slots. Keep positional cells so a caption cannot borrow a value from
+  // the other column or from a later physical line.
+  const regions = lines.map(cells);
+  let strip = false, inSummary = false, summaryEdge: number | undefined;
+  const captions = new Set<string>();
+  function note(text: string, end: number) {
+    if (summaryTitle.test(text)) {
+      if (inSummary) return false;
+      inSummary = true;
+      return true;
+    }
+    const total = summaryLine.exec(text);
+    if (total) {
+      const value = money(total[2]);
+      if (!value || inSummary && summaryEdge !== undefined && !near(end, summaryEdge)) return false;
+      if (inSummary) summaryEdge ??= end;
+      const key = summaryKeys[total[1].toLowerCase() as keyof typeof summaryKeys];
+      if (!key) return inSummary && value.minor >= 0n; // Optional Overdraft Limit is not a balance or a payment.
+      if (summary[key] !== undefined && summary[key] !== value.minor) return false;
+      summary[key] = value.minor;
+      return true;
+    }
+    const period = printedPeriod.exec(text);
+    if (period) {
+      const [, from, fromYear, to, toYear] = period;
+      const end = dayOf(to, toYear);
+      const start = dayOf(from, fromYear ?? toYear);
+      if (!end || !start) return false;
+      const first = fromYear || start <= end ? start : dayOf(from, String(Number(end.slice(0, 4)) - 1));
+      if (!first || first > end || summary.period && (summary.period[0] !== first || summary.period[1] !== end)) return false;
+      summary.period = [first, end];
+      return true;
+    }
+    const asOf = printedDate.exec(text.replace(/^Statement date:? +/iu, ""));
+    if (/^Statement date:? +/iu.test(text)) return !!asOf && !!dayOf(asOf[1], asOf[2]);
+    const id = identifier.exec(text);
+    if (id && id[2]) return matchIdentifier(summary, id[1], id[2]);
+    return sterlingNote.test(text) || isPageLabel(text);
+  }
+  for (const [i, fields] of regions.entries()) {
+    if (!fields.length) continue;
+    if (identityStrip.test(lines[i].trim())) {
+      const [name, sort, account, sheet, extra] = regions[i + 1] ?? [];
+      if (strip || extra || !sheet || ![name, sort, account, sheet].every((field, j) => aligned(field, fields[j])) ||
+          !plainProse(name.text) || !/^\d{8}$/u.test(account.text) || !/^[1-9]\d{0,8}$/u.test(sheet.text) ||
+          !matchIdentifier(summary, "Sort Code", sort.text) || !matchIdentifier(summary, "Account Number", account.text)) return false;
+      const ordinal = BigInt(sheet.text);
+      if (summary.lastSheet !== undefined && ordinal !== summary.lastSheet + 1n) return false;
+      summary.lastSheet = ordinal;
+      summary.stripPages++;
+      strip = true;
+      regions[i + 1] = [];
+      continue;
+    }
+    // Some Poppler layouts split long names and numbers at an unusually wide word gap. Apart
+    // from the named slots below, don't join independent fields to make them look like prose.
+    let notes = 0;
+    const prose: Cell[] = [];
+    for (let j = 0; j < fields.length; j++) {
+      const field = fields[j];
+      const caption = idCaption.exec(field.text);
+      if (caption) {
+        const key = /^International/iu.test(caption[1]) ? "iban" : "bic";
+        const next = regions[i + 1];
+        const candidates = next?.filter(cell => aligned(field, cell));
+        if (captions.has(key) || candidates?.length !== 1) return false;
+        const value = candidates[0];
+        if (!redacted.test(value.text.replaceAll(" ", "")) && !matchIdentifier(summary, key, value.text)) return false;
+        next.splice(next.indexOf(value), 1);
+        captions.add(key);
+        notes++;
+        continue;
+      }
+      const adjacent = fields[j + 1];
+      const label = identifier.exec(field.text);
+      if (adjacent && (summaryLabel.test(field.text) || label?.[2] === "" && /^[\d+(-]/u.test(adjacent.text) ||
+          /^Currency:?$/iu.test(field.text))) {
+        if (!note(`${field.text} ${adjacent.text}`, adjacent.end)) return false;
+        j++;
+        notes++;
+      } else if (note(field.text, field.end)) {
+        notes++;
+      } else {
+        // Unlabelled text at either page's body columns might be an orphaned detail wrap.
+        if (continuation && field.start >= continuation[0] && field.start <= continuation[1] || !plainProse(field.text, j === 0) ||
+            wrappedDenomination(field, regions[i - 1] ?? [])) return false;
+        prose.push(field);
+      }
+    }
+    if (prose.length > 1 || prose.length && fields.length > 1 &&
+        (!notes || prose[0] !== fields[0] && /\d/u.test(prose[0].text))) return false;
+  }
+  return true;
+}
+
+const important = /^Important information about [\p{L}][\p{L} '’&-]*$/iu;
+const paymentsHeading = /^Payments and [\p{L}][\p{L} '’&-]*$/iu;
+const printedPageCue = /^(?:(?:Statement +)?Page\b|Pg\b)|\bpage +\d+ *(?:of|\/) *\d+/iu;
+const proseReference = /\b(?:pages? +\d+(?: +(?:and|to) +\d+)?|\d{1,2} +(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?: +\d{4})?|\d{1,3} +(?:(?:working|business) +)?(?:hours?|days?|weeks?|months?|years?))\b/giu;
+const brochureProse = (text: string) => /^\p{L}/u.test(text) && !tableCaption.test(text) && !numericCue.test(text) &&
+  !/\d/u.test(text.replace(proseReference, "")) &&
+  !/\b(?:Payment type and details|Balance (?:brought|carried) forward)\b/iu.test(text) &&
+  !printedPageCue.test(text) && !continuationCue.test(text) && !identityCue.test(text) && safeDenomination(text);
+
+// The sole numeric exception in brochure prose is one bounded, captioned pair of rate columns.
+const rateValue = /^(?:(?:All balances|(?:Un)?arranged overdraft|Overdraft|(?:Credit|Debit|Variable) interest|(?:Variable )?Rate) +)?\d{1,3}(?:\.\d{1,3})? *%$/iu;
+function rates(row: Cell[], headings: Cell[]) {
+  const right = row.findIndex(cell => near(cell.start, headings[1].start));
+  return right > 0 && near(row[0].start, headings[0].start) &&
+    [row.slice(0, right), row.slice(right)].every(column => column.length <= 2 && rateValue.test(column.map(c => c.text).join(" ")));
+}
+
+function brochure(content: Cell[][], trailingPage: boolean) {
+  const [heading, ...body] = content;
+  if (trailingPage) {
+    const [left, right] = heading;
+    if (heading.length !== 2 || !/^Interest$/iu.test(left.text) || !paymentsHeading.test(right.text) ||
+        !safeDenomination(right.text) || !body.length) return false;
+    return body.every((fields, i) => {
+      const [first, second] = fields;
+      if (fields.length > 2 || (second ? !near(first.start, left.start) || !near(second.start, right.start) :
+        !near(first.start, left.start) && !near(first.start, right.start))) return false;
+      return fields.every(cell => brochureProse(cell.text) && !wrappedDenomination(cell, body[i - 1] ?? []));
+    });
+  }
+  if (heading.length !== 1 || !important.test(heading[0].text) || !safeDenomination(heading[0].text) || !body.length) return false;
+  let rateColumns: Cell[] | undefined;
+  let rateRows = 0;
+  for (const [i, fields] of body.entries()) {
+    if (rateColumns) {
+      if (++rateRows > 4 || !rates(fields, rateColumns)) return false;
+    } else if (fields.length === 2 && /^Credit Interest Rates$/iu.test(fields[0].text) && /^Debit Interest Rates$/iu.test(fields[1].text) &&
+        near(fields[0].start, heading[0].start)) {
+      rateColumns = fields;
+    } else if (fields.length !== 1 || !near(fields[0].start, heading[0].start) || !brochureProse(fields[0].text) ||
+        wrappedDenomination(fields[0], body[i - 1] ?? [])) {
+      return false;
+    }
+  }
+  return !rateColumns || rateRows > 0;
+}
+
+export function readFooter(lines: string[], summary: Summary, tablePages: number, isPageLabel: PageLabel, trailingPage: boolean) {
+  const content = lines.map(cells).filter(fields => fields.length);
+  const allowBrochure = confirmedEnvelope(summary, tablePages);
+  const rest: Cell[][] = [];
+  for (const [i, fields] of content.entries()) {
+    const label = fields.find(field => pageLabel.test(field.text));
+    if (!label) {
+      rest.push(fields);
+      continue;
+    }
+    if (!isPageLabel(label.text)) return;
+    if (fields.length === 1) continue;
+    if (!allowBrochure || i !== content.length - 1 || fields.length !== 2 || !plainProse(fields.find(field => field !== label)!.text)) return;
+  }
+  if (!rest.length) return trailingPage ? undefined : "empty";
+  const [first] = rest[0];
+  if (!trailingPage && rest.length === 1 && rest[0].length === 1 && nextPage.test(first.text)) return "next";
+  if (infoHeading.test(first.text) && rest.every((fields, i) => fields.length === 1 && Math.abs(fields[0].start - first.start) <= 1 &&
+      (sterlingNote.test(fields[0].text) || plainProse(fields[0].text) && !wrappedDenomination(fields[0], rest[i - 1] ?? [])))) return "information";
+  if (allowBrochure && brochure(rest, trailingPage)) return "information";
+}

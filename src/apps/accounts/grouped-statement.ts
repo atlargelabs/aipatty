@@ -1,37 +1,13 @@
-import { validDay, type Currency } from "./model.ts";
+import { cells, dayOf, money, pageLabel, preamble, printedDate, readFooter, type Summary } from "./grouped-envelope.ts";
+import type { Currency } from "./model.ts";
 
 export type GroupedRow = [day: string, paymentType: string, details: string, amountIn: string, amountOut: string];
 type Statement = { rows: GroupedRow[]; openingMinor: bigint; closingMinor: bigint };
-type Cell = { text: string; start: number; end: number };
-type Money = { decimal: string; minor: bigint };
+type Money = NonNullable<ReturnType<typeof money>>;
 const headings = /^ *(Date) {2,}(Payment +type +and +details) {2,}(Paid +out) {2,}(Paid +in) {2,}(Balance) *$/diu;
 const opening = /^(?:Balance +brought +forward|Opening +balance)$/iu;
 const closing = /^(?:Balance +carried +forward|Closing +balance)$/iu;
-const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".toLowerCase().split(" ");
-const datePart = "[0-9]{1,2} +[A-Za-z]{3}";
-const yearPart = "(?:[0-9]{4}|[0-9]{2})";
-const printedDate = new RegExp(`^(${datePart}) +(${yearPart})$`, "iu");
-const printedPeriod = new RegExp(`^(?:Statement period:? +)?(${datePart})(?: +(${yearPart}))? +to +(${datePart}) +(${yearPart})$`, "iu");
 const wiggle = 2; // Poppler's text grid may round the right edge of a value differently from the heading.
-
-function dayOf(date: string, year: string) {
-  const [day, month] = date.toLowerCase().split(/ +/u);
-  const n = months.indexOf(month) + 1;
-  const iso = `${year.length === 2 ? "20" + year : year}-${String(n).padStart(2, "0")}-${day.padStart(2, "0")}`;
-  return validDay(iso) ? iso : undefined;
-}
-
-function money(text: string) {
-  const value = /^(-?)(\d{1,12}|\d{1,3}(?:,\d{3}){1,3})\.(\d{2})$/u.exec(text);
-  if (!value) return;
-  const [, sign, pounds, pennies] = value;
-  const digits = pounds.replaceAll(",", "");
-  return { decimal: sign + digits + "." + pennies, minor: BigInt(sign + digits + pennies) };
-}
-
-function cells(line: string): Cell[] {
-  return [...line.matchAll(/\S+(?: \S+)*/gu)].map(m => ({ text: m[0], start: m.index, end: m.index + m[0].length }));
-}
 
 function layout(header: RegExpExecArray) {
   const [, date, details, out, incoming, balance] = header.indices!;
@@ -66,83 +42,6 @@ function readLine(line: string, grid: Layout) {
   return { parts, day, out, incoming, balance, body: parts.length ? line.slice(parts[0].start, parts.at(-1)!.end) : "" };
 }
 
-const pageLabel = /^Page(?: +(?:Number|No\.?))? *[:#]? +(\d+)(?: *(?:of|\/) *(\d+))?$/iu;
-const pageCue = /^(?:(?:Statement +)?Page\b|Pg\b|\d+ *(?:of|\/) *\d+$)|\bpage +\d/iu;
-const nextPage = /^\(?(?:continued|continues) +on +(?:the +)?next +page\)?\.?$/iu;
-const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +page)\b/iu;
-const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
-const summaryLine = /^(Opening Balance|Closing Balance|Payments In|Payments Out):? +£?([-\d,.]+)$/iu;
-const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
-const identityLabels = "Sort *code|(?:Account|Acct\\.?|A/C) +(?:number|no)|IBAN|BIC";
-const identifier = new RegExp(`^(?:(?:Your|UK) +)?(${identityLabels}|Contact +tel|Text +phone)\\b\\.? *:? *(.*)$`, "iu");
-const identityCue = new RegExp(`\\b(?:${identityLabels})\\b|\\b(?:Account|Acct\\.?|A/C) *(?:[:#]|\\d)`, "iu");
-const identifierValues: Readonly<Record<string, RegExp>> = {
-  sortcode: /^\d{2}(?:[- ]?\d{2}){2}$/u,
-  accountnumber: /^(?:\d{8}|\d{4} +\d{4})$/u,
-  contacttel: /^\+?[\d() -]{7,24}$/u,
-  textphone: /^\+?[\d() -]{7,24}$/u,
-  iban: /^GB\d{2} *[A-Z]{4} *(?:\d{4} *){3}\d{2}$/iu,
-  bic: /^[A-Z]{4}GB[A-Z0-9]{2}(?:[A-Z0-9]{3})?$/iu,
-};
-const isoCurrencies = Intl.supportedValuesOf("currency").filter(code => code !== "GBP");
-const currencyCodes = new Set([...isoCurrencies, "RMB", "CNH", "GBX"]); // Include non-ISO denominations used in print.
-const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
-  const format = new Intl.NumberFormat("en-GB", { style: "currency", currency: code, currencyDisplay: "name" });
-  return [1, 2].map(n => format.formatToParts(n).find(part => part.type === "currency")!.value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
-}));
-const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
-const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
-const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:shown|stated|quoted|expressed|printed|presented|reported|given|set +out) +(?:in|as)\b|\b(?:in|as) +p\b/iu;
-const statedUnitCode = /\b(?:in|as) +([A-Z]{3})(?: +only)?[.,;]?$/giu;
-const amountLabels = "amounts?|balances?|figures?|values?|totals?|units?";
-const amountLabel = new RegExp(`\\b(?:${amountLabels})\\b`, "iu");
-function currencyCue(text: string) {
-  if (denominationCue.test(text)) return true;
-  const field = amountLabel.exec(text);
-  return !!field && /^(?: *[:=–—-]| +(?:is|are|p)\b)|\b(?:in|as)\b/iu.test(text.slice(field.index + field[0].length));
-}
-const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
-const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)${sterling}$`, "iu");
-const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
-const unitQualifier = new RegExp(`\\b(?:(?:account|statement)(?: +(?:details|summary))?|${amountLabels}) *([\\[(])([^\\])]*)([\\])]|$)`, "giu");
-const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
-const titleCurrencyCode = /\b(?:([A-Z]{3}) +(?:(?:current|savings) +)?(?:account|statement)(?: +details)?|(?:account|statement)(?: +details)? *[:–—-] *([A-Z]{3}))$/giu;
-function validTitleCode(code: string) {
-  const upper = code.toUpperCase();
-  // A capitalized code in a denomination slot isn't harmless just because ISO doesn't list it.
-  const codeLike = code === upper || currencyCodes.has(upper);
-  return !codeLike || sterlingUnit.test(code);
-}
-const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
-// Outside the table, don't treat lines with date, amount or heading cues as metadata or prose.
-const tableCue = /(?:\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b|^(?:\d{1,2} +[A-Za-z]{3,}\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b|Statement +(period|date)\b|Currency\b)|(?:^|\s)[-+£]?\d[\d,]*[.,]\d{1,3}(?![\d%]))/iu;
-const hasForeignCode = (text: string, pattern: RegExp) =>
-  [...text.matchAll(pattern)].some(match => currencyCodes.has((match[1] ?? match[0]).toUpperCase()));
-// An unmarked code uses ISO capitalisation; ordinary lowercase words like "all" aren't codes.
-// Look for either case in explicit currency contexts, and decline unknown denomination labels.
-const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
-  !pageCue.test(text) && !identityCue.test(text) && !identifier.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
-  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
-  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, statedUnitCode) &&
-  [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
-  [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
-
-type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string]; identifiers: Map<string, string> };
-function matchIdentifier(summary: Summary, label: string, value: string) {
-  const key = label.toLowerCase().replace(/[ .]/gu, "").replace(/^(?:acct|a\/c)/u, "account").replace(/^accountno$/u, "accountnumber");
-  if (!identifierValues[key].test(value)) return false;
-  if (key === "contacttel" || key === "textphone") return true;
-  const normalized = value.replace(/[ -]/gu, "").toUpperCase();
-  // A GB IBAN includes the sort code and account number, even when only one page lists them separately.
-  const fields = key === "iban" ? [[key, normalized], ["sortcode", normalized.slice(8, 14)], ["accountnumber", normalized.slice(14)]] :
-    [[key, normalized]];
-  for (const [field, value] of fields) {
-    const previous = summary.identifiers.get(field);
-    if (previous !== undefined && previous !== value) return false;
-    summary.identifiers.set(field, value);
-  }
-  return true;
-}
 type TextColumns = { date: number; type: number; details: number };
 const near = (start: number, column: number) => Math.abs(start - column) <= 1;
 function textColumns(lines: string[], grid: Layout): TextColumns | undefined {
@@ -155,74 +54,19 @@ function textColumns(lines: string[], grid: Layout): TextColumns | undefined {
     return { date: grid.date, type: type.start, details: details.start };
   }
 }
-function preamble(lines: string[], summary: Summary, isPageLabel: (text: string) => boolean, continuation?: [number, number]) {
-  function note(text: string) {
-    const total = summaryLine.exec(text);
-    if (total) {
-      const key = summaryKeys[total[1].toLowerCase() as keyof typeof summaryKeys];
-      const value = money(total[2]);
-      if (!value || summary[key] !== undefined && summary[key] !== value.minor) return false;
-      summary[key] = value.minor;
-      return true;
-    }
-    const period = printedPeriod.exec(text);
-    if (period) {
-      const [, from, fromYear, to, toYear] = period;
-      const end = dayOf(to, toYear);
-      const start = dayOf(from, fromYear ?? toYear);
-      if (!end || !start) return false;
-      const first = fromYear || start <= end ? start : dayOf(from, String(Number(end.slice(0, 4)) - 1));
-      if (!first || first > end || summary.period && (summary.period[0] !== first || summary.period[1] !== end)) return false;
-      summary.period = [first, end];
-      return true;
-    }
-    const asOf = printedDate.exec(text.replace(/^Statement date:? +/iu, ""));
-    if (/^Statement date:? +/iu.test(text)) return !!asOf && !!dayOf(asOf[1], asOf[2]);
-    const id = identifier.exec(text);
-    if (id) return matchIdentifier(summary, id[1], id[2]);
-    return sterlingNote.test(text) || isPageLabel(text);
-  }
-  for (const line of lines) {
-    const text = line.trim();
-    if (!text) continue;
-    if (note(text)) continue;
-    const first = cells(line)[0];
-    const rest = line.slice(first.end).trim();
-    if (rest && note(first.text)) {
-      if (!note(rest)) return false;
-      continue;
-    }
-    // Unlabelled text in either page's body columns might be an orphaned wrap, not metadata.
-    if (continuation && first.start >= continuation[0] && first.start <= continuation[1]) return false;
-    // The statement summary can run beside a mailing address, with a visible gap between them.
-    if (!plainProse(first.text) || rest && !note(rest)) return false;
-  }
-  return true;
-}
-
-function informational(lines: string[], isPageLabel: (text: string) => boolean) {
-  const content = lines.map(line => line.trimEnd()).filter(line => line && !isPageLabel(line.trimStart()));
-  if (!content.length || !infoHeading.test(content[0].trimStart())) return false;
-  const margin = content[0].search(/\S/u);
-  return content.every(line => {
-    const trimmed = line.trimStart();
-    return Math.abs(line.search(/\S/u) - margin) <= 1 && cells(line).length === 1 &&
-      (sterlingNote.test(trimmed) || plainProse(trimmed));
-  });
-}
-
 /** Reads Poppler `pdftotext -layout -enc UTF-8` text. Returns all reconciled GBP rows, or undefined
  * for an unrecognized or ambiguous document. No I/O. Callers apply the PDF and CSV import limits. */
 export function parseGroupedStatement(text: string, currency: Currency): Statement | undefined {
   // GBp is a scale marker for pence, not a case variant of the pound code GBP.
   if (currency !== "GBP" || /\bGBp\b/u.test(text) ||
-      /(?!£)\p{Sc}|[^\S \n\f]|[\u0000-\u0008\u000e-\u001f\u007f\uFFFD]|[\u{10000}-\u{10FFFF}]/u.test(text)) return;
+      /(?!£)\p{Sc}|[^\S \n\f]|[\u0000-\u0008\u000E-\u001F\u007F\uFFFD]|[\u{10000}-\u{10FFFF}]/u.test(text)) return;
   const pages = text.split("\f");
   if (pages.pop() !== "" || !pages.length) return;
   const rows: GroupedRow[] = [];
-  const summary: Summary = { identifiers: new Map() };
+  const summary: Summary = { identifiers: new Map(), stripPages: 0 };
   let info = false, carried = false, expectsTable = false;
-  let startsWithCarry = false, firstPageNumbered = false;
+  let startsWithCarry = false, tablePages = 0;
+  const numberedPages = new Set<number>();
   let initial: bigint | undefined, running: bigint | undefined;
   let paidIn = 0n, paidOut = 0n;
   let day: string | undefined;
@@ -230,14 +74,14 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
   for (const [p, page] of pages.entries()) {
     const isPageLabel = (text: string) => {
       const match = pageLabel.exec(text);
-      const valid = !!match && Number(match[1]) === p + 1 && (!match[2] || Number(match[2]) === pages.length);
-      if (valid && p === 0) firstPageNumbered = true;
-      return valid;
+      if (!match || numberedPages.has(p) || Number(match[1]) !== p + 1 || match[2] && Number(match[2]) !== pages.length) return false;
+      numberedPages.add(p);
+      return true;
     };
     const lines = page.split("\n");
     const head = lines.findIndex(line => headings.test(line));
     if (head < 0) {
-      if (initial === undefined || expectsTable || !informational(lines, isPageLabel)) return;
+      if (initial === undefined || expectsTable || readFooter(lines, summary, tablePages, isPageLabel, true) !== "information") return;
       info = true;
       continue;
     }
@@ -254,6 +98,7 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
     if (!columns || !preamble(lines.slice(0, head), summary, isPageLabel, previous && [
       Math.min(previous.type, columns.type) - 1, Math.max(previous.details, columns.details) + 1,
     ])) return;
+    tablePages++;
     expectsTable = false;
     let opened = false, closed = false;
     let tx: { type: string; details: string[]; out?: Money; incoming?: Money; balance?: Money } | undefined;
@@ -275,13 +120,10 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
       const trimmed = line.trim();
       if (!trimmed) continue;
       if (closed) {
-        if (isPageLabel(trimmed)) continue;
-        if (nextPage.test(trimmed)) {
-          if (!carried || p === pages.length - 1) return;
-          expectsTable = true;
-          continue;
-        }
-        if (!informational(lines.slice(i), isPageLabel)) return;
+        const footer = readFooter(lines.slice(i), summary, tablePages, isPageLabel, false);
+        if (!footer || footer === "next" && (!carried || p === pages.length - 1)) return;
+        expectsTable = footer === "next";
+        info = footer === "information";
         break;
       }
       const row = readLine(line, grid);
@@ -331,7 +173,9 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
   // relying on the summary, require both payment totals: omitted credits/debits could net to zero.
   const hasTotals = summary.in !== undefined && summary.out !== undefined;
   if (initial === undefined || running === undefined ||
-      startsWithCarry && !firstPageNumbered && !(summary.opening !== undefined && hasTotals) ||
+      numberedPages.size > 0 && numberedPages.size !== pages.length ||
+      summary.stripPages > 0 && summary.stripPages !== tablePages ||
+      startsWithCarry && !numberedPages.has(0) && !(summary.opening !== undefined && hasTotals) ||
       carried && !(summary.closing !== undefined && hasTotals) ||
       summary.opening !== undefined && summary.opening !== initial ||
       summary.closing !== undefined && summary.closing !== running || summary.in !== undefined && summary.in !== paidIn ||

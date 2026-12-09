@@ -15,7 +15,7 @@ import { parseGroupedStatement } from "../src/apps/accounts/grouped-statement.ts
 import { accountsApp } from "../src/apps/accounts/index.ts";
 import { pdfImport } from "../src/apps/accounts/pdf.ts";
 import { openHost } from "../src/host.ts";
-import { groupedClosing, groupedExpected, groupedOpening, groupedPdf, type Damage } from "./fixtures/accounts-grouped-pdf.ts";
+import { groupedClosing, groupedExpected, groupedOpening, groupedPdf, structuredGroupedPdf, type Damage } from "./fixtures/accounts-grouped-pdf.ts";
 import { complete, hasPoppler, signedPdf, signedRows, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { fauxConfig, fixture, realConfig, until } from "./helpers.ts";
 
@@ -178,8 +178,73 @@ const groupedText = (pdf: Buffer) => execFileSync("pdftotext", ["-layout", "-enc
   input: pdf, encoding: "utf-8", timeout: 5_000,
 });
 
+test("Accounts grouped parser rejects contextual denomination codes and unexpected control characters", integration, () => {
+  const text = groupedText(groupedPdf());
+  assert.ok(text.includes("\n") && text.endsWith("\f") && parseGroupedStatement(text, "GBP"));
+  for (const note of ["All transactions in usd unless otherwise noted", "Amounts are quoted in usd unless otherwise noted",
+    "Transactions in cad apply here", "Payments in nzd will be indicated separately", "All transactions in xau where indicated",
+    "All transactions in\nusd unless otherwise noted", "These are quoted\nin usd unless otherwise noted"]) {
+    assert.equal(parseGroupedStatement(`${note}\n${text}`, "GBP"), undefined, note);
+  }
+  assert.ok(parseGroupedStatement(`Use the contact form in all cases.\n${text}`, "GBP"));
+  const controls = [0x7f, 0xfffd, 0x0b, ...Array.from({ length: 9 }, (_, i) => i),
+    ...Array.from({ length: 18 }, (_, i) => i + 0x0e)];
+  for (const code of controls) {
+    assert.equal(parseGroupedStatement(`Synthetic${String.fromCodePoint(code)} note\n${text}`, "GBP"), undefined, `U+${code.toString(16)}`);
+  }
+});
+
+test("Accounts recognizes reconciled grouped PDFs with a structured envelope", integration, () => {
+  const reference = parseGroupedStatement(groupedText(groupedPdf()), "GBP");
+  assert.equal(reference?.rows.length, 160);
+  for (const [redacted, rates] of [[false, true], [true, false]]) {
+    const printed = groupedText(structuredGroupedPdf(redacted, rates));
+    assert.deepEqual(parseGroupedStatement(printed, "GBP"), reference, "the envelope does not change any transaction");
+  }
+});
+
+test("Accounts declines ambiguous structured envelopes, even when the table reconciles", integration, () => {
+  const printed = groupedText(structuredGroupedPdf());
+  const replacements: [string, string | RegExp, string][] = [
+    ["unverified summary", /^.*Payments In +[\d,.]+$/mu, ""],
+    ["summary total mismatch", /(?<slot>Opening Balance +)[\d,.]+/u, "$<slot>7,000.00"],
+    ["misaligned summary amount", /(Overdraft Limit +)(0\.00)/u, "$1       $2"],
+    ["unverified overdraft denomination", /(Overdraft Limit +0\.00)/u, "$1 usd"],
+    ["unfamiliar right-hand metadata", "Branch Identifier Code", "Other Identifier"],
+    ["misplaced caption value", /^ +ZZZZGB2L$/mu, "ZZZZGB2L"],
+    ["malformed caption value", "ZZZZGB2L", "ZZZZUSDXX"],
+    ["IBAN versus identity strip", "GB00 ZZZZ 0000 0000 0000 17", "GB00 ZZZZ 0000 0000 0000 18"],
+    ["account number changed", /00000017( +32)$/mu, "00000024$1"],
+    ["sort code changed", /00-00-00( +00000017 +32)$/mu, "00-00-24$1"],
+    ["skipped sheet ordinal", /(?<slot>00000017 +)33$/mu, "$<slot>36"],
+    ["missing identity strip", /^ *Account Name.*\n.*00000017 +32$/mu, ""],
+    ["wrong page count", "Page 5 of 5", "Page 5 of 6"],
+    ["wrong page ordinal", "Page 3 of 5", "Page 4 of 5"],
+    ["page omitted from numbering", /^.*Page 3 of 5.*$/mu, ""],
+    ["duplicate page label", "Page 4 of 5", "Page 4 of 5\nPage 4 of 5"],
+    ["table captions in prose columns", "Use them to find what was paid in and paid out.", "Paid in"],
+    ["dated transaction in prose", "Rates may change on 6 May 2027.", "6 May 2027 TFR Synthetic payment"],
+    ["aligned transaction in prose", "Use them to find what was paid in and paid out.", "Wire    Sample payment    6.35"],
+    ["bare amount in prose", "Use them to find what was paid in and paid out.", "Wire Sample payment 635"],
+    ["unexpected page label in prose", "Rates may change on 6 May 2027.", "Page 7 of 5"],
+    ["foreign metadata unit", "Synthetic checking statement", "All transactions in usd unless noted"],
+    ["foreign brochure unit", "Use them to find what was paid in and paid out.", "All transactions in usd unless noted"],
+    ["wrapped brochure unit", "See page 5 for a guide to interest and payments.", "All transactions in\nusd unless otherwise noted"],
+    ["currency amount in rates", "17.25%", "17.25"],
+    ["bare percentage in prose", "Use them to find what was paid in and paid out.", "Rate of 17.25%"],
+  ];
+  for (const [name, from, to] of replacements) {
+    const altered = printed.replace(from, to);
+    assert.notEqual(altered, printed, name);
+    assert.ok(parseGroupedStatement(altered, "GBP") === undefined, name);
+  }
+  const [, , , , infoPage] = printed.split("\f");
+  assert.equal(parseGroupedStatement(printed.slice(0, -infoPage.length - 1), "GBP"), undefined, "missing printed page");
+  assert.equal(parseGroupedStatement(`${printed}${infoPage}\f`, "GBP"), undefined, "extra page");
+});
+
 test("Accounts extracts all 160 grouped PDF transactions locally and previews the CSV without writes", integration, async t => {
-  const pdf = groupedPdf();
+  const pdf = structuredGroupedPdf();
   const text = groupedText(pdf);
   assert.equal(parseGroupedStatement(text, "EUR"), undefined);
   const statement = parseGroupedStatement(text, "GBP");
