@@ -34,9 +34,10 @@ by your browser's file picker.
 how many selected PDFs there are and the exact `provider/model` that will receive their pages. Accounts uses the connected
 branch's saved model, or the root model when you open Accounts directly. The model must accept images. Production PDF
 extraction uses the official OpenAI Responses endpoint with the existing ChatGPT sign-in, not arbitrary model endpoints. Consent is for one preview of
-one batch; changing files, account or currency clears it and cancels ongoing extraction. PDFs are extracted sequentially, one PDF per model request.
-If an extraction fails or the selected model no longer matches the disclosure before a request, the batch stops. Accounts
-never silently switches models.
+one batch; changing files, account or currency clears it and cancels ongoing extraction. Each PDF is its own model request, and up to five run at once.
+If an extraction fails or the selected model no longer matches the disclosure before a request, the batch stops: PDFs
+not yet started are never uploaded and those in progress are cancelled, though their pages may already have reached
+the provider. Accounts never silently switches models.
 
 Accounts converts the PDF locally with Poppler, then sends an image of every page, the extracted text, the selected
 currency and extraction instructions in one standalone model request per PDF. The images and text include everything
@@ -54,7 +55,7 @@ failed, incomplete or malformed results. A valid-looking result can still miss a
 Don't confirm if anything differs. Use a CSV export if a PDF cannot be read correctly. PDF results have no stable
 bank transaction IDs; the usual batch retry and overlap rules still apply, but model results may vary across attempts.
 
-Limits: one PDF at a time, 5 MiB per file, 24 pages, 96 KiB of extracted text, 1 MiB per page image (rendered at
+Limits: five PDFs at a time on the host, 5 MiB per file, 24 pages, 96 KiB of extracted text, 1 MiB per page image (rendered at
 100 dpi), 160 KiB of model output and 400 candidate transactions. Each PDF has its own **five-minute server deadline**, from upload through result validation,
 not five minutes for the whole batch. Upload is still limited to 45 seconds total or 10 seconds without receiving data.
 Local text conversion has a five-second cap and page rendering a 30-second cap. The model disclosure before consent has a separate five-second lookup
