@@ -24,13 +24,14 @@ const pounds = (minor: number) => (minor / 100).toLocaleString("en-GB", { minimu
 
 export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "amountless type" | "orphan" |
   "preamble orphan" | "preamble orphan from previous page" | "info row" | "info continuation" | "no heading" |
-  "currency code" | "currency name" | "amount currency" | "date" | "summary" | "page number" | "csv details";
+  "currency code" | "currency name" | "amount currency" | "amount label" | "date" | "summary" | "page number" | "truncated footer" | "csv details";
 
 export function groupedPdf(damage?: Damage) {
   let running = groupedOpening;
   let previousDate: string | undefined;
   let index = 0;
-  const pages = [39, 43, 37, 41].map((count, page) => {
+  const truncated = damage === "truncated footer";
+  const pages = (truncated ? [39] : [39, 43, 37, 41]).map((count, page) => {
     // Deliberately reflow the amount columns, but not by the same number of characters each time.
     const out = [73, 79, 72, 77][page], incoming = [87, 96, 88, 92][page], balance = [103, 111, 102, 109][page];
     const column = (line: string, end: number, value: string) => value ? line.padEnd(end - value.length) + value : line;
@@ -39,16 +40,19 @@ export function groupedPdf(damage?: Damage) {
     const left = (date: string, type: string, details: string) => date.padEnd(page === 1 ? 17 : 14) + type.padEnd(9) + details;
     const header = column(column(column("Date".padEnd(28) + "Payment type and details", out, "Paid out"), incoming,
       page === 2 && damage === "no heading" ? "Receipts" : "Paid in"), balance, "Balance");
-    const lines = [
+    const preamble = [
       damage === "currency name" ? "Synthetic Aster US Dollar Account" :
         `Synthetic Aster Current Account (${damage === "currency code" ? "hkd" : "GBP"})`,
-      `Page ${page + 1} of ${damage === "page number" ? 6 : 5}`,
-      ...(page === 0 ? [`All amounts are in ${damage === "amount currency" ? "usd" : "GBP"}`, "25 Jan to 11 Feb 2027",
+      ...(!truncated ? [`Page ${page + 1} of ${damage === "page number" ? 6 : 5}`] : []),
+      ...(page === 0 && !truncated ? [damage === "amount label" ? "Transaction amounts: usd" :
+        damage === "amount currency" ? "All amounts are in usd" : "ALL AMOUNTS ARE IN GBP", "25 Jan to 11 Feb 2027",
         `Opening Balance    ${pounds(groupedOpening)}`, `Payments In    ${pounds(totalIn)}`,
         `Payments Out    ${pounds(totalOut)}`, `Closing Balance    ${pounds(groupedClosing + (damage === "summary" ? 1 : 0))}`] : []),
       ...(page === 1 && damage === "preamble orphan" ? [left("", "", "Unbound detail before the repeated heading")] : []),
-      ...(page === 1 && damage === "preamble orphan from previous page" ? [" ".repeat(23) + "Unbound detail in the preceding grid"] : []),
-      "", header,
+      ...(page === 1 && damage === "preamble orphan from previous page" ? [" ".repeat(8 + 23) + "Unbound detail in the preceding grid"] : []),
+      "",
+    ];
+    const lines = [header,
       amounts(left(page ? "16 Jan 27" : "24 Jan 2027", "", "BALANCE BROUGHT FORWARD"), "", "",
         pounds(running + (page === 1 && damage === "opening" ? 1 : 0))),
     ];
@@ -82,10 +86,11 @@ export function groupedPdf(damage?: Damage) {
     }
     lines.push(amounts(left("19 Jan 27", "", "BALANCE CARRIED FORWARD"), "", "",
       pounds(running + (page === 3 && damage === "closing" ? 1 : 0))));
-    if (page < 3) lines.push("(continued on next page)");
-    return gridPage(lines, damage === "csv details" && page === 2 ? 9 : 12);
+    const footer = truncated ? ["Important information", "(continued on next page)"] : page < 3 ? ["(continued on next page)"] : [];
+    return gridPage([...preamble, ...lines.map(line => page === 0 ? " ".repeat(8) + line : line), ...footer],
+      damage === "csv details" && page === 2 ? 9 : 12);
   });
-  pages.push(textPage("Page 5 of 5", "Important information", "Contact us", "Call the number on the back of your card for help.",
+  if (!truncated) pages.push(textPage("Page 5 of 5", "Important information", "Contact us", "Call the number on the back of your card for help.",
     "Interest rates", "You can find the current rates in your welcome pack.",
     ...(damage === "info row" ? ["TFR        Hidden payment                  6.35"] : []),
     ...(damage === "info continuation" ? ["                       Unbound continuation after the last page"] : [])));
