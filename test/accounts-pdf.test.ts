@@ -187,6 +187,8 @@ test("Accounts grouped parser rejects contextual denomination codes and unexpect
     "All transactions use usd for settlement", "All transactions use rub for settlement",
     "All transactions in BTC unless otherwise noted", "All transactions in btc unless otherwise noted",
     "All transactions in USDT unless otherwise noted", "All transactions in usdt unless otherwise noted",
+    "Transactions in usdt", "Current Account - USDT", "Current Account - usdt unless otherwise noted",
+    "Transactions in zqx", "Current Account — qvzx",
     "All transactions in\n    btc unless otherwise noted",
     "All transactions in\nusd unless otherwise noted", "All transactions in\n\n    usd unless otherwise noted",
     "These are quoted\nin usd unless otherwise noted"]) {
@@ -245,6 +247,7 @@ test("Accounts declines ambiguous structured envelopes, even when the table reco
     ["dated transaction in prose", "Rates may change on 6 May 2027.", "6 May 2027 TFR Synthetic payment"],
     ["aligned transaction in prose", "Use them to find what was paid in and paid out.", "Wire    Sample payment    6.35"],
     ["bare amount in prose", "Use them to find what was paid in and paid out.", "Wire Sample payment 635"],
+    ["Unicode amount in prose", "Use them to find what was paid in and paid out.", "Wire Sample payment ６３５"],
     ["unexpected page label in prose", "Rates may change on 6 May 2027.", "Page 7 of 5"],
     ["foreign metadata unit", "Synthetic checking statement", "All transactions in usd unless noted"],
     ["foreign brochure unit", "Use them to find what was paid in and paid out.", "All transactions in usd unless noted"],
@@ -260,7 +263,9 @@ test("Accounts declines ambiguous structured envelopes, even when the table reco
     assert.ok(parseGroupedStatement(altered, "GBP") === undefined, name);
   }
   const legacy = groupedText(groupedPdf());
-  assert.ok(parseGroupedStatement(legacy.replace("Use the contact form in all cases.", "Wire Sample payment 635"), "GBP") === undefined);
+  for (const amount of ["635", "６３５"]) {
+    assert.ok(parseGroupedStatement(legacy.replace("Use the contact form in all cases.", `Wire Sample payment ${amount}`), "GBP") === undefined);
+  }
   const movedLabel = printed.replace(/^.*Page 1 of 5$/mu, "");
   assert.ok(parseGroupedStatement(`Page 1 of 5    Statement date: 11 Feb 2027\n${movedLabel}`, "GBP"));
   assert.ok(parseGroupedStatement(`Wire Sample payment 635    Page 1 of 5\n${movedLabel}`, "GBP") === undefined);
