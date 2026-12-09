@@ -59,7 +59,7 @@ function textColumns(lines: string[], grid: Layout): TextColumns | undefined {
 export function parseGroupedStatement(text: string, currency: Currency): Statement | undefined {
   // GBp is a scale marker for pence, not a case variant of the pound code GBP.
   if (currency !== "GBP" || /\bGBp\b/u.test(text) ||
-      /(?!£)\p{Sc}|[^\S \n\f]|[\u0000-\u0008\u000E-\u001F\u007F\uFFFD]|[\u{10000}-\u{10FFFF}]/u.test(text)) return;
+      /(?!£)\p{Sc}|[^\S \n\f]|\p{Cf}|[\u0000-\u0008\u000E-\u001F\u007F-\u009F\uFFFD]|[\u{10000}-\u{10FFFF}]/u.test(text)) return;
   const pages = text.split("\f");
   if (pages.pop() !== "" || !pages.length) return;
   const rows: GroupedRow[] = [];

@@ -27,7 +27,8 @@ export function cells(line: string): Cell[] {
 }
 
 export const pageLabel = /^Page(?: +(?:Number|No\.?))? *[:#]? +(\d+)(?: *(?:of|\/) *(\d+))?$/iu;
-const pageCue = /^(?:(?:Statement +)?Page\b|Pg\b|\d+ *(?:of|\/) *\d+$)|\bpage +\d/iu;
+const printedPageCue = /^(?:(?:Statement +)?Page\b|Pg\b|Sheet\b(?: +(?:Number|No\.?))? *[:#]? *\d)|\b(?:page|sheet) +\d+ *(?:of|\/) *\d+/iu;
+const pageCue = /^(?:\d+ *(?:of|\/) *\d+$)|\b(?:page|sheet) +\d/iu;
 const nextPage = /^\(?(?:continued|continues) +on +(?:the +)?next +page\)?\.?$/iu;
 const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +page)\b/iu;
 const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
@@ -61,9 +62,11 @@ const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
 }));
 const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
 const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
-const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:shown|stated|quoted|expressed|printed|presented|reported|given|set +out) +(?:in|as)\b|\b(?:in|as) +p\b/iu;
+const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:shown|stated|quoted|expressed|printed|presented|reported|given|settled|recorded|set +out) +(?:in|as)\b|\b(?:in|as) +p\b/iu;
+const unitCode = /\b(?:in|as) +([A-Z]{3})\b/giu;
 const statedUnitCode = /\b(?:in|as) +([A-Z]{3})(?: +only)?[.,;]?$/giu;
-const transactionUnitCode = /\b(?:transactions?|payments?|debits?|credits?) +(?:(?:is|are|were) +)?(?:in|as) +([A-Z]{3})\b/giu;
+const ordinaryCodeWords = new Set(["all", "bam", "bob", "cop", "cup", "gel", "mad", "mop", "pen", "top", "try"]);
+const transactionUnitCode = /\b(?:transactions?|payments?|debits?|credits?)(?: *[:=–—-] *| +(?:(?:is|are|was|were|(?:can|may|must|should|will) +be) +)?(?:(?:made|booked|posted|processed|paid|charged) +)?(?:in|as) +)([A-Z]{3})\b/giu;
 const leadingUnitCode = /^(?:(?:in|as) +)?([A-Z]{3})\b/giu;
 const amountLabels = "amounts?|balances?|figures?|values?|totals?|units?";
 const amountLabel = new RegExp(`\\b(?:${amountLabels})\\b`, "iu");
@@ -91,11 +94,13 @@ const tableCue = /\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +
 const numericCue = /^(?:[-+]?\d|Statement +(period|date)\b)|\d[\d,]*[.,]\d|£ *[-+]?\d|\d *%/iu;
 const hasForeignCode = (text: string, pattern: RegExp) =>
   [...text.matchAll(pattern)].some(match => currencyCodes.has((match[1] ?? match[0]).toUpperCase()));
+const foreignUnit = (text: string) => hasForeignCode(text, transactionUnitCode) || hasForeignCode(text, statedUnitCode) ||
+  [...text.matchAll(unitCode)].some(([, unit]) => currencyCodes.has(unit.toUpperCase()) && !ordinaryCodeWords.has(unit.toLowerCase()));
 // An unmarked code uses ISO capitalisation; ordinary lowercase words like "all" aren't codes.
 // Look for either case in explicit currency contexts, and decline unknown denomination labels.
 const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.test(text) &&
   !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
-  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, statedUnitCode) && !hasForeignCode(text, transactionUnitCode) &&
+  !hasForeignCode(text, standaloneCurrencyCode) && !foreignUnit(text) &&
   [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
   [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
 
@@ -103,7 +108,7 @@ const streetAddress = /^[1-9]\d{0,4}[A-Z]? +[\p{L}][\p{L} .’'-]* +(?:Avenue|Ap
 const plainProse = (text: string, address = false) => /\p{L}/u.test(text) && !tableCaption.test(text) && !tableCue.test(text) &&
   (!numericCue.test(text) || address && streetAddress.test(text)) &&
   !summaryTitle.test(text) && !/^Overdraft Limit\b/iu.test(text) &&
-  !continuationCue.test(text) && !pageCue.test(text) && !identityCue.test(text) &&
+  !continuationCue.test(text) && !printedPageCue.test(text) && !pageCue.test(text) && !identityCue.test(text) &&
   (!identifier.test(text) || /^Contact us$/iu.test(text)) && !identifierValues.iban.test(text) && !identifierValues.bic.test(text) &&
   safeDenomination(text);
 
@@ -115,11 +120,12 @@ type PageLabel = (text: string) => boolean;
 const near = (a: number, b: number) => Math.abs(a - b) <= 2;
 const aligned = (a: Cell, b: Cell) => near(a.start, b.start) || near(a.end, b.end) || near((a.start + a.end) / 2, (b.start + b.end) / 2);
 
-function wrappedDenomination(field: Cell, previous: Cell[]) {
-  return hasForeignCode(field.text, leadingUnitCode) && previous.some(other => {
-    if (!near(other.start, field.start)) return false;
+function splitDenomination(field: Cell, fragments: Cell[]) {
+  return hasForeignCode(field.text, leadingUnitCode) && fragments.some(other => {
+    // A wrap may be indented. Even across ambiguous columns, don't ignore a code that
+    // completes a denomination claim in an adjacent fragment.
     const joined = `${other.text} ${field.text}`;
-    return currencyCue(joined) || hasForeignCode(joined, transactionUnitCode);
+    return currencyCue(joined) || foreignUnit(joined);
   });
 }
 
@@ -148,6 +154,7 @@ export function preamble(lines: string[], summary: Summary, isPageLabel: PageLab
   // the other column or from a later physical line.
   const regions = lines.map(cells);
   let strip = false, inSummary = false, summaryEdge: number | undefined;
+  let previous: Cell[] = [];
   const captions = new Set<string>();
   function note(text: string, end: number) {
     if (summaryTitle.test(text)) {
@@ -185,6 +192,8 @@ export function preamble(lines: string[], summary: Summary, isPageLabel: PageLab
   }
   for (const [i, fields] of regions.entries()) {
     if (!fields.length) continue;
+    const preceding = previous;
+    previous = fields;
     if (identityStrip.test(lines[i].trim())) {
       const [name, sort, account, sheet, extra] = regions[i + 1] ?? [];
       if (strip || extra || !sheet || ![name, sort, account, sheet].every((field, j) => aligned(field, fields[j])) ||
@@ -229,7 +238,7 @@ export function preamble(lines: string[], summary: Summary, isPageLabel: PageLab
       } else {
         // Unlabelled text at either page's body columns might be an orphaned detail wrap.
         if (continuation && field.start >= continuation[0] && field.start <= continuation[1] || !plainProse(field.text, j === 0) ||
-            wrappedDenomination(field, regions[i - 1] ?? [])) return false;
+            splitDenomination(field, [...preceding, ...fields.slice(0, j)])) return false;
         prose.push(field);
       }
     }
@@ -241,7 +250,6 @@ export function preamble(lines: string[], summary: Summary, isPageLabel: PageLab
 
 const important = /^Important information about [\p{L}][\p{L} '’&-]*$/iu;
 const paymentsHeading = /^Payments and [\p{L}][\p{L} '’&-]*$/iu;
-const printedPageCue = /^(?:(?:Statement +)?Page\b|Pg\b)|\bpage +\d+ *(?:of|\/) *\d+/iu;
 const proseReference = /\b(?:pages? +\d+(?: +(?:and|to) +\d+)?|\d{1,2} +(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?: +\d{4})?|\d{1,3} +(?:(?:working|business) +)?(?:hours?|days?|weeks?|months?|years?))\b/giu;
 const brochureProse = (text: string) => /^\p{L}/u.test(text) && !tableCaption.test(text) && !numericCue.test(text) &&
   !/\d/u.test(text.replace(proseReference, "")) &&
@@ -266,7 +274,8 @@ function brochure(content: Cell[][], trailingPage: boolean) {
       const [first, second] = fields;
       if (fields.length > 2 || (second ? !near(first.start, left.start) || !near(second.start, right.start) :
         !near(first.start, left.start) && !near(first.start, right.start))) return false;
-      return fields.every(cell => brochureProse(cell.text) && !wrappedDenomination(cell, body[i - 1] ?? []));
+      return fields.every((cell, j) => brochureProse(cell.text) &&
+        !splitDenomination(cell, [...(body[i - 1] ?? []), ...fields.slice(0, j)]));
     });
   }
   if (heading.length !== 1 || !important.test(heading[0].text) || !safeDenomination(heading[0].text) || !body.length) return false;
@@ -279,11 +288,20 @@ function brochure(content: Cell[][], trailingPage: boolean) {
         near(fields[0].start, heading[0].start)) {
       rateColumns = fields;
     } else if (fields.length !== 1 || !near(fields[0].start, heading[0].start) || !brochureProse(fields[0].text) ||
-        wrappedDenomination(fields[0], body[i - 1] ?? [])) {
+        splitDenomination(fields[0], body[i - 1] ?? [])) {
       return false;
     }
   }
   return !rateColumns || rateRows > 0;
+}
+
+function footerCompanion(text: string) {
+  if (!plainProse(text, true)) return false;
+  // Ordinary text is fine; numbers must be part of a street address or UK postcode,
+  // not an unvalidated field hidden next to the independently verified page number.
+  const address = text.replace(/^(?:(?:Registered|Head|Main) +)?Office(?: +address)? *:? +/iu, "")
+    .replace(/\b[A-Z]{1,2}\d[A-Z\d]? +\d[A-Z]{2}$/iu, "").trim();
+  return address.split(/ *, */u).every(part => !/\d/u.test(part) || streetAddress.test(part));
 }
 
 export function readFooter(lines: string[], summary: Summary, tablePages: number, isPageLabel: PageLabel, trailingPage: boolean) {
@@ -298,12 +316,12 @@ export function readFooter(lines: string[], summary: Summary, tablePages: number
     }
     if (!isPageLabel(label.text)) return;
     if (fields.length === 1) continue;
-    if (!allowBrochure || i !== content.length - 1 || fields.length !== 2 || !plainProse(fields.find(field => field !== label)!.text)) return;
+    if (!allowBrochure || i !== content.length - 1 || fields.length !== 2 || !footerCompanion(fields.find(field => field !== label)!.text)) return;
   }
   if (!rest.length) return trailingPage ? undefined : "empty";
   const [first] = rest[0];
   if (!trailingPage && rest.length === 1 && rest[0].length === 1 && nextPage.test(first.text)) return "next";
   if (infoHeading.test(first.text) && rest.every((fields, i) => fields.length === 1 && Math.abs(fields[0].start - first.start) <= 1 &&
-      (sterlingNote.test(fields[0].text) || plainProse(fields[0].text) && !wrappedDenomination(fields[0], rest[i - 1] ?? [])))) return "information";
+      (sterlingNote.test(fields[0].text) || plainProse(fields[0].text) && !splitDenomination(fields[0], rest[i - 1] ?? [])))) return "information";
   if (allowBrochure && brochure(rest, trailingPage)) return "information";
 }

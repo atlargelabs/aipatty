@@ -183,15 +183,18 @@ test("Accounts grouped parser rejects contextual denomination codes and unexpect
   assert.ok(text.includes("\n") && text.endsWith("\f") && parseGroupedStatement(text, "GBP"));
   for (const note of ["All transactions in usd unless otherwise noted", "Amounts are quoted in usd unless otherwise noted",
     "Transactions in cad apply here", "Payments in nzd will be indicated separately", "All transactions in xau where indicated",
-    "All transactions in\nusd unless otherwise noted", "These are quoted\nin usd unless otherwise noted"]) {
+    "All transactions settled in usd unless otherwise noted", "These records are maintained in usd for reporting",
+    "All transactions in\nusd unless otherwise noted", "All transactions in\n\n    usd unless otherwise noted",
+    "These are quoted\nin usd unless otherwise noted"]) {
     assert.equal(parseGroupedStatement(`${note}\n${text}`, "GBP"), undefined, note);
   }
   assert.ok(parseGroupedStatement(`Use the contact form in all cases.\n${text}`, "GBP"));
-  const controls = [0x7f, 0xfffd, 0x0b, ...Array.from({ length: 9 }, (_, i) => i),
-    ...Array.from({ length: 18 }, (_, i) => i + 0x0e)];
+  const controls = [0xfffd, 0x0b, 0x200b, ...Array.from({ length: 9 }, (_, i) => i),
+    ...Array.from({ length: 18 }, (_, i) => i + 0x0e), ...Array.from({ length: 33 }, (_, i) => i + 0x7f)];
   for (const code of controls) {
     assert.equal(parseGroupedStatement(`Synthetic${String.fromCodePoint(code)} note\n${text}`, "GBP"), undefined, `U+${code.toString(16)}`);
   }
+  assert.ok(parseGroupedStatement(`All transactions in\u0085usd unless otherwise noted\n${text}`, "GBP") === undefined);
 });
 
 test("Accounts recognizes reconciled grouped PDFs with a structured envelope", integration, () => {
@@ -222,6 +225,8 @@ test("Accounts declines ambiguous structured envelopes, even when the table reco
     ["wrong page ordinal", "Page 3 of 5", "Page 4 of 5"],
     ["page omitted from numbering", /^.*Page 3 of 5.*$/mu, ""],
     ["duplicate page label", "Page 4 of 5", "Page 4 of 5\nPage 4 of 5"],
+    ["unexpected printed sheet count", "Synthetic checking statement", "Sheet 1 of 2"],
+    ["payment-like page companion", /Registered office: 42 Example Approach( +Page 5 of 5)/u, "Wire Sample payment 635$1"],
     ["table captions in prose columns", "Use them to find what was paid in and paid out.", "Paid in"],
     ["dated transaction in prose", "Rates may change on 6 May 2027.", "6 May 2027 TFR Synthetic payment"],
     ["aligned transaction in prose", "Use them to find what was paid in and paid out.", "Wire    Sample payment    6.35"],
@@ -230,6 +235,8 @@ test("Accounts declines ambiguous structured envelopes, even when the table reco
     ["foreign metadata unit", "Synthetic checking statement", "All transactions in usd unless noted"],
     ["foreign brochure unit", "Use them to find what was paid in and paid out.", "All transactions in usd unless noted"],
     ["wrapped brochure unit", "See page 5 for a guide to interest and payments.", "All transactions in\nusd unless otherwise noted"],
+    ["split brochure unit", /Rates may change on 6 May 2027\.( +)Use them to find what was paid in and paid out\./u,
+      "All transactions in".padEnd("Rates may change on 6 May 2027.".length) + "$1usd unless noted"],
     ["currency amount in rates", "17.25%", "17.25"],
     ["bare percentage in prose", "Use them to find what was paid in and paid out.", "Rate of 17.25%"],
   ];
