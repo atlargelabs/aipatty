@@ -185,6 +185,9 @@ test("Accounts grouped parser rejects contextual denomination codes and unexpect
     "Transactions in cad apply here", "Payments in nzd will be indicated separately", "All transactions in xau where indicated",
     "All transactions settled in usd unless otherwise noted", "These records are maintained in usd for reporting",
     "All transactions use usd for settlement", "All transactions use rub for settlement",
+    "All transactions in BTC unless otherwise noted", "All transactions in btc unless otherwise noted",
+    "All transactions in USDT unless otherwise noted", "All transactions in usdt unless otherwise noted",
+    "All transactions in\n    btc unless otherwise noted",
     "All transactions in\nusd unless otherwise noted", "All transactions in\n\n    usd unless otherwise noted",
     "These are quoted\nin usd unless otherwise noted"]) {
     assert.equal(parseGroupedStatement(`${note}\n${text}`, "GBP"), undefined, note);
@@ -208,6 +211,9 @@ test("Accounts recognizes reconciled grouped PDFs with a structured envelope", i
     const withPostcode = printed.replace(/Registered office: 42 Example Approach$/mu, "42 Example Approach, ZY1 9ZZ");
     assert.notEqual(withPostcode, printed);
     assert.deepEqual(parseGroupedStatement(withPostcode, "GBP"), reference);
+    const withOrdinaryProse = printed.replace("Use them to find what was paid in and paid out.", "You can find payments in the app.");
+    assert.notEqual(withOrdinaryProse, printed);
+    assert.deepEqual(parseGroupedStatement(withOrdinaryProse, "GBP"), reference);
   }
 });
 
@@ -253,6 +259,8 @@ test("Accounts declines ambiguous structured envelopes, even when the table reco
     assert.notEqual(altered, printed, name);
     assert.ok(parseGroupedStatement(altered, "GBP") === undefined, name);
   }
+  const legacy = groupedText(groupedPdf());
+  assert.ok(parseGroupedStatement(legacy.replace("Use the contact form in all cases.", "Wire Sample payment 635"), "GBP") === undefined);
   const movedLabel = printed.replace(/^.*Page 1 of 5$/mu, "");
   assert.ok(parseGroupedStatement(`Page 1 of 5    Statement date: 11 Feb 2027\n${movedLabel}`, "GBP"));
   assert.ok(parseGroupedStatement(`Wire Sample payment 635    Page 1 of 5\n${movedLabel}`, "GBP") === undefined);

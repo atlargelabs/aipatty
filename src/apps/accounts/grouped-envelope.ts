@@ -68,8 +68,13 @@ const statedUnitCode = /\b(?:in|as) +([A-Z]{3})(?: +only)?[.,;]?$/giu;
 // These actual currency codes can also be words or names. Outside a denomination slot,
 // don't turn e.g. "in all cases", "Bob", or "try" into evidence of a foreign currency.
 const ordinaryCodeWords = new Set(["all", "bam", "bob", "cad", "cop", "cup", "gel", "mad", "mop", "pen", "ron", "rub", "sos", "top", "try"]);
-const transactionUnitCode = /\b(?:transactions?|payments?|debits?|credits?)(?: *[:=–—-] *| +uses? +| +(?:(?:is|are|was|were|(?:can|may|must|should|will) +be) +)?(?:(?:made|booked|posted|processed|paid|charged) +)?(?:in|as) +)([A-Z]{3})\b/giu;
-const leadingUnitCode = /^(?:(in|as|uses?) +)?([A-Z]{3})\b/iu;
+const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
+const transactionUnitCode = new RegExp(`\\b(All +)?(?:transactions?|payments?|debits?|credits?)(?: *[:=–—-] *| +(?:(?:can|may|must|should|will) +)?uses? +| +(?:(?:is|are|was|were|(?:can|may|must|should|will) +be) +)?(?:(?:made|booked|posted|processed|paid|charged) +)?(?:in|as) +)(${sterling}|[A-Z][A-Z0-9]{2,4})\\b`, "giu");
+const leadingUnitCode = /^(?:(in|as|uses?) +)?([A-Z][A-Z0-9]{2,4})\b/iu;
+// Don't turn conjunctions, dates or common modifiers in payment prose into unit codes.
+// "Payments In and Payments Out" and "payments in the app" are not unit claims.
+const proseUnitWord = (word: string) => months.includes(word.toLowerCase()) ||
+  /^(?:and|the|any|our|its|his|her|one|two|this|that|your|their|these|those|each|cash|full|store|march|april|june|july)$/iu.test(word);
 const amountLabels = "amounts?|balances?|figures?|values?|totals?|units?";
 const amountLabel = new RegExp(`\\b(?:${amountLabels})\\b`, "iu");
 function currencyCue(text: string) {
@@ -77,7 +82,6 @@ function currencyCue(text: string) {
   const field = amountLabel.exec(text);
   return !!field && /^(?: *[:=–—-]| +(?:is|are|p)\b)|\b(?:in|as)\b/iu.test(text.slice(field.index + field[0].length));
 }
-const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
 const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)${sterling}$`, "iu");
 const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
 const unitQualifier = new RegExp(`\\b(?:(?:account|statement)(?: +(?:details|summary))?|${amountLabels}) *([\\[(])([^\\])]*)([\\])]|$)`, "giu");
@@ -94,17 +98,19 @@ const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
 // Brochure prose can mention payment columns, but not reproduce their captions or numeric rows.
 const tableCaption = /^(?:Date|Payment type and details|Paid in|Paid out|Balance|Balance (?:brought|carried) forward|Opening Balance|Closing Balance|Payments In|Payments Out)$/iu;
 const tableCue = /\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b/iu;
-const numericCue = /^(?:[-+]?\d|Statement +(period|date)\b)|\d[\d,]*[.,]\d|£ *[-+]?\d|\d *%/iu;
+const numericCue = /^(?:[-+]?\d|Statement +(period|date)\b)|\d[.,]\d|£ *[-+]?\d|\d *%/iu;
 const hasForeignCode = (text: string, pattern: RegExp) =>
   [...text.matchAll(pattern)].some(match => currencyCodes.has((match[1] ?? match[0]).toUpperCase()));
-const foreignUnit = (text: string) => hasForeignCode(text, transactionUnitCode) || hasForeignCode(text, statedUnitCode);
+const couldBeAlternativeUnit = (unit: string) => !sterlingUnit.test(unit) && !proseUnitWord(unit);
+const unverifiedTransactionUnit = (text: string) => [...text.matchAll(transactionUnitCode)].some(([, all, unit]) =>
+  couldBeAlternativeUnit(unit) && (all || unit.length === 3 || unit === unit.toUpperCase()));
 const bareForeignCode = (text: string) => [...text.matchAll(bareCurrencyCode)].some(([code]) =>
   currencyCodes.has(code.toUpperCase()) && (code === code.toUpperCase() || !ordinaryCodeWords.has(code.toLowerCase())));
 // An unmistakable code can occur in prose without a particular verb or punctuation.
 // For word-like codes use ISO capitalization or an explicit denomination context.
 const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.test(text) &&
   !bareForeignCode(text) && !hasForeignCode(text, markedCurrencyCode) &&
-  !hasForeignCode(text, standaloneCurrencyCode) && !foreignUnit(text) &&
+  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, statedUnitCode) && !unverifiedTransactionUnit(text) &&
   [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
   [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
 
@@ -134,9 +140,9 @@ function ambiguousRegions(rows: Cell[][]) {
     // An adjacent fragment can complete a denomination claim, even with a hanging indent.
     if (fields.some((field, i) => {
       const unit = leadingUnitCode.exec(field.text);
-      return unit && currencyCodes.has(unit[2].toUpperCase()) && [...previous, ...fields.slice(0, i)].some(other => {
+      return unit && couldBeAlternativeUnit(unit[2]) && [...previous, ...fields.slice(0, i)].some(other => {
         const slot = unit[1] ? `${other.text} ${unit[1]}` : other.text;
-        return hasForeignCode(`${other.text} ${unit[0]}`, transactionUnitCode) ||
+        return unverifiedTransactionUnit(`${other.text} ${unit[0]}`) ||
           /(?:\b(?:in|as)|[:=])$/iu.test(slot) && currencyCue(slot);
       });
     })) return true;
@@ -272,8 +278,9 @@ export function preamble(lines: string[], summary: Summary, isPageLabel: PageLab
 const important = /^Important information about [\p{L}][\p{L} '’&-]*$/iu;
 const paymentsHeading = /^Payments and [\p{L}][\p{L} '’&-]*$/iu;
 const proseReference = /\b(?:pages? +\d+(?: +(?:and|to) +\d+)?|\d{1,2} +(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?: +\d{4})?|\d{1,3} +(?:(?:working|business) +)?(?:hours?|days?|weeks?|months?|years?))\b/giu;
+const onlyProseReferences = (text: string) => !/\d/u.test(text.replace(proseReference, ""));
 const brochureProse = (text: string) => /^\p{L}/u.test(text) && !tableCaption.test(text) && !numericCue.test(text) &&
-  !/\d/u.test(text.replace(proseReference, "")) &&
+  onlyProseReferences(text) &&
   !/\b(?:Payment type and details|Balance (?:brought|carried) forward)\b/iu.test(text) &&
   !printedPageCue.test(text) && !continuationCue.test(text) && !identityCue.test(text) && safeDenomination(text);
 
@@ -333,6 +340,6 @@ export function readFooter(lines: string[], summary: Summary, tablePages: number
   const [first] = rest[0];
   if (!trailingPage && rest.length === 1 && rest[0].length === 1 && nextPage.test(first.text)) return "next";
   if (infoHeading.test(first.text) && rest.every(fields => fields.length === 1 && Math.abs(fields[0].start - first.start) <= 1 &&
-      (sterlingNote.test(fields[0].text) || plainProse(fields[0].text)))) return "information";
+      (sterlingNote.test(fields[0].text) || plainProse(fields[0].text) && onlyProseReferences(fields[0].text)))) return "information";
   if (allowBrochure && brochure(rest, trailingPage)) return "information";
 }
