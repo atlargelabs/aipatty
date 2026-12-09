@@ -14,6 +14,10 @@ type Section = "timeline" | "files";
 type LogMode = "chronological" | "latest";
 type Tool = Extract<PiRecordedEvent, { name: string }>;
 const pollMs = 1500;
+// Each API window reads at most 256 KiB of log bytes. A click can scan about 6 MiB or five seconds.
+const eventScanWindows = 24;
+const eventScanMs = 5000;
+const moreEvents = "More recorded events are available.";
 const bottomTolerance = 4;
 const requestHeaders = { [piRunInspectionHeader]: "1" };
 const $ = (id: string) => document.getElementById(id)!;
@@ -87,50 +91,54 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
   pre.tabIndex = 0;
   pre.hidden = true;
   const start = record?.start ?? 0;
-  let offset = start, version = record?.version, end = record?.end, loading = false, loaded = false;
+  let offset = start, version = record?.version, end = record?.end, loading = false;
+  let displayedAt: number | undefined;
   let decoder = new TextDecoder();
   const next = button(controls, "Load next page", () => void read());
   next.hidden = true;
-  const restart = button(controls, "Start of preview", () => {
-    if (loading) return;
-    offset = start;
-    end = record?.end;
-    version = record?.version;
-    decoder = new TextDecoder();
-    void read();
-  });
+  const restart = button(controls, "Start of preview", () => void read(true));
   restart.hidden = true;
-  async function read() {
+  async function read(fromStart = false) {
     if (loading || ctx.signal.aborted) return;
+    const at = fromStart ? start : offset;
     loading = true;
     next.ariaDisabled = restart.ariaDisabled = "true";
     text(hint, "Loading recorded bytes…");
     try {
-      const response = await request(path(ctx.runId, "preview", { ...base, offset, version, end }), ctx.signal);
+      const query = fromStart ? base : { ...base, version, end };
+      const response = await request(path(ctx.runId, "preview", { ...query, offset: at }), ctx.signal);
       const bytes = await response.arrayBuffer();
-      end = Number(response.headers.get("x-aipatty-artifact-end"));
-      version = response.headers.get("x-aipatty-artifact-version") ?? undefined;
-      const after = offset + bytes.byteLength;
-      const more = after < end;
-      let output = decoder.decode(bytes, { stream: more });
-      if (record && offset === start && !more && record.pick) {
+      if (ctx.signal.aborted) return;
+      const pageEnd = Number(response.headers.get("x-aipatty-artifact-end"));
+      const pageVersion = response.headers.get("x-aipatty-artifact-version") ?? undefined;
+      const after = at + bytes.byteLength;
+      const more = after < pageEnd;
+      const pageDecoder = fromStart ? new TextDecoder() : decoder;
+      let output = pageDecoder.decode(bytes, { stream: more });
+      if (record && at === start && !more && record.pick) {
         try {
           const event = JSON.parse(output);
           output = Object.hasOwn(event, record.pick) ? JSON.stringify(event[record.pick], null, 2)
             : "No " + (record.pick === "args" ? "arguments" : "result") + " field was recorded.";
         } catch { /* the original bytes remain available even for unrecognized records */ }
       }
-      const hintText = offset > start || more ? `Recorded bytes ${offset - start + 1}–${after - start} of ${end - start}` : "";
+      const hintText = at > start || more ? `Recorded bytes ${at - start + 1}–${after - start} of ${pageEnd - start}` : "";
+      const content = output || (bytes.byteLength ? "" : "Empty file.");
       ctx.keepPlace(() => {
+        const pageChanged = displayedAt !== undefined && (at !== displayedAt || pre.textContent !== content);
         text(hint, hintText);
-        text(pre, output || (bytes.byteLength ? "" : "Empty file."));
+        text(pre, content);
         pre.hidden = false;
-        restart.hidden = !!record && offset === start && !more;
+        if (pageChanged) pre.scrollTo(0, 0);
+        restart.hidden = !!record && at === start && !more;
         next.hidden = !more;
         if (!more && document.activeElement === next) pre.focus({ preventScroll: true });
       });
+      displayedAt = at;
       offset = after;
-      loaded = true;
+      end = pageEnd;
+      version = pageVersion;
+      decoder = pageDecoder;
     } catch (error) {
       if (!ctx.signal.aborted) {
         ctx.keepPlace(() => {
@@ -143,7 +151,7 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
       next.ariaDisabled = restart.ariaDisabled = "false";
     }
   }
-  return () => { if (!loaded) void read(); };
+  return () => { if (displayedAt === undefined) void read(); };
 }
 
 function lazyPreview(...args: Parameters<typeof artifactPreview>) {
@@ -325,6 +333,7 @@ interface Scope {
   logMessage: HTMLElement;
   browseStart: HTMLButtonElement;
   loadMore: HTMLButtonElement;
+  scanMessage?: string;
   topOnDraw?: boolean;
   loaded: boolean;
 }
@@ -334,6 +343,7 @@ interface Open {
   run?: ResolvedRun;
   lifetime: AbortController;
   request?: AbortController;
+  scanning?: boolean;
   timer?: ReturnType<typeof setTimeout>;
   scope: Scope;
   scopes: Map<string, Scope>;
@@ -460,8 +470,12 @@ export function createRunInspector(options: Options) {
     browseStart.hidden = true;
     const logBody = add(timeline, "div");
     const logMessage = add(timeline, "p", "", "run-muted");
+    logMessage.setAttribute("role", "status");
     const loadMore = button(timeline, "Load next event page", () => {
-      if (current) { stopRequest(current); void poll(current, true); }
+      const o = current;
+      if (!o || o.scope !== scope || scope.section !== "timeline" || !scope.stream?.more) return;
+      if (o.scanning) o.request?.abort();
+      else { stopRequest(o); void poll(o, true); }
     });
     loadMore.hidden = true;
     const scope: Scope = {
@@ -507,6 +521,7 @@ export function createRunInspector(options: Options) {
     }
     stream.node.hidden = false;
     scope.stream = stream;
+    scope.scanMessage = undefined;
   }
 
   function nextChild(scope: Scope) {
@@ -615,7 +630,7 @@ export function createRunInspector(options: Options) {
     }
   }
 
-  function draw(o: Open, scope: Scope, snapshot: PiRunInspection, overview: boolean) {
+  function draw(o: Open, scope: Scope, snapshot: PiRunInspection, overview: boolean, scanMessage?: string) {
     const { page } = snapshot;
     drawJobs(o, scope, snapshot.delegates ?? []);
     drawResult(scope, snapshot);
@@ -641,18 +656,28 @@ export function createRunInspector(options: Options) {
     if (!hasMore && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
     hide(scope.loadMore, !hasMore);
     hide(scope.browseStart, !scope.stream?.earlier);
+    if (!overview) scope.scanMessage = scanMessage;
     text(scope.logMessage, snapshot.changed ? "This log was replaced or removed. Reopen the inspector to read the current archive."
       : !page && !overview ? scope.job ? "No child log recorded or available yet." : "No activity log available."
-      : hasMore ? "More recorded events are available."
+      : hasMore ? scope.scanMessage ?? moreEvents
       : scope.stream?.partial ? "The last record is incomplete. Files & raw includes its recorded bytes."
       : scope.job && latest && latest !== currentFile ? `Viewing ${currentFile}. Choose ${latest} for the newest log.` : "");
     scope.loaded = true;
+  }
+
+  function setScanning(o: Open, scanning: boolean) {
+    o.scanning = scanning;
+    text(o.scope.loadMore, scanning ? "Cancel scan" : "Load next event page");
   }
 
   function stopRequest(o: Open) {
     clearTimeout(o.timer);
     o.request?.abort();
     o.request = undefined;
+    if (o.scanning) {
+      setScanning(o, false);
+      text(o.scope.logMessage, o.scope.scanMessage ?? moreEvents);
+    }
   }
 
   async function poll(o: Open, advance = false) {
@@ -669,21 +694,61 @@ export function createRunInspector(options: Options) {
       const previous = scope.stream, previousCursor = previous?.cursor;
       if (scope.section === "files") scope.refreshTimeline = true;
       else if (!overview) scope.refreshTimeline = false;
-      const cursor = (overview ? undefined : previousCursor) || undefined;
-      const url = path(o.run.id, "inspect", { job: scope.job, log: scope.job ? scope.stream?.file : undefined,
-        cursor, overview: overview ? 1 : undefined, tail: !overview && !cursor && scope.mode === "latest" ? 1 : undefined });
-      const snapshot = await (await request(url, controller.signal)).json() as PiRunInspection;
+      let cursor = (overview ? undefined : previousCursor) || undefined;
+      const log = scope.job ? previous?.file : undefined;
+      const signal = advance ? AbortSignal.any([controller.signal, AbortSignal.timeout(eventScanMs)]) : controller.signal;
+      if (advance) {
+        setScanning(o, true);
+        text(scope.logMessage, `Scanning for recorded events (up to ${eventScanWindows} windows or ${eventScanMs / 1000} seconds)…`);
+      }
+      let snapshot: PiRunInspection | undefined, scanMessage: string | undefined;
+      const seen = new Set([cursor]);
+      for (let windows = 1; ; windows++) {
+        const url = path(o.run.id, "inspect", { job: scope.job, log, cursor,
+          overview: overview ? 1 : undefined, tail: !overview && !cursor && scope.mode === "latest" ? 1 : undefined });
+        let next: PiRunInspection;
+        try {
+          next = await (await request(url, signal)).json() as PiRunInspection;
+          signal.throwIfAborted();
+        } catch (error) {
+          if (!advance) throw error;
+          scanMessage = controller.signal.aborted ? "Scan canceled. Load the next event page to continue."
+            : signal.aborted ? "Scan time limit reached. Load the next event page to continue."
+            : `Could not load more recorded events: ${(error as Error).message}`;
+          break;
+        }
+        if (!valid()) return;
+        const page = next.page;
+        if (advance && page?.more && (!page.cursor || seen.has(page.cursor))) {
+          scanMessage = "The log cursor did not advance. Retry or reopen the inspector.";
+          break;
+        }
+        snapshot = next;
+        if (!advance || !page?.more || page.events.length) break;
+        if (windows === eventScanWindows) {
+          scanMessage = "No recorded events in this scan. Load the next event page to continue.";
+          break;
+        }
+        // Save the last empty page, but draw only once. An explicit seek does not require live follow.
+        seen.add(page.cursor);
+        cursor = page.cursor;
+      }
       if (!valid()) return;
+      if (!snapshot) {
+        scope.scanMessage = scanMessage;
+        text(scope.logMessage, scanMessage ?? moreEvents);
+        return;
+      }
       o.active = snapshot.status === "running";
       const ms = snapshot.durationMs ?? o.run.durationMs;
       status(snapshot.runId + " · " + snapshot.status.replaceAll("_", " "),
         ms === undefined ? "" : " · " + Math.floor(ms / 60_000) + "m " + Math.floor(ms / 1000) % 60 + "s");
       const follow = canFollow(scope);
-      keepPlace(() => draw(o, scope, snapshot, overview), scope.topOnDraw === true && scope.section === "timeline" && view.scrollTop === 0);
+      keepPlace(() => draw(o, scope, snapshot, overview, scanMessage), scope.topOnDraw === true && scope.section === "timeline" && view.scrollTop === 0);
       scope.topOnDraw = false;
       switched = follow && selectNewest(o);
       // A cached tail can have a backlog, even after settlement. Advance only while making progress.
-      catchUp = follow && scope.mode === "latest" && snapshot.page?.more === true
+      catchUp = !scanMessage && follow && scope.mode === "latest" && snapshot.page?.more === true
         && (scope.stream !== previous || snapshot.page.cursor !== previousCursor);
     } catch (error) {
       if (!valid()) return;
@@ -697,6 +762,7 @@ export function createRunInspector(options: Options) {
     } finally {
       if (valid()) {
         o.request = undefined;
+        if (advance) setScanning(o, false);
         if (switched || o.active || catchUp) o.timer = setTimeout(() => {
           if (switched || o.active || canFollow(scope)) void poll(o);
         }, switched ? 0 : catchUp ? 100 : pollMs);
@@ -836,8 +902,11 @@ export function createRunInspector(options: Options) {
       scope.timelinePlace = scope.followPaused || !scope.followNewest ? visibleRecord(scope) : undefined;
       filesFromReading = undefined;
     }
+    const interrupted = name === "files" && o.scanning;
+    if (interrupted) stopRequest(o);
     scope.section = name;
     section(scope, name === "timeline" && !scope.followPaused && scope.followNewest);
+    if (interrupted && o.active) void poll(o);
     if (name === "timeline") {
       const more = scope.stream?.more;
       const resume = canFollow(scope) && (selectNewest(o) || scope.mode === "latest" && more);
