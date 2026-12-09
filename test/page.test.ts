@@ -1315,8 +1315,29 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
 
   await click(liveRun);
   await next();
-  await reply(snapshot("reopened", 1));
+  const reopened = snapshot("reopened", 1);
+  reopened.page!.earlier = true;
+  await reply(reopened);
   await atLatest("reopened 39");
+  await click(".run-browse");
+  await next();
+  const history = snapshot("history page one", 1);
+  history.page!.more = true;
+  await reply(history);
+  await next();
+  assert.match((await requests()).at(-1)!, /\?overview=1$/);
+  await click("#pi-run-files");
+  await reply({ runId: first, status: "running", files: [] });
+  await next();
+  assert.match((await requests()).at(-1)!, /\?overview=1$/);
+  await click("#pi-run-timeline");
+  assert.equal((await pane()).top, 0);
+  await click(".run-timeline button:not([hidden])");
+  await next();
+  assert.match((await requests()).at(-1)!, /\?cursor=1-1-1%3A1%3A1$/);
+  await reply(snapshot("history page two", 2));
+  await until(pane, value => value.text.includes("history page two"));
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
   // When the result is saved, its card takes the place of the live one, and the open pane stays on the run.
   await root.commit(async tx => {
     await tx.appendEntry(root.id, { kind: "test", model: [{
@@ -1331,7 +1352,7 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
     ["Open Pi run", "Open Pi run · Current task"]);
   assert.equal(await browser.evaluate(`document.querySelector('#pi-run').hidden`), false);
   await next();
-  await reply(snapshot("finished", 2, { status: "completed" }));
+  await reply(snapshot("finished", 3, { status: "completed" }));
   await atLatest("finished 39");
   await click("#pi-run-close");
   await sleep(1800);
@@ -1518,6 +1539,13 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
   await browser.evaluate(`window.releasePreview(); window.fetch = window.fixtureFetch; undefined`);
   await shows("Recorded bytes 32769");
   assert.equal(await browser.evaluate(`document.querySelector('${promptRow} pre').textContent`), "☃ second preview page");
+  await rm(join(runDir, "prompt.md"));
+  const failedDownload = await browser.evaluate<string>(`{
+    const link = document.querySelector('${promptRow} a.run-download'); link.focus(); link.href;
+  }`);
+  await browser.key("Enter");
+  await until(() => browser.tabs(), tabs => tabs.includes(failedDownload));
+  assert.equal(await browser.evaluate(`location.pathname === '/' && !document.querySelector('#pi-run').hidden`), true);
   assert.deepEqual(browser.errors, []);
 });
 

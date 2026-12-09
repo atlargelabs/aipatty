@@ -58,11 +58,18 @@ test("inspection pages old activity and complete oversized records without advan
   assert.doesNotMatch(JSON.stringify(tail.events), /Original assistant|final write/);
   const initial = await inspection(url);
   assert.ok(initial.files.some(file => file.name === "stderr.log" && !file.present));
+  const overview = await inspection(url, { overview: "1" });
+  assert.equal(overview.status, "completed");
+  assert.deepEqual(overview.files, initial.files);
+  assert.equal(overview.page, undefined);
   assert.equal(initial.page?.file, "events.jsonl");
   assert.equal(initial.page?.events[0].kind, "text");
   const arg = initial.page!.events[1];
   assert.equal(arg.kind, "start");
   assert.equal(arg.end, Buffer.byteLength(first));
+  const altered = initial.page!.cursor.split(":");
+  altered[2] = String(Number(altered[1]) + 900_000); // Skip a section we didn't scan.
+  assert.equal((await fetch(url + "/inspect?cursor=" + encodeURIComponent(altered.join(":")), { headers: marker })).status, 400);
   const preview = await artifact(url, "preview", { file: "events.jsonl", offset: String(arg.start), end: String(arg.end), version: initial.page!.version });
   assert.deepEqual((await preview.json()).args, args);
   let page = initial.page!;
@@ -111,6 +118,16 @@ test("inspection pages old activity and complete oversized records without advan
   await utimes(name, new Date(2026, 0, 1), new Date(2026, 0, 1));
   const rewritten = await artifact(url, "preview", { file: "prompt.md", offset: "32768", version: preRewriteVersion });
   assert.equal(rewritten.status, 409, "a continuation can rewrite the same prompt inode in place");
+  const stderr = join(archive, "stderr.log");
+  await writeFile(stderr, "c".repeat(40_000));
+  const oldStderr = await artifact(url, "preview", { file: "stderr.log" });
+  const endOfPreview = oldStderr.headers.get("x-aipatty-artifact-end")!;
+  const stderrVersion = oldStderr.headers.get("x-aipatty-artifact-version")!;
+  await oldStderr.arrayBuffer();
+  await appendFile(stderr, "new diagnostic bytes");
+  const stderrNext = await artifact(url, "preview", { file: "stderr.log", offset: "32768", end: endOfPreview, version: stderrVersion });
+  assert.equal(stderrNext.status, 200);
+  assert.equal(await stderrNext.text(), "c".repeat(40_000 - 32 * 1024));
 
   await rename(join(archive, "events.jsonl"), join(archive, "old.log"));
   await writeFile(join(archive, "events.jsonl"), jsonLine(proseEvent("Replacement")));
@@ -167,6 +184,8 @@ test("inspection is confined to same-origin, independently linked, allowlisted a
   assert.ok(current.files.some(file => file.name === "child-1.log" && file.present));
   const older = await inspection(url, { job: viewJob, log: "child-1.log" });
   assert.equal(older.page?.file, "child-1.log");
+  const acrossLogs = new URLSearchParams({ job: viewJob, log: viewChild, cursor: older.page!.cursor });
+  assert.equal((await fetch(url + "/inspect?" + acrossLogs, { headers: marker })).status, 400);
   assert.deepEqual(older.page?.events.map(row => row.kind), ["diagnostic", "diagnostic", "start"]);
   assert.equal(older.page?.partial, true);
   assert.equal(await (await artifact(url, "download", { job: viewJob, file: "verify-123-0.log" })).text(), "test output from fixture\n");

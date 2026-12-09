@@ -1111,11 +1111,11 @@ export async function openPiRuns(config: Config): Promise<PiRuns> {
             });
           };
         };
-        const recording = recordEvents(throttled(child.stdout, events));
+        const archiveEvents = recordEvents(throttled(child.stdout, events));
         const keepError = throttled(child.stderr, errors);
         const split = lineSplitter((line, whole) => trace.line(line, whole));
         child.stdout.on("data", (chunk: Buffer) => {
-          recording.write(chunk);
+          archiveEvents.write(chunk);
           split.write(chunk);
         });
         child.stderr.on("data", (chunk: Buffer) => {
@@ -1137,7 +1137,7 @@ export async function openPiRuns(config: Config): Promise<PiRuns> {
         code = await exited;
         clearInterval(poll);
         await polling;
-        recording.end();
+        archiveEvents.end();
         split.end();
         const flushed = (stream: WriteStream) => new Promise<void>(done => {
           if (stream.destroyed) done();

@@ -73,20 +73,24 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
   const base = { job: ctx.job, file, version: record?.version, end: record?.end };
   const download = add(parent, "a", record ? "Download recorded event" : "Download file", "run-download");
   download.href = path(ctx.runId, "download", { ...base, offset: record?.start });
+  // On a 404/409, leave the chat and its open inspector where they are.
+  download.target = "_blank";
+  download.rel = "noopener noreferrer";
   const controls = add(parent, "div", "", "run-preview-controls");
   const hint = add(controls, "span", "", "run-muted");
   const pre = add(parent, "pre", "", "run-payload");
   pre.tabIndex = 0;
   pre.hidden = true;
   const start = record?.start ?? 0;
-  let offset = start, version = record?.version, loading = false, loaded = false;
+  let offset = start, version = record?.version, end = record?.end, loading = false, loaded = false;
   let decoder = new TextDecoder();
   const next = button(controls, "Load next page", () => void read());
   next.hidden = true;
   const restart = button(controls, "Start of preview", () => {
     if (loading) return;
     offset = start;
-    if (!record) version = undefined;
+    end = record?.end;
+    version = record?.version;
     decoder = new TextDecoder();
     void read();
   });
@@ -97,9 +101,9 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
     next.ariaDisabled = restart.ariaDisabled = "true";
     text(hint, "Loading recorded bytes…");
     try {
-      const response = await request(path(ctx.runId, "preview", { ...base, offset, version }), ctx.signal);
+      const response = await request(path(ctx.runId, "preview", { ...base, offset, version, end }), ctx.signal);
       const bytes = await response.arrayBuffer();
-      const end = Number(response.headers.get("x-aipatty-artifact-end"));
+      end = Number(response.headers.get("x-aipatty-artifact-end"));
       version = response.headers.get("x-aipatty-artifact-version") ?? undefined;
       const after = offset + bytes.byteLength;
       const more = after < end;
@@ -168,6 +172,7 @@ class Timeline {
   private unmatched: Unmatched = "missing";
   cursor?: string;
   more = false;
+  partial = false;
   earlier = false;
 
   readonly file: string;
@@ -225,7 +230,10 @@ class Timeline {
       this.unmatched = state;
       for (const row of this.pending) this.status(row);
     }
-    this.more = page?.more ?? false;
+    if (page || state === "changed") {
+      this.more = page?.more ?? false;
+      this.partial = page?.partial ?? false;
+    }
     if (page?.earlier) this.earlier = true;
     if (page && page.cursor !== this.cursor) {
       this.cursor = page.cursor;
@@ -350,7 +358,8 @@ const fileLabels: Record<string, string> = {
   "events.jsonl": "Raw events", "prompt.md": "Task prompt", "instructions.md": "Instructions",
   "result.json": "Result & usage", "stderr.log": "Pi stderr", "job.json": "Job metadata & usage", "pr-body.md": "Recorded PR body",
 };
-const fileLabel = (name: string) => fileLabels[name] ?? (name.startsWith("child-") ? "Child log" : "Diagnostic log");
+const fileLabel = (name: string, job?: string) => name === "prompt.md" && job ? "Profile instructions"
+  : fileLabels[name] ?? (name.startsWith("child-") ? "Child log" : "Diagnostic log");
 const childFiles = (files: PiRunArtifact[]) => files.filter(file => file.present && file.name.startsWith("child-")).map(file => file.name)
   .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
@@ -425,7 +434,9 @@ export function createRunInspector(options: Options) {
     browseStart.hidden = true;
     const logBody = add(timeline, "div");
     const logMessage = add(timeline, "p", "Loading recorded activity…", "run-muted");
-    const loadMore = button(timeline, "Load next event page", () => { if (current) void poll(current); });
+    const loadMore = button(timeline, "Load next event page", () => {
+      if (current) { stopRequest(current); void poll(current, true); }
+    });
     loadMore.hidden = true;
     const scope: Scope = {
       job, root, section: "timeline", scroll: { timeline: 0, files: 0 }, timeline, files, outcome, delegateSummary, jobList, jobRows: new Map(),
@@ -488,7 +499,7 @@ export function createRunInspector(options: Options) {
     for (const file of files) {
       let row = scope.artifacts.get(file.name);
       if (!row) {
-        const { details, summary, content } = disclosure(scope.files, fileLabel(file.name));
+        const { details, summary, content } = disclosure(scope.files, fileLabel(file.name, scope.job));
         add(summary, "span", file.name, "run-filename");
         row = { node: details, status: add(content, "p", "", "run-muted"), initialized: false };
         const item = row;
@@ -551,7 +562,7 @@ export function createRunInspector(options: Options) {
     }
   }
 
-  function draw(o: Open, scope: Scope, snapshot: PiRunInspection) {
+  function draw(o: Open, scope: Scope, snapshot: PiRunInspection, overview: boolean) {
     const { page } = snapshot;
     drawJobs(o, scope, snapshot.delegates ?? []);
     drawResult(scope, snapshot);
@@ -569,16 +580,17 @@ export function createRunInspector(options: Options) {
     const currentFile = scope.stream?.file;
     const currentChildIsFinished = scope.job && snapshot.delegate?.finishedAt !== undefined && currentFile
       && snapshot.delegate.finishedAt >= Number(currentFile.slice(6, -4));
-    const state = snapshot.changed ? "changed" : page?.more ? "more" : !o.active ? "missing" : !scope.job ? "pending"
+    const hasMore = overview ? scope.stream?.more : page?.more;
+    const state = snapshot.changed ? "changed" : hasMore ? "more" : !o.active ? "missing" : !scope.job ? "pending"
       : currentFile === latest && !currentChildIsFinished ? "unknown" : "missing";
     scope.stream?.apply(page, state, o.jobs);
-    if (!page?.more && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
-    hide(scope.loadMore, !page?.more);
+    if (!hasMore && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
+    hide(scope.loadMore, !hasMore);
     hide(scope.browseStart, !scope.stream?.earlier);
     text(scope.logMessage, snapshot.changed ? "This log was replaced or removed. Reopen the inspector to read the current archive."
-      : !page ? scope.job ? "No child log recorded or available yet." : "No activity log available."
-      : page.partial ? "The last record is incomplete. Files & raw includes its recorded bytes."
-      : page.more ? "More recorded events are available."
+      : !page && !overview ? scope.job ? "No child log recorded or available yet." : "No activity log available."
+      : hasMore ? "More recorded events are available."
+      : scope.stream?.partial ? "The last record is incomplete. Files & raw includes its recorded bytes."
       : scope.job && latest && latest !== currentFile ? `Viewing ${currentFile}. Choose ${latest} for the newest log.` : "");
     scope.loaded = true;
   }
@@ -589,7 +601,7 @@ export function createRunInspector(options: Options) {
     o.request = undefined;
   }
 
-  async function poll(o: Open) {
+  async function poll(o: Open, advance = false) {
     if (o.request || !o.run?.id) return;
     clearTimeout(o.timer);
     const scope = o.scope;
@@ -599,9 +611,10 @@ export function createRunInspector(options: Options) {
     const follow = o.active;
     let delay = pollMs, drain = false;
     try {
-      const cursor = scope.stream?.cursor || undefined;
+      const overview = !advance && scope.stream?.more === true && (scope.mode === "chronological" || scope.section !== "timeline");
+      const cursor = (overview ? undefined : scope.stream?.cursor) || undefined;
       const url = path(o.run.id, "inspect", { job: scope.job, log: scope.job ? scope.stream?.file : undefined,
-        cursor, tail: !cursor && scope.mode === "latest" ? 1 : undefined });
+        cursor, overview: overview ? 1 : undefined, tail: !overview && !cursor && scope.mode === "latest" ? 1 : undefined });
       const snapshot = await (await request(url, controller.signal)).json() as PiRunInspection;
       if (!valid()) return;
       o.active = snapshot.status === "running";
@@ -609,10 +622,10 @@ export function createRunInspector(options: Options) {
       status(snapshot.runId + " · " + snapshot.status.replaceAll("_", " "),
         ms === undefined ? "" : " · " + Math.floor(ms / 60_000) + "m " + Math.floor(ms / 1000) % 60 + "s");
       const liveFollow = scope.mode === "latest" && scope.section === "timeline" && atBottom() && !reading();
-      keepPlace(() => draw(o, scope, snapshot), scope.topOnDraw === true && scope.section === "timeline" && view.scrollTop === 0);
+      keepPlace(() => draw(o, scope, snapshot, overview), scope.topOnDraw === true && scope.section === "timeline" && view.scrollTop === 0);
       scope.topOnDraw = false;
       const latest = scope.job ? childFiles(snapshot.files).at(-1) : undefined;
-      if (scope.followNewest && latest && latest !== scope.stream?.file && scope.section === "timeline" && atBottom() && !reading()) {
+      if (scope.followNewest && scope.mode === "latest" && latest && latest !== scope.stream?.file && scope.section === "timeline" && atBottom() && !reading()) {
         selectLog(o, scope, latest);
         drain = true;
       } else {
@@ -624,9 +637,10 @@ export function createRunInspector(options: Options) {
     } catch (error) {
       if (!valid()) return;
       const failure = error as Error & { status?: number };
-      o.active = o.active && failure.status !== 404;
+      const unavailable = failure.status === 404 || failure.status === 400;
+      o.active = o.active && !unavailable;
       const detail = (scope.loaded ? "Could not refresh run " : "Could not open run ") + o.run.id + ": " + failure.message;
-      if (!scope.loaded) text(scope.logMessage, detail);
+      if (!scope.loaded || unavailable) text(scope.logMessage, detail);
       status(o.active ? "Could not get new output. Retrying…"
         : scope.loaded ? "Run unavailable. Updates stopped." : "Could not open Pi run.", "", detail);
     } finally {

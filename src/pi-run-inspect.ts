@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Stats } from "node:fs";
 import { readdir, type FileHandle } from "node:fs/promises";
 import { HttpError } from "./http.ts";
@@ -16,11 +17,20 @@ const previewBytes = 32 * 1024;
 const jobBytes = 256 * 1024;
 const fileVersion = (stat: Stats) => [stat.dev, stat.ino, Math.floor(stat.birthtimeMs)].map(n => n.toString(16)).join("-");
 const versionPattern = /^[a-f0-9-]{1,112}$/;
-// Event spans must survive appends. Other artifacts can be rewritten in the same inode on a continuation.
+// Event spans and .log previews must survive appends. Other artifacts can be rewritten in place.
 function artifactVersion(name: string, stat: Stats) {
   const version = fileVersion(stat);
-  return name === "events.jsonl" || childLog.test(name) ? version
+  return name === "events.jsonl" || name.endsWith(".log") ? version
     : [version, ...[stat.size, Math.round(stat.mtimeMs * 1000), Math.round(stat.ctimeMs * 1000)].map(n => n.toString(16))].join("-");
+}
+
+// Attest that we actually scanned these bytes without finding an LF. This cursor grants no access;
+// admission is independently checked on every request. A restart expires previously issued cursors.
+const cursorKey = randomBytes(32);
+const cursorProof = (scope: string, fields: string) => createHmac("sha256", cursorKey).update(scope + "\0" + fields).digest();
+function cursorAt(scope: string, version: string, position: number, scan = position) {
+  const fields = `${version}:${position}:${scan}`;
+  return fields + ":" + cursorProof(scope, fields).toString("hex");
 }
 
 function artifactAllowed(name: string, job?: string) {
@@ -34,7 +44,7 @@ function byteOffset(text: string) {
 }
 
 function parameters(action: InspectionAction, params: URLSearchParams) {
-  const names = action === "inspect" ? ["job", "log", "cursor", "tail"] : ["job", "file", "offset", "end", "version"];
+  const names = action === "inspect" ? ["job", "log", "cursor", "tail", "overview"] : ["job", "file", "offset", "end", "version"];
   for (const key of params.keys()) {
     if (!names.includes(key) || params.getAll(key).length !== 1) throw new HttpError(400, "Invalid run inspection parameters");
   }
@@ -44,10 +54,11 @@ function parameters(action: InspectionAction, params: URLSearchParams) {
   if (log !== undefined && (!job || !childLog.test(log))) throw new HttpError(400, "Invalid child log");
   const name = params.get("file") ?? undefined;
   if (action !== "inspect" && (!name || !artifactAllowed(name, job))) throw new HttpError(400, "Unknown run artifact");
-  const cursor = params.get("cursor"), tail = params.get("tail");
+  const cursor = params.get("cursor"), tail = params.get("tail"), overview = params.get("overview");
   if (tail !== null && (tail !== "1" || cursor !== null)) throw new HttpError(400, "Invalid event tail request");
+  if (overview !== null && (overview !== "1" || tail !== null || cursor !== null)) throw new HttpError(400, "Invalid run overview request");
   const stamp = cursor?.split(":");
-  if (stamp && (stamp.length !== 3 || !versionPattern.test(stamp[0]))) throw new HttpError(400, "Invalid event cursor");
+  if (stamp && (stamp.length !== 4 || !versionPattern.test(stamp[0]) || !/^[a-f0-9]{64}$/.test(stamp[3]))) throw new HttpError(400, "Invalid event cursor");
   const position = stamp ? byteOffset(stamp[1]) : 0;
   const scan = stamp ? byteOffset(stamp[2]) : position;
   if (scan < position || (scan !== position && scan - position < windowBytes)) throw new HttpError(400, "Invalid event cursor");
@@ -56,7 +67,7 @@ function parameters(action: InspectionAction, params: URLSearchParams) {
   const offset = byteOffset(params.get("offset") ?? "0");
   const endParam = params.get("end");
   const end = endParam !== null ? byteOffset(endParam) : undefined;
-  return { job, log, name, stamp, position, scan, tail: tail === "1", version, offset, end };
+  return { job, log, name, stamp, position, scan, tail: tail === "1", overview: overview === "1", version, offset, end };
 }
 
 async function delegateRecord(dir: string, id: string): Promise<PiDelegateRecord> {
@@ -146,7 +157,7 @@ function largeProjection(bytes: Buffer, span: PiRecordedSpan): PiRecordedEvent {
 }
 
 /** A live entry point (or Jump to latest) needs no walk over older records. Keep only complete rows. */
-async function eventTail(file: FileHandle, name: string, version: string, size: number): Promise<PiEventPage> {
+async function eventTail(file: FileHandle, name: string, scope: string, version: string, size: number): Promise<PiEventPage> {
   const base = Math.max(0, size - windowBytes);
   const bytes = await readAt(file, base, size - base);
   let from = 0, earlier = base > 0;
@@ -169,16 +180,19 @@ async function eventTail(file: FileHandle, name: string, version: string, size: 
     from = lf + 1;
   }
   const position = base + from;
-  return { file: name, version, events, cursor: `${version}:${position}:${position}`, more: false, partial: position < size, earlier };
+  return { file: name, version, events, cursor: cursorAt(scope, version, position), more: false, partial: position < size, earlier };
 }
 
-async function eventPage(dir: string, name: string, query: ReturnType<typeof parameters>): Promise<PiEventPage | undefined> {
+async function eventPage(dir: string, name: string, scope: string, query: ReturnType<typeof parameters>): Promise<PiEventPage | undefined> {
+  if (query.stamp && !timingSafeEqual(cursorProof(scope, query.stamp.slice(0, 3).join(":")), Buffer.from(query.stamp[3], "hex"))) {
+    throw new HttpError(400, "The event cursor is invalid or expired. Reopen the inspector.");
+  }
   const opened = await openRunLog(dir, name);
   if (!opened) return undefined;
   const { file, stat } = opened;
   try {
     const version = fileVersion(stat);
-    if (query.tail) return await eventTail(file, name, version, stat.size);
+    if (query.tail) return await eventTail(file, name, scope, version, stat.size);
     let { position, scan } = query;
     if ((query.stamp && query.stamp[0] !== version) || scan > stat.size) return undefined;
     if (position && (await readAt(file, position - 1, 1))[0] !== 10) throw new HttpError(400, "Cursor is not on a record boundary");
@@ -203,7 +217,7 @@ async function eventPage(dir: string, name: string, query: ReturnType<typeof par
     // committed position is still the start of that record, even when the writer is currently idle.
     const partial = !rowLimit && readEnd === stat.size && position < readEnd;
     scan = !from && (position < scan || bytes.length === windowBytes) ? readEnd : position;
-    return { file: name, version, events, cursor: `${version}:${position}:${scan}`, more: !partial && position < stat.size, partial };
+    return { file: name, version, events, cursor: cursorAt(scope, version, position, scan), more: !partial && position < stat.size, partial };
   } finally {
     await file.close();
   }
@@ -225,7 +239,7 @@ export function runInspector(dataDir: string, repo: string, activeSince: (id: st
       const logs = files.filter(file => file.present && childLog.test(file.name)).map(file => file.name)
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
       const log = query.job ? query.log ?? logs.at(-1) : "events.jsonl";
-      const page = dir && log ? await eventPage(dir, log, query) : undefined;
+      const page = dir && log && !query.overview ? await eventPage(dir, log, `${runId}/${query.job ?? ""}/${log}`, query) : undefined;
       const delegates = await listDelegates(delegatesDir);
       const inspection: PiRunInspection = {
         ...snapshot, files, page, changed: !!query.stamp && !page, delegates,
@@ -240,7 +254,7 @@ export function runInspector(dataDir: string, repo: string, activeSince: (id: st
     const version = artifactVersion(name, stat);
     try {
       const end = query.end ?? stat.size;
-      if (query.version !== null && query.version !== version) throw new HttpError(409, "Artifact changed. Start the preview again.");
+      if (query.version !== null && query.version !== version) throw new HttpError(409, "Artifact changed. Start the file preview again, or reopen the inspector for an event.");
       if (end > stat.size || query.offset > end) throw new HttpError(416, "Recorded bytes no longer available");
       const size = action === "preview" ? Math.min(previewBytes, end - query.offset) : end - query.offset;
       return { artifact: { file, name, start: query.offset, size, end, version } };
