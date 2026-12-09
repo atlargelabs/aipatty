@@ -1383,6 +1383,14 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
   await click("#pi-run-jump");
   await next();
   assert.match((await requests()).at(-1)!, /\?tail=1$/);
+  assert.match((await pane()).text, /finished 39/, "a pending jump doesn't clear the window");
+  await reply({ error: "Synthetic tail failure" }, 503);
+  const failedJump = await until(pane, state => state.text.includes("Could not load latest activity"));
+  assert.match(failedJump.text, /finished 39/, "a failed jump doesn't clear the window");
+  assert.equal(failedJump.jump, true);
+  await click("#pi-run-jump");
+  await next();
+  assert.match((await requests()).at(-1)!, /\?tail=1$/);
   await reply(settled("first catch-up page", 4));
   await next();
   const interrupted = await pause();
@@ -1535,7 +1543,7 @@ test("Pi pairs oversized results and bounds automatic growth without stopping ex
   await shows("Automatic updates paused at the window limit");
   assert.equal(await prose(), historical + 570, "history finishes the page containing the limit");
   const paused = requests.length;
-  await appendFile(log, jsonLine(proseEvent("Recorded while history is paused")));
+  await appendFile(log, jsonLines(proseEvent("Recorded while history is paused"), startTool("not-recorded", "read", {})));
   active = false;
   await shows("Synthetic long run finished.");
   assert.ok(requests.length > paused && requests.slice(paused).every(query => query === "overview=1"));
@@ -1543,6 +1551,8 @@ test("Pi pairs oversized results and bounds automatic growth without stopping ex
   await click(nextPage);
   await shows("Recorded while history is paused");
   assert.equal(await prose(), historical + 571, "manual paging resumes from exactly the last rendered page");
+  assert.equal((await statuses()).at(-1), "Result not recorded", "a settled EOF is final even after a capped seek");
+  assert.equal(await browser.evaluate(`document.querySelector('${nextPage}').hidden`), true);
   assert.deepEqual(browser.errors, []);
 });
 

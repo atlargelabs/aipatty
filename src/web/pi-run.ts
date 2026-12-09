@@ -1,4 +1,4 @@
-import { piRunApiPath, piRunInspectionHeader } from "./shared.ts";
+import { piChildLog, piChildLogs, piRunApiPath, piRunInspectionHeader } from "./shared.ts";
 import type { PiDelegateRecord, PiEventPage, PiRecordedEvent, PiRecordedSpan, PiRunArtifact, PiRunInspection, PiRunText } from "../protocol.ts";
 
 type RunRef = { title?: string };
@@ -193,7 +193,8 @@ class Timeline {
   private group?: { rows: HTMLElement; count: HTMLElement; size: number };
   private unmatched: Unmatched = "missing";
   private automaticRecords = 0;
-  get full() { return this.automaticRecords >= automaticWindowRecords; }
+  private terminalEof = false;
+  get full() { return !this.terminalEof && this.automaticRecords >= automaticWindowRecords; }
   get unavailable() { return this.unmatched === "changed"; }
   get canAdvance() { return this.more || (this.full && this.mode === "chronological" && !this.unavailable); }
   cursor?: string;
@@ -251,7 +252,8 @@ class Timeline {
     if (row.node.open) load();
   }
 
-  apply(page: PiEventPage | undefined, state: Unmatched, jobs: ReadonlyMap<string, PiDelegateRecord>, advance: boolean) {
+  apply(page: PiEventPage | undefined, state: Unmatched, jobs: ReadonlyMap<string, PiDelegateRecord>, advance: boolean, settled: boolean) {
+    if (page && this.mode === "chronological") this.terminalEof = settled && !page.more;
     if (!page && this.unavailable) state = "changed"; // An overview can't revalidate this cursor.
     if (page || state === "changed") {
       this.more = page?.more ?? false;
@@ -405,9 +407,7 @@ const fileLabels: Record<string, string> = {
   "result.json": "Result & usage", "stderr.log": "Pi stderr", "job.json": "Job metadata & usage", "pr-body.md": "Recorded PR body",
 };
 const fileLabel = (name: string, job?: string) => name === "prompt.md" && job ? "Profile instructions"
-  : fileLabels[name] ?? (name.startsWith("child-") ? "Child log" : "Diagnostic log");
-const childFiles = (files: PiRunArtifact[]) => files.filter(file => file.present && file.name.startsWith("child-")).map(file => file.name)
-  .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  : fileLabels[name] ?? (piChildLog.test(name) ? "Child log" : "Diagnostic log");
 
 export function createRunInspector(options: Options) {
   const pane = $("pi-run"), view = $("pi-run-view"), jump = $("pi-run-jump"), data = $("pi-run-data");
@@ -484,7 +484,7 @@ export function createRunInspector(options: Options) {
     const logSelect = add(bar, "select");
     logSelect.setAttribute("aria-label", "Child log");
     logSelect.hidden = true;
-    const browseStart = button(timeline, "Browse from start", () => { if (current) chooseMode(current, "chronological"); }, "run-browse");
+    const browseStart = button(timeline, "Browse from start", () => { if (current) browseFromStart(current); }, "run-browse");
     browseStart.title = "Read recorded events from the start of this log";
     browseStart.hidden = true;
     const logBody = add(timeline, "div");
@@ -557,26 +557,21 @@ export function createRunInspector(options: Options) {
     return true;
   }
 
-  function chooseMode(o: Open, mode: LogMode, file = o.scope.stream?.file) {
+  function browseFromStart(o: Open) {
     stopRequest(o);
-    const scope = o.scope;
+    const scope = o.scope, file = scope.stream?.file;
     scope.followPaused = false;
-    if (mode === "latest" && file) {
-      const key = streamKey(file, mode);
-      scope.streams.get(key)?.node.remove();
-      scope.streams.delete(key);
-    }
-    scope.mode = mode;
+    scope.mode = "chronological";
     if (file) {
-      if (scope.job && mode === "chronological") {
+      if (scope.job) {
         scope.followNewest = false;
         scope.logSelect.value = file;
       }
       selectLog(o, scope, file);
     }
-    scope.topOnDraw = mode === "chronological" && !scope.stream?.cursor;
+    scope.topOnDraw = !scope.stream?.cursor;
     view.focus({ preventScroll: true });
-    view.scrollTop = mode === "latest" ? view.scrollHeight : 0;
+    view.scrollTop = 0;
     void poll(o);
   }
 
@@ -655,7 +650,7 @@ export function createRunInspector(options: Options) {
     drawResult(scope, snapshot);
     drawFiles(o, scope, snapshot.files);
     if (page) selectLog(o, scope, page.file);
-    const logs = childFiles(snapshot.files);
+    const logs = piChildLogs(snapshot.files);
     const latest = logs.at(-1);
     scope.newestChild = latest;
     const logKey = JSON.stringify(logs);
@@ -671,7 +666,7 @@ export function createRunInspector(options: Options) {
     const stream = scope.stream;
     const state = snapshot.changed ? "changed" : (overview ? stream?.more : page?.more) ? "more" : !o.active ? "missing"
       : !scope.job ? "pending" : currentFile === latest && !currentChildIsFinished ? "unknown" : "missing";
-    stream?.apply(page, state, o.jobs, advance);
+    stream?.apply(page, state, o.jobs, advance, !o.active);
     if (!stream?.canAdvance && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
     hide(scope.loadMore, !stream?.canAdvance);
     hide(scope.browseStart, !stream?.earlier && !(stream?.full && stream.mode === "latest"));
@@ -701,7 +696,7 @@ export function createRunInspector(options: Options) {
     }
   }
 
-  async function poll(o: Open, advance = false) {
+  async function poll(o: Open, advance = false, jumpFile?: string) {
     if (o.request || !o.run?.id) return;
     clearTimeout(o.timer);
     const scope = o.scope;
@@ -710,13 +705,13 @@ export function createRunInspector(options: Options) {
     const valid = () => current === o && o.request === controller;
     let switched = false, catchUp = false;
     try {
-      const overview = !advance && (scope.section === "files" || scope.stream?.full || scope.stream?.more === true
+      const overview = !jumpFile && !advance && (scope.section === "files" || scope.stream?.full || scope.stream?.more === true
         && (scope.mode === "chronological" || !canFollow(scope)));
       const previous = scope.stream, previousCursor = previous?.cursor;
       if (scope.section === "files") scope.refreshTimeline = true;
       else if (!overview) scope.refreshTimeline = false;
-      let cursor = (overview ? undefined : previousCursor) || undefined;
-      const log = scope.job ? previous?.file : undefined;
+      let cursor = overview || jumpFile ? undefined : previousCursor || undefined;
+      const log = scope.job ? jumpFile ?? previous?.file : undefined;
       const signal = advance ? AbortSignal.any([controller.signal, AbortSignal.timeout(eventScanMs)]) : controller.signal;
       if (advance) {
         setScanning(o, true);
@@ -726,7 +721,7 @@ export function createRunInspector(options: Options) {
       const seen = new Set([cursor]);
       for (let windows = 1; ; windows++) {
         const url = path(o.run.id, "inspect", { job: scope.job, log, cursor,
-          overview: overview ? 1 : undefined, tail: !overview && !cursor && scope.mode === "latest" ? 1 : undefined });
+          overview: overview ? 1 : undefined, tail: !overview && !cursor && (jumpFile || scope.mode === "latest") ? 1 : undefined });
         let next: PiRunInspection;
         try {
           next = await (await request(url, signal)).json() as PiRunInspection;
@@ -760,21 +755,39 @@ export function createRunInspector(options: Options) {
         text(scope.logMessage, scanMessage ?? moreEvents);
         return;
       }
+      if (jumpFile && scope.section !== "timeline") return;
+      if (jumpFile && !snapshot.page) throw new Error("No activity log available.");
       o.active = snapshot.status === "running";
       const ms = snapshot.durationMs ?? o.run.durationMs;
       status(snapshot.runId + " · " + snapshot.status.replaceAll("_", " "),
         ms === undefined ? "" : " · " + Math.floor(ms / 60_000) + "m " + Math.floor(ms / 1000) % 60 + "s");
-      const follow = !advance && canFollow(scope);
+      const follow = !advance && (!!jumpFile || canFollow(scope));
       const place = advance ? "preserve" : scope.topOnDraw && scope.section === "timeline" && view.scrollTop === 0 ? "top" : "follow";
-      keepPlace(() => draw(o, scope, snapshot, overview, advance, scanMessage), place);
+      keepPlace(() => {
+        if (jumpFile) {
+          // A failed Jump leaves the old window (including open payloads) in place and retryable.
+          const key = streamKey(jumpFile, "latest");
+          scope.streams.get(key)?.node.remove();
+          scope.streams.delete(key);
+          scope.mode = "latest";
+          scope.followPaused = false;
+          view.focus({ preventScroll: true });
+        }
+        draw(o, scope, snapshot, overview, advance, scanMessage);
+        if (jumpFile) view.scrollTop = view.scrollHeight;
+      }, jumpFile ? "preserve" : place);
       scope.topOnDraw = false;
-      switched = follow && !scope.stream?.full && selectNewest(o);
+      switched = follow && !jumpFile && !scope.stream?.full && selectNewest(o);
       // A cached tail can have a backlog, even after settlement. Advance only while making progress.
       catchUp = follow && scope.mode === "latest" && scope.stream?.more === true && snapshot.page?.more === true
         && (scope.stream !== previous || snapshot.page.cursor !== previousCursor);
     } catch (error) {
       if (!valid()) return;
       const failure = error as Error & { status?: number };
+      if (jumpFile) {
+        if (scope.section === "timeline") text(scope.logMessage, `Could not load latest activity. Use Jump to latest to retry. ${failure.message}`);
+        return;
+      }
       const unavailable = failure.status === 404 || failure.status === 400;
       o.active = o.active && !unavailable;
       const detail = (scope.loaded ? "Could not refresh run " : "Could not open run ") + o.run.id + ": " + failure.message;
@@ -896,13 +909,17 @@ export function createRunInspector(options: Options) {
   new ResizeObserver(() => syncJump(true)).observe(pane);
   jump.addEventListener("click", () => {
     const o = current;
-    if (o) o.scope.followPaused = false;
-    if (o?.scope.stream?.full) chooseMode(o, "latest", nextChild(o.scope));
-    else if (o && selectNewest(o)) {
+    if (!o) return;
+    const stream = o.scope.stream;
+    const file = nextChild(o.scope) ?? (stream?.more || stream?.full ? stream.file : undefined);
+    if (file) {
       stopRequest(o);
-      void poll(o);
-    } else if (o?.scope.stream?.more) chooseMode(o, "latest");
-    else { view.scrollTop = view.scrollHeight; syncJump(); }
+      void poll(o, false, file);
+    } else {
+      o.scope.followPaused = false;
+      view.scrollTop = view.scrollHeight;
+      syncJump();
+    }
   });
   $("pi-run-close").addEventListener("click", options.onClose);
   document.addEventListener("keydown", event => { if (event.key === "Escape" && current) options.onClose(); });

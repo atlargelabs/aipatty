@@ -4,12 +4,11 @@ import { readdir, type FileHandle } from "node:fs/promises";
 import { HttpError } from "./http.ts";
 import { absent, childDirectory, clip, object, openRunLog, parse, readAt, readRunArchive } from "./pi-run-view.ts";
 import { eventText, repeatedEventTypes } from "./pi-trace.ts";
-import type { PiDelegateRecord, PiEventPage, PiRecordedEvent, PiRecordedSpan, PiRunInspection } from "./protocol.ts";
+import { piChildLog, piChildLogs, type PiDelegateRecord, type PiEventPage, type PiRecordedEvent, type PiRecordedSpan, type PiRunInspection } from "./protocol.ts";
 
 const parentFiles = ["events.jsonl", "prompt.md", "instructions.md", "result.json", "stderr.log"];
 const delegateFiles = ["prompt.md", "job.json", "pr-body.md"];
 const jobId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const childLog = /^child-\d{1,16}\.log$/;
 const diagnosticFile = /^(?:setup-\d{1,8}|verify-\d{1,16}-\d{1,8})\.log$/;
 const windowBytes = 256 * 1024;
 const maxRows = 60;
@@ -42,7 +41,7 @@ function cursorAt(scope: string, version: string, position: number, scan = posit
 }
 
 function artifactAllowed(name: string, job?: string) {
-  return job ? delegateFiles.includes(name) || childLog.test(name) || diagnosticFile.test(name) : parentFiles.includes(name);
+  return job ? delegateFiles.includes(name) || piChildLog.test(name) || diagnosticFile.test(name) : parentFiles.includes(name);
 }
 
 function byteOffset(text: string) {
@@ -59,7 +58,7 @@ function parameters(action: InspectionAction, params: URLSearchParams) {
   const job = params.get("job") ?? undefined;
   if (job !== undefined && !jobId.test(job)) throw new HttpError(400, "Invalid delegate ID");
   const log = params.get("log") ?? undefined;
-  if (log !== undefined && (!job || !childLog.test(log))) throw new HttpError(400, "Invalid child log");
+  if (log !== undefined && (!job || !piChildLog.test(log))) throw new HttpError(400, "Invalid child log");
   const name = params.get("file") ?? undefined;
   if (action !== "inspect" && (!name || !artifactAllowed(name, job))) throw new HttpError(400, "Unknown run artifact");
   const cursor = params.get("cursor"), tail = params.get("tail"), overview = params.get("overview");
@@ -256,8 +255,7 @@ export function runInspector(dataDir: string, repo: string, activeSince: (id: st
     if (query.job && !dir) throw new HttpError(404, "Delegate directory not recorded or removed from this run");
     if (action === "inspect") {
       const files = await listFiles(dir, query.job);
-      const logs = files.filter(file => file.present && childLog.test(file.name)).map(file => file.name)
-        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const logs = piChildLogs(files);
       const log = query.job ? query.log ?? logs.at(-1) : "events.jsonl";
       const page = dir && log && !query.overview ? await eventPage(dir, log, `${runId}/${query.job ?? ""}/${log}`, query) : undefined;
       const delegates = await listDelegates(delegatesDir);
