@@ -426,8 +426,8 @@ function renderMatches() {
       ? ` Current ${rule.paused ? "paused" : "active"} rule: ${outcome(rule)}. Saving and enabling replaces it.` : "");
   $("match-summary").textContent = token
     ? (target ? "" : `${unassignedMatches} other matching Unassigned transactions are eligible for Apply this to all existing transactions. `)
-      + `${eligible} eligible for individual selection (${automatic} already Automatic). ${editContext.protected} operator-approved matches are protected.`
-      + (eligible ? " Only listed rows can be selected individually." : "")
+      + `${eligible} eligible past matches (${automatic} already Automatic); ${matches.length} can be selected individually. `
+      + `${editContext.protected} operator-approved matches are protected.`
     : "Run Preview matches to see eligible past transactions.";
   $("match-details").hidden = !eligible;
   $("match-details").open = regex && !!eligible;

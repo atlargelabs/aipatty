@@ -3067,6 +3067,18 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   assert.deepEqual(browser.errors, []);
 });
 
+function accountsEditorControls({ evaluate }: Awaited<ReturnType<typeof openBrowser>>) {
+  const wait = (source: string) => until(() => evaluate<boolean>(source));
+  const tap = (selector: string) => evaluate(click(selector));
+  const hasText = (id: string, text: string) => wait(`document.getElementById(${JSON.stringify(id)}).textContent.includes(${JSON.stringify(text)})`);
+  const set = (id: string, value: string) => evaluate(`{
+    const input = document.getElementById(${JSON.stringify(id)});
+    input.value = ${JSON.stringify(value)};
+    for (const kind of ['input', 'change']) input.dispatchEvent(new Event(kind, { bubbles: true }));
+  }`);
+  return { evaluate, wait, tap, hasText, set };
+}
+
 test("Accounts regex editor validates and previews explicitly, then edits a paused rule without changing its example", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(fauxConfig(await fixture(t)));
   const api = await startApi(host, health, 0);
@@ -3083,15 +3095,7 @@ test("Accounts regex editor validates and previews explicitly, then edits a paus
   await post("import/commit", { ...input, token });
   const browser = await openBrowser(t);
   await browser.viewport(375, 780);
-  const { evaluate } = browser;
-  const wait = (source: string) => until(() => evaluate<boolean>(source));
-  const tap = (selector: string) => evaluate(click(selector));
-  const hasText = (id: string, text: string) => wait(`document.getElementById(${JSON.stringify(id)}).textContent.includes(${JSON.stringify(text)})`);
-  const set = (id: string, value: string) => evaluate(`{
-    const input = document.getElementById(${JSON.stringify(id)});
-    input.value = ${JSON.stringify(value)};
-    for (const kind of ['input', 'change']) input.dispatchEvent(new Event(kind, { bubbles: true }));
-  }`);
+  const { evaluate, wait, tap, hasText, set } = accountsEditorControls(browser);
   await browser.navigate(base + "#ledger");
   await wait("document.querySelectorAll('.ledger-card').length === 2");
   await tap(".ledger-card:first-child button");
@@ -3175,15 +3179,7 @@ test("Accounts review applies all exact or regex Unassigned matches beyond the f
   }
   const browser = await openBrowser(t);
   await browser.viewport(375, 780);
-  const { evaluate } = browser;
-  const wait = (source: string) => until(() => evaluate<boolean>(source));
-  const tap = (selector: string) => evaluate(click(selector));
-  const hasText = (id: string, text: string) => wait(`document.getElementById(${JSON.stringify(id)}).textContent.includes(${JSON.stringify(text)})`);
-  const set = (id: string, value: string) => evaluate(`{
-    const input = document.getElementById(${JSON.stringify(id)});
-    input.value = ${JSON.stringify(value)};
-    for (const kind of ['input', 'change']) input.dispatchEvent(new Event(kind, { bubbles: true }));
-  }`);
+  const { evaluate, wait, tap, hasText, set } = accountsEditorControls(browser);
   const rows = async (account: string) => {
     const query = "ledger?account=" + encodeURIComponent(account);
     const page = await request(query);
@@ -3220,6 +3216,7 @@ test("Accounts review applies all exact or regex Unassigned matches beyond the f
       await tap("#match-heading");
     }
     await hasText("match-summary", "44 other matching Unassigned transactions");
+    await hasText("match-summary", "25 can be selected individually");
     assert.equal(await evaluate("document.querySelectorAll('#match-rows input').length"), 25);
     await tap("#match-rows input");
     await tap("#apply-existing-label");
