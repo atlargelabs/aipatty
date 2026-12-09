@@ -45,8 +45,8 @@ rows on each table page. If the first table opens with a brought-forward balance
 reconciled opening summary. If the last table ends in a carried balance instead of an explicit closing balance, it needs
 a reconciled closing summary. A reconciled summary must include both payment totals. Dates must print a year when
 starting a group (`d MMM yy` assumes 2000–2099, or use `d MMM yyyy`).
-Unclear denomination, conflicting printed account identifiers or footer text that could be part of the table rules out
-local extraction. A reconciled local result must pass the normal CSV validator and transaction limit; if not, the import
+Unclear denomination, conflicting printed account identifiers, extra detached table cells, or footer text that could be
+part of the table rules out local extraction. A reconciled local result must pass the normal CSV validator and transaction limit; if not, the import
 stops. No rows from an uncertain local parse are used.
 
 For unrecognized or unreconciled tables, the disclosed model gets one standalone request for that PDF: only the

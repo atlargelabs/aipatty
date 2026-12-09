@@ -73,8 +73,8 @@ const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +pa
 const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
 const summaryLine = /^(Opening Balance|Closing Balance|Payments In|Payments Out):? +£?([-\d,.]+)$/iu;
 const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
-const identifier = /^(Sort *code|(?:Account|Acct|A\/C) +(?:number|no)|Contact +tel|Text +phone|IBAN|BIC)\b\.? *:? *(.*)$/iu;
-const accountCue = /^(?:Account|Acct|A\/C) *(?:number\b|no\b|#|\d)/iu;
+const identifier = /^(?:Your +)?(Sort *code|(?:Account|Acct|A\/C) +(?:number|no)|Contact +tel|Text +phone|IBAN|BIC)\b\.? *:? *(.*)$/iu;
+const accountCue = /\b(?:Account|Acct|A\/C) *(?:number\b|no\b|[:#]|\d)/iu;
 const identifierValues: Readonly<Record<string, RegExp>> = {
   sortcode: /^\d{2}(?:[- ]?\d{2}){2}$/u,
   accountnumber: /^(?:\d{8}|\d{4} +\d{4})$/u,
@@ -97,7 +97,10 @@ function currencyCue(text: string) {
   const field = amountLabel.exec(text);
   return !!field && /^(?: *[:=])|\b(?:in|as)\b/iu.test(text.slice(field.index + field[0].length));
 }
-const sterlingNote = /^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)$/iu;
+const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
+const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)${sterling}$`, "iu");
+const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
+const titleQualifier = /\b(?:account|statement)(?: +(?:details|summary))? *([\[(])([^\])]*)([\])]|$)/giu;
 const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
 const titleCurrencyCode = /\b([A-Z]{3}) +(?:(?:current|savings) +)?account(?: +details)?$/giu;
 const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
@@ -110,7 +113,8 @@ const hasForeignCode = (text: string, pattern: RegExp) =>
 const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
   !pageCue.test(text) && !identifier.test(text) && !accountCue.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
   !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
-  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, titleCurrencyCode);
+  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, titleCurrencyCode) &&
+  [...text.matchAll(titleQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string]; identifiers: Map<string, string> };
 function matchIdentifier(summary: Summary, label: string, value: string) {
@@ -288,16 +292,15 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
       if (!opened || row.out && row.incoming) return;
       const [first, second] = row.parts;
       const startsTransaction = first && near(first.start, columns.type);
-      // Don't absorb extra date, money or denomination fields into the narrative. Check detached
-      // cells, not the first description cell: a merchant name itself can look like a code.
-      if (row.parts.slice(startsTransaction ? 2 : 1).some(({ text }) => printedDate.test(text) || money(text) ||
-          currencyCue(text) || namedCurrency.test(text) || hasForeignCode(text, /\b[A-Z]{3}\b/giu))) return;
+      // A large gap inside the narrative could be an extra unrecognized field. Do not guess
+      // what it means or clip it; let the fallback interpret the whole page instead.
+      if (row.parts.length > (startsTransaction ? 2 : 1)) return;
       if (startsTransaction) {
         if (!second || !near(second.start, columns.details) || first.text.length > 8 ||
             !finish() || !day && !row.day) return;
         if (row.day && day && row.day < day) return;
         day = row.day ?? day;
-        tx = { type: first.text, details: [line.slice(second.start, row.parts.at(-1)!.end)],
+        tx = { type: first.text, details: [second.text],
           out: row.out, incoming: row.incoming, balance: row.balance };
       } else {
         if (!tx || row.day || first && !near(first.start, columns.details) ||

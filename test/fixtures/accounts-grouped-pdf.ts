@@ -25,7 +25,8 @@ const pounds = (minor: number) => (minor / 100).toLocaleString("en-GB", { minimu
 export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "amountless type" | "orphan" |
   "preamble orphan" | "preamble orphan from previous page" | "info row" | "info continuation" | "no heading" |
   "currency code" | "currency name" | "amount currency" | "amount label" | "plural currency" | "detached currency" |
-  "detached currency name" | "detached currency label" | "currency beside identifier" | "info currency" | "account number" |
+  "detached currency name" | "detached currency label" | "detached currency amount" | "currency beside identifier" |
+  "unrecognized denomination" | "info currency" | "account number" |
   "date" | "summary" | "page number" | "slash page label" | "split page label" | "truncated footer" | "truncated carry" |
   "missing start" | "csv details";
 
@@ -45,11 +46,11 @@ export function groupedPdf(damage?: Damage) {
       page === 2 && damage === "no heading" ? "Receipts" : "Paid in"), balance, "Balance");
     const preamble = [
       damage === "currency name" ? "Synthetic Aster US Dollar Account" :
-        `Synthetic Aster Current Account (${damage === "currency code" ? "hkd" : "GBP"})`,
+        `Synthetic Aster Current Account (${damage === "currency code" ? "hkd" : damage === "unrecognized denomination" ? "RMB" : "GBP"})`,
       ...(!truncated ? [page < 2 ? `Page ${page === 0 && damage === "split page label" ? 2 : page + 1} of 5    Statement date: 11 Feb 2027` :
         `Page ${damage === "slash page label" ? 2 : page + 1}/${damage === "page number" ? 6 : 5}`] : []),
       ...(page === 0 ? ["IBAN: GB00 ZZZZ 0000 0000 0000 17"] : page === 1 ?
-        [`Account No. ${damage === "account number" ? "00000024" : "0000 0017"}`] : []),
+        [`Your Account No. ${damage === "account number" ? "00000024" : "0000 0017"}`] : []),
       ...(page === 0 && !truncated ? [damage === "amount label" ? "Transaction amounts: usd" :
         damage === "amount currency" ? "All amounts are in usd" : damage === "plural currency" ? "All amounts are in Danish kroner" :
           "ALL AMOUNTS ARE IN GBP", "25 Jan to 11 Feb 2027",
@@ -88,6 +89,7 @@ export function groupedPdf(damage?: Damage) {
         if (index === 1 && damage === "detached currency") body = body.padEnd(out - 15) + "USD";
         if (index === 1 && damage === "detached currency name") body = body.padEnd(out - 26) + "Danish kroner";
         if (index === 1 && damage === "detached currency label") body = body.padEnd(out - 26) + "Currency USD";
+        if (index === 1 && damage === "detached currency amount") body = body.padEnd(out - 23) + "USD5.25";
         lines.push(amounts(body, debit, credit,
           index === 18 && damage === "checkpoint" ? pounds(running - 1) : check, index === 83 && damage === "amount column" ? 4 : shift));
         for (const detail of wrapped) lines.push(left("", "", detail));
