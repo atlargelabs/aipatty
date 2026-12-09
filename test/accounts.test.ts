@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
-import { maxBatchCsvBytes, maxBatchFiles, maxCsvBytes, maxImportRows, parseCsv } from "../src/apps/accounts/csv.ts";
+import { maxBatchCsvBytes, maxCsvBytes, maxImportRows, parseCsv } from "../src/apps/accounts/csv.ts";
 import { maxLedger, taxonomy, type Fields } from "../src/apps/accounts/model.ts";
 import { blocks, totals, trend } from "../src/apps/accounts/report.ts";
 import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
@@ -146,7 +146,6 @@ test("Accounts batch rejects any invalid file, stable-ID conflict or capacity ov
   assert.deepEqual(store.accounts(), []);
   const corrected = { ...args, files: [one, other] };
   assert.ok(store.previewBatchImport(corrected).token);
-  assert.throws(() => store.previewBatchImport({ ...args, files: Array(maxBatchFiles + 1).fill(one) }), /Supply 1 to/);
   const unicode = "é".repeat(maxBatchCsvBytes / 4);
   assert.throws(() => store.previewBatchImport({ ...args, files: [unicode, unicode, one] }), /combined|per batch/);
   assert.match(store.previewBatchImport({ ...args, files: [one, "x".repeat(maxCsvBytes + 1)] }).files[1].errors[0], /at most.*KiB/);
@@ -323,6 +322,37 @@ test("Accounts reports use statement dates and integer currency totals; kinds an
     { period: "day", from: "2026-01-03", to: "2026-01-06", category: "Kids", subcategory: "Clothing" });
   assert.deepEqual(daily.series[0].values, [0, 821, -202, 0]);
   assert.equal(trend(rows, { period: "day", from: "2024-01-01" }).limited, true);
+});
+
+test("Accounts accepts a 12-file batch and rejects a 13th file", { timeout: 20_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, { ok: true, commit: "test", startedAt: "now", version: "0" }, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const origin = `http://127.0.0.1:${api.port}`;
+  const base = origin + "/apps/accounts/";
+  const getJson = async (path: string) => (await fetch(base + "api/" + path)).json();
+  const post = (path: string, body: unknown) => fetch(base + "api/import/batch/" + path,
+    { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const csv = (i: number) => header + `2026-04-03,Example purchase ${i},Card,-1.00,fixture-${i}\n`;
+  const batch = { account: "Example batch", currency: "GBP", files: Array.from({ length: 12 }, (_, i) => csv(i)) };
+
+  assert.match(await (await fetch(base)).text(), /Select up to 12 CSVs or searchable PDFs/);
+  assert.equal((await getJson("setup")).maxBatchFiles, 12);
+  const preview = await post("preview", batch);
+  assert.equal(preview.status, 200);
+  const { token, files } = await preview.json();
+  assert.ok(token);
+  assert.equal(files.length, 12);
+  const overflow = { ...batch, token, files: [...batch.files, csv(12)] };
+  for (const path of ["preview", "commit"]) {
+    const rejected = await post(path, overflow);
+    assert.equal(rejected.status, 400);
+    assert.match((await rejected.json()).error, /Supply 1 to 12 files/);
+  }
+  assert.deepEqual((await getJson("ledger")).rows, []);
+  const commit = await post("commit", { ...batch, token });
+  assert.equal(commit.status, 200);
+  assert.deepEqual(await commit.json(), { added: 12, skipped: 0, repeated: false });
 });
 
 test("Accounts uses private host routes and attaches only bounded, read-only summaries to a connected branch", { timeout: 20_000 }, async t => {

@@ -125,6 +125,7 @@ const confirm = $("commit-import"), acceptOverlap = $("accept-overlap"), acceptP
 const pdfConsent = $("pdf-consent"), previewButton = $("preview-import");
 const isPdf = file => file.type === "application/pdf" || /\.pdf$/iu.test(file.name);
 const fileLabel = (file, index) => `File ${index + 1}: ${file.name}`;
+const pdfResponseGraceMs = 5_000; // Let an Accounts deadline response reach the browser.
 
 function resetImportPreview() {
   previewWork?.abort();
@@ -154,7 +155,7 @@ async function loadPdfModel() {
     $("pdf-consent-label").hidden = false;
     setStatus("pdf-model-status", "");
   } catch (error) {
-    if (sequence === modelSequence) setStatus("pdf-model-status", `${selected}. ${error.message}`, true);
+    if (sequence === modelSequence) setStatus("pdf-model-status", `${selected}. Could not load consent details. ${error.message}`, true);
   }
 }
 function chooseImportCurrency() {
@@ -236,7 +237,7 @@ $("import-form").addEventListener("submit", async event => {
   const selection = { account: importAccount.value, currency: importCurrency.value };
   const csvTexts = [], extracted = [];
   const encoder = new TextEncoder(), decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0, current = "", extracting = false;
+  let bytes = 0, current = "", extracting = false, validatingBatch = false;
   function keepCsv(index, csv) {
     bytes += encoder.encode(csv).byteLength;
     if (bytes > setup.maxBatchCsvBytes) throw new Error(`The batch exceeds ${setup.maxBatchCsvBytes / 1024 / 1024} MiB of combined CSV text. Choose fewer files.`);
@@ -269,18 +270,22 @@ $("import-form").addEventListener("submit", async event => {
       current = fileLabel(file, index);
       extracting = true;
       setStatus("import-status", `${current} — Extracting PDF transactions for review…`);
-      const { csv, rows } = await request("import/pdf", { branch, currency: selection.currency }, {
+      const result = await request("import/pdf", { branch, currency: selection.currency }, {
         method: "POST", body: file, headers: {
           "Content-Type": "application/pdf", [accepted.consentHeader]: accepted.consent,
           [accepted.accountHeader]: encodeURIComponent(selection.account),
         },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(accepted.timeoutMs + 5_000)]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(accepted.timeoutMs + pdfResponseGraceMs)]),
       });
       if (signal.aborted) return;
-      keepCsv(index, csv);
-      extracted[index] = rows;
+      if (typeof result?.csv !== "string" || !Array.isArray(result.rows)) {
+        throw new Error("The browser received an unexpected PDF response from Accounts. Try again or use a CSV.");
+      }
+      keepCsv(index, result.csv);
+      extracted[index] = result.rows;
     }
     current = "";
+    validatingBatch = true;
     setStatus("import-status", "Validating the batch…");
     const data = await api("import/batch/preview", null, "POST", { ...selection, files: csvTexts }, signal);
     if (signal.aborted) return;
@@ -288,8 +293,9 @@ $("import-form").addEventListener("submit", async event => {
     setStatus("import-status", "");
   } catch (error) {
     if (signal.aborted) return;
-    const message = current && extracting && error instanceof TypeError ? "Could not complete the PDF request. Try again or use a CSV." : error.message;
-    setStatus("import-status", current ? `${current} — ${message} No files were imported.` : message, true);
+    const stage = current || (validatingBatch ? "Batch preview" : "");
+    setStatus("import-status", stage ? `${stage} — ${error.message} No files were imported.` : error.message, true);
+    if (validatingBatch) $("import-preview").hidden = true;
     if (current && extracting) void loadPdfModel(); // A retry must disclose the current model again.
   } finally {
     if (!signal.aborted) {

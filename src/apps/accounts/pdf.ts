@@ -1,4 +1,4 @@
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { execFile } from "node:child_process";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError, requireMethod, sendJson } from "../../http.ts";
@@ -17,16 +17,23 @@ const advisoryMaxTokens = 16_384;
 const bodyTimeoutMs = 45_000;
 const bodyIdleMs = 10_000;
 const parserTimeoutMs = 5_000;
-const timeoutMs = 90_000;
+const disclosureTimeoutMs = 5_000;
+const timeoutMs = 300_000;
 const consentHeader = "x-accounts-pdf-consent";
 const accountHeader = "x-accounts-pdf-account";
 const openAiBase = "https://api.openai.com/v1";
 const useCsv = "Use the bank’s CSV export instead.";
-const unreadable = () => new HttpError(422, `Could not read this PDF. Choose a complete, searchable PDF that does not require a password. ${useCsv}`);
-const incomplete = () => new HttpError(422, `The model did not return a complete, valid statement. Check for unclear dates, currencies or amounts. ${useCsv}`);
-const timeout = () => new HttpError(504, `PDF extraction timed out. Try again or use a CSV.`);
+const conversion = "Local PDF-to-text conversion";
+const disclosure = "PDF model disclosure";
+const lookup = "PDF model lookup";
+const waiting = "Waiting for PDF model response";
+const validation = "PDF result validation";
+const unreadable = () => new HttpError(422, `${conversion} — could not read this PDF. Choose a complete PDF that opens without a password and permits text extraction. ${useCsv}`);
+const invalid = () => new HttpError(422, `${validation} — the model returned invalid transaction data. Check the dates, currency and amounts. ${useCsv}`);
+const incomplete = () => new HttpError(422, `${validation} — the model did not return a complete set of transactions. ${useCsv}`);
+const tooLarge = (limit: string) => new HttpError(422, `${validation} — the model result exceeded ${limit}. Try a shorter statement. ${useCsv}`);
 
-async function untilAbort<T>(signal: AbortSignal, run: () => Promise<T>, failure = timeout) {
+async function untilAbort<T>(signal: AbortSignal, run: () => Promise<T>, failure: () => HttpError) {
   if (signal.aborted) throw failure();
   let abort!: () => void;
   const stopped = new Promise<never>((_, reject) => {
@@ -37,13 +44,14 @@ async function untilAbort<T>(signal: AbortSignal, run: () => Promise<T>, failure
   finally { signal.removeEventListener("abort", abort); }
 }
 
-async function readPdf(req: IncomingMessage, signal: AbortSignal) {
-  const oversized = () => new HttpError(413, `Choose a PDF up to ${maxPdfBytes / 1024 / 1024} MiB. ${useCsv}`);
+async function readPdf(req: IncomingMessage, signal: AbortSignal, after: typeof AbortSignal.timeout) {
+  const oversized = () => new HttpError(413, `PDF upload — choose a PDF up to ${maxPdfBytes / 1024 / 1024} MiB. ${useCsv}`);
   if (Number(req.headers["content-length"]) > maxPdfBytes) throw oversized();
   const chunks: Buffer[] = [];
   let size = 0;
   const idle = new AbortController();
-  const upload = AbortSignal.any([signal, idle.signal, AbortSignal.timeout(bodyTimeoutMs)]);
+  const total = after(bodyTimeoutMs);
+  const upload = AbortSignal.any([signal, total, idle.signal]);
   const timer = setTimeout(() => idle.abort(), bodyIdleMs).unref();
   try {
     await untilAbort(upload, async () => {
@@ -54,43 +62,48 @@ async function readPdf(req: IncomingMessage, signal: AbortSignal) {
         if (size > maxPdfBytes) throw oversized();
         chunks.push(chunk);
       }
-    }, () => new HttpError(408, "PDF upload timed out. Try a faster connection, a smaller statement or a CSV."));
+    }, () => new HttpError(408, `PDF upload — ${total.aborted
+      ? `the upload took more than ${bodyTimeoutMs / 1_000} seconds`
+      : `no data arrived for ${bodyIdleMs / 1_000} seconds`}. Try a faster connection or a smaller statement. ${useCsv}`));
   } catch (error) {
     if (error instanceof HttpError) throw error;
-    throw new HttpError(400, "Could not receive the PDF. Try again or use a CSV.");
+    throw new HttpError(400, `PDF upload — could not receive the file. Try again or use a CSV.`);
   } finally { clearTimeout(timer); }
-  const pdf = Buffer.concat(chunks, size);
-  if (!/^%PDF-[12]\.\d[\r\n]/u.test(pdf.subarray(0, 9).toString("latin1"))) throw unreadable();
-  return pdf;
+  return Buffer.concat(chunks, size);
 }
 
-async function searchableText(pdf: Buffer, signal: AbortSignal) {
-  const oversized = () => new HttpError(413, `PDFs must have at most ${maxPages} pages and ${maxTextBytes / 1024} KiB of extracted text. ${useCsv}`);
-  const text = await new Promise<string>((resolve, reject) => {
+async function searchableText(pdf: Buffer, signal: AbortSignal, after: typeof AbortSignal.timeout) {
+  if (!/^%PDF-[12]\.\d[\r\n]/u.test(pdf.subarray(0, 9).toString("latin1"))) {
+    throw new HttpError(422, `${conversion} — this file does not have a supported PDF header. ${useCsv}`);
+  }
+  const parse = AbortSignal.any([signal, after(parserTimeoutMs)]);
+  const stdout = await untilAbort(parse, () => new Promise<Buffer>((resolve, reject) => {
     // Read one extra page as a limit sentinel. Poppler emits a form feed for each page, even blank ones.
     const child = execFile("pdftotext", ["-layout", "-enc", "UTF-8", "-l", String(maxPages + 1), "-", "-"], {
-      env: { PATH: process.env.PATH, LANG: "C" }, encoding: "buffer", signal,
-      timeout: parserTimeoutMs, killSignal: "SIGKILL", maxBuffer: maxTextBytes,
+      env: { PATH: process.env.PATH, LANG: "C" }, encoding: "buffer", signal: parse,
+      killSignal: "SIGKILL", maxBuffer: maxTextBytes,
     }, (error, stdout, stderr) => {
       // Poppler sometimes recovers from a parse error and emits partial text with a successful exit code.
-      if (error?.code === "ENOENT") reject(new HttpError(503, `PDF import needs Poppler (pdftotext) on the server’s PATH. Install it or use a CSV.`));
-      else if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") reject(oversized());
-      else if (signal.aborted || error?.killed) reject(timeout());
+      if (error?.code === "ENOENT") reject(new HttpError(503, `${conversion} — Poppler (pdftotext) is missing from the server’s PATH. Install it or use a CSV.`));
+      else if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        reject(new HttpError(413, `${conversion} — Poppler exceeded its ${maxTextBytes / 1024} KiB output limit. Try a shorter PDF. ${useCsv}`));
+      } else if (error?.code === 3) reject(new HttpError(422, `${conversion} — this PDF does not permit text extraction. ${useCsv}`));
       else if (error || stderr.length) reject(unreadable());
-      else {
-        try { resolve(new TextDecoder("utf-8", { fatal: true }).decode(stdout)); }
-        catch { reject(unreadable()); }
-      }
+      else resolve(stdout);
     });
     // A bad PDF or missing helper can close stdin before the write completes. The callback owns the outcome.
     child.stdin!.on("error", () => {});
     child.stdin!.end(pdf);
-  });
+  }), () => new HttpError(504, `${conversion} — Poppler did not finish within ${parserTimeoutMs / 1_000} seconds. Try a shorter PDF. ${useCsv}`));
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(stdout); }
+  catch { throw unreadable(); }
+  if (text.includes("\uFFFD")) throw unreadable();
   const pages = text.split("\f");
   if (pages.pop() !== "" || !pages.length) throw unreadable();
-  if (pages.length > maxPages) throw oversized();
-  if (pages.some(page => !page.trim()) || text.includes("\uFFFD")) {
-    throw new HttpError(422, `A PDF page has no readable text. Scans and image-only pages are not supported. ${useCsv}`);
+  if (pages.length > maxPages) throw new HttpError(413, `${conversion} — choose a PDF with at most ${maxPages} pages. ${useCsv}`);
+  if (pages.some(page => !page.trim())) {
+    throw new HttpError(422, `${conversion} — a PDF page has no readable text. Scans and image-only pages are not supported. ${useCsv}`);
   }
   return text;
 }
@@ -104,28 +117,34 @@ A balance column is optional and may be blank. Never infer an amount from a bala
 Return exactly {"status":"incomplete"} instead of partial rows if any transaction cannot be read confidently, any layout, date, currency or direction is unclear, any transaction is missing an amount or moves zero money, there are no transactions, there are more than ${maxRows} rows, or you cannot fit all rows in the response.`;
 }
 
-function canonicalCsv(output: string, code: Currency) {
-  try {
-    const result = JSON.parse(output);
-    if (!result || result.status !== "complete" || result.currency !== code || Object.keys(result).length !== 3 ||
-        !Array.isArray(result.rows) || !result.rows.length || result.rows.length > maxRows) throw incomplete();
-    const lines = ["date,payment_type,details,amount_in,amount_out"];
-    for (const row of result.rows) {
-      if (!Array.isArray(row) || row.length !== 5 || !row.every(value => typeof value === "string") || !validDay(row[0]) ||
-          !row.slice(3).every(value => /^\d+(?:\.\d+)?$/u.test(value))) throw incomplete();
-      lines.push(row.map(value => '"' + value.replaceAll('"', '""') + '"').join(","));
-    }
-    const csv = lines.join("\n");
-    const { rows, invalid } = parseCsv(csv, code);
-    if (invalid || rows.length !== result.rows.length) throw incomplete();
-    return { csv, rows };
-  } catch {
-    // JSON/parser exception messages may contain statement or provider text.
-    throw incomplete();
+function validateReply(reply: AssistantMessage, code: Currency) {
+  if (reply.stopReason === "length") throw new HttpError(422, `${validation} — the model stopped at its output limit. Try a shorter statement. ${useCsv}`);
+  if (reply.stopReason !== "stop" || reply.content.some(part => part.type !== "text" && part.type !== "thinking")) throw invalid();
+  const output = reply.content.map(part => part.type === "text" ? part.text : "").join("");
+  if (Buffer.byteLength(output) > maxOutputBytes) throw tooLarge(`${maxOutputBytes / 1024} KiB of output text`);
+  // JSON/parser exception messages may contain statement or provider text.
+  let result;
+  try { result = JSON.parse(output); }
+  catch { throw invalid(); }
+  if (result?.status === "incomplete") throw incomplete();
+  if (result?.status !== "complete" || result.currency !== code || Object.keys(result).length !== 3 ||
+      !Array.isArray(result.rows) || !result.rows.length) throw invalid();
+  if (result.rows.length > maxRows) throw tooLarge(`${maxRows} transactions`);
+  const lines = ["date,payment_type,details,amount_in,amount_out"];
+  for (const row of result.rows) {
+    if (!Array.isArray(row) || row.length !== 5 || !row.every(value => typeof value === "string") || !validDay(row[0]) ||
+        !row.slice(3).every(value => /^\d+(?:\.\d+)?$/u.test(value))) throw invalid();
+    lines.push(row.map(value => '"' + value.replaceAll('"', '""') + '"').join(","));
   }
+  const csv = lines.join("\n");
+  let parsed;
+  try { parsed = parseCsv(csv, code); }
+  catch { throw invalid(); }
+  if (parsed.invalid || parsed.rows.length !== result.rows.length) throw invalid();
+  return { csv, rows: parsed.rows };
 }
 
-async function boundedFetch(model: Model<Api>, signal: AbortSignal, input: Parameters<typeof fetch>[0], init?: RequestInit) {
+async function boundedFetch(model: Model<Api>, signal: AbortSignal, wireLimit: () => never, input: Parameters<typeof fetch>[0], init?: RequestInit) {
   signal.throwIfAborted();
   // The adapter's effective URL can differ from the catalog (for example, an auth override).
   if (model.provider !== "openai" || String(input) !== openAiBase + "/responses" || init?.method !== "POST" ||
@@ -138,55 +157,67 @@ async function boundedFetch(model: Model<Api>, signal: AbortSignal, input: Param
   const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, stream) {
       bytes += chunk.byteLength;
-      if (bytes > maxWireBytes) throw new Error("PDF model response too large");
+      if (bytes > maxWireBytes) wireLimit();
       stream.enqueue(chunk);
     },
   }));
   return new Response(body, response);
 }
 
-async function extract(chat: AppChat, model: Model<Api>, text: string, code: Currency, signal: AbortSignal) {
+async function modelReply(chat: AppChat, model: Model<Api>, text: string, code: Currency, signal: AbortSignal) {
   // Catalog tuning can override arbitrary response payload keys and auth headers. This is a standalone extraction.
   const { samplingParams: _sampling, samplingParamsByThinkingLevel: _effort, headers: _headers, ...requestModel } = model;
+  let wireExceeded = false;
+  const wireLimit = () => {
+    wireExceeded = true;
+    throw new Error("PDF model response too large");
+  };
   const collect = async () => {
     signal.throwIfAborted();
     const stream = chat.stream(requestModel, {
       systemPrompt: instructions(code), messages: [{ role: "user", content: text, timestamp: Date.now() }],
     }, {
+      // The shared signal, started at receipt, expires before this SDK timeout can expire.
       signal, timeoutMs, cacheRetention: "none", disableContinuation: true, maxRetries: 0,
-      maxTokens: Math.min(advisoryMaxTokens, model.maxTokens), fetch: (input, init) => boundedFetch(model, signal, input, init),
+      maxTokens: Math.min(advisoryMaxTokens, model.maxTokens), fetch: (input, init) => boundedFetch(model, signal, wireLimit, input, init),
     });
     let bytes = 0;
     for await (const event of stream) {
       if (event.type === "text_delta" || event.type === "thinking_delta") bytes += Buffer.byteLength(event.delta);
-      if (bytes > maxOutputBytes || event.type === "toolcall_start") return null;
+      if (bytes > maxOutputBytes) return { error: tooLarge(`${maxOutputBytes / 1024} KiB of output text`) };
+      if (event.type === "toolcall_start") return { error: invalid() };
     }
-    return stream.result();
+    return { reply: await stream.result() };
   };
-  const reply = await untilAbort(signal, () => collect().catch(() => undefined));
-  if (signal.aborted) throw timeout();
-  if (reply === undefined || reply?.stopReason === "error") {
-    throw new HttpError(502, `PDF extraction could not use the selected model. Check its sign-in or availability, or use a CSV.`);
+  const result = await collect().catch(() => undefined);
+  // The SDK can turn a fetch/stream failure into a generic error event; only classify what we observed here.
+  if (wireExceeded) throw tooLarge(`the ${maxWireBytes / 1024 / 1024} MiB response stream limit`);
+  if (result?.error) throw result.error;
+  if (!result?.reply || result.reply.stopReason === "error" || result.reply.stopReason === "aborted") {
+    throw new HttpError(502, `${waiting} — the selected model request failed. Check sign-in, provider availability or the connection. ${useCsv}`);
   }
-  if (reply?.stopReason !== "stop" || reply.content.some(part => part.type !== "text" && part.type !== "thinking")) throw incomplete();
-  const output = reply.content.map(part => part.type === "text" ? part.text : "").join("");
-  if (Buffer.byteLength(output) > maxOutputBytes) throw incomplete();
-  return canonicalCsv(output, code);
+  return result.reply;
 }
 
 /** No ledger, uploads store or conversation writes. Keep only one PDF job in flight on this host. */
-export function pdfImport(chat: AppChat, checkAccount: (name: string, currency: string | null) => { selectedCurrency: Currency }) {
+export function pdfImport(
+  chat: AppChat, checkAccount: (name: string, currency: string | null) => { selectedCurrency: Currency },
+  after = AbortSignal.timeout, // Tests can fire timers once a fixture reaches the stage being tested.
+) {
   let busy = false;
-  async function selected(branch: string | null) {
-    const model = await chat.model(branch);
-    if (!model) throw new HttpError(503, `No available PDF model for this page. Set a chat model in the connected branch or open Accounts directly to use the root model. ${useCsv}`);
+  async function selected(branch: string | null, stage: typeof disclosure | typeof lookup) {
+    const fail = (detail: string) => new HttpError(503, `${stage} — ${detail}`);
+    let model;
+    try { model = await chat.model(branch); }
+    catch { throw fail(`could not check the selected model. Check its availability and try again. ${useCsv}`); }
+    if (!model) throw fail(`no available PDF model for this page. Set a chat model in the connected branch or open Accounts directly to use the root model. ${useCsv}`);
     const { provider, id: modelId } = model;
     if (provider !== "faux" && (provider !== "openai" || model.api !== "openai-responses" || model.baseUrl !== openAiBase)) {
-      throw new HttpError(503, `The selected model does not use the supported OpenAI PDF extraction endpoint. Choose an OpenAI model or use a CSV.`);
+      throw fail(`the selected model does not use the supported OpenAI PDF extraction endpoint. Choose an OpenAI model or use a CSV.`);
     }
     // The SDK trims this value and can log bodies in debug mode, with no per-call logger option.
     if (provider === "openai" && process.env.OPENAI_LOG?.trim() === "debug") {
-      throw new HttpError(503, "Turn off OpenAI SDK debug logging (OPENAI_LOG=off) before using PDF import, or use a CSV.");
+      throw fail("turn off OpenAI SDK debug logging (OPENAI_LOG=off) before using PDF import, or use a CSV.");
     }
     const consent = encodeURIComponent(JSON.stringify([provider, modelId]));
     return { model, provider, modelId, consent };
@@ -195,14 +226,16 @@ export function pdfImport(chat: AppChat, checkAccount: (name: string, currency: 
     requireMethod(req, res, "GET", "POST");
     const branch = params.get("branch");
     if (req.method === "GET") {
-      const { provider, modelId, consent } = await untilAbort(AbortSignal.timeout(parserTimeoutMs), () => selected(branch));
+      const { provider, modelId, consent } = await untilAbort(after(disclosureTimeoutMs), () => selected(branch, disclosure),
+        () => new HttpError(504, `${disclosure} — checking the selected model took more than ${disclosureTimeoutMs / 1_000} seconds. Try again or use a CSV.`));
       sendJson(res, 200, { provider, modelId, consent, consentHeader, accountHeader, maxPdfBytes, timeoutMs });
       return;
     }
+    const deadlineAt = performance.now() + timeoutMs;
     const accepted = req.headersDistinct[consentHeader];
     if (accepted?.length !== 1 || !accepted[0]) throw new HttpError(403, "Accept the disclosed PDF model before sending statement text.");
     if (req.headersDistinct["content-type"]?.length !== 1 || req.headers["content-type"] !== "application/pdf" || req.headers["content-encoding"] !== undefined) {
-      throw new HttpError(415, "Expected an unencoded PDF file (application/pdf).");
+      throw new HttpError(415, "PDF upload — expected an unencoded PDF file (application/pdf).");
     }
     const names = req.headersDistinct[accountHeader];
     if (names?.length !== 1) throw new HttpError(400, "Choose an Accounts account for this PDF.");
@@ -215,16 +248,26 @@ export function pdfImport(chat: AppChat, checkAccount: (name: string, currency: 
     const controller = new AbortController();
     const cancel = () => controller.abort();
     res.once("close", cancel);
-    const timer = setTimeout(cancel, timeoutMs).unref();
     try {
-      const { signal } = controller;
-      const text = await searchableText(await readPdf(req, signal), signal);
-      const { model, consent } = await untilAbort(signal, () => selected(branch));
-      if (accepted[0] !== consent) throw new HttpError(409, "The selected PDF model changed. Accept the newly disclosed model and try again.");
-      sendJson(res, 200, await extract(chat, model, text, code, signal));
+      const signal = AbortSignal.any([controller.signal, after(Math.max(0, Math.ceil(deadlineAt - performance.now())))]);
+      async function phase<T>(stage: string, run: () => Promise<T>) {
+        const expired = () => new HttpError(504, `${stage} — the ${timeoutMs / 60_000}-minute per-PDF deadline expired. Try again or use a CSV.`);
+        const check = () => {
+          if (signal.aborted || performance.now() >= deadlineAt) throw expired();
+        };
+        check();
+        try { return await untilAbort(signal, run, expired); }
+        finally { check(); }
+      }
+      const pdf = await phase("PDF upload", () => readPdf(req, signal, after));
+      const text = await phase(conversion, () => searchableText(pdf, signal, after));
+      const { model, consent } = await phase(lookup, () => selected(branch, lookup));
+      if (accepted[0] !== consent) throw new HttpError(409, `${lookup} — the selected PDF model changed. Accept the newly disclosed model and try again.`);
+      const reply = await phase(waiting, () => modelReply(chat, model, text, code, signal));
+      const result = await phase(validation, async () => validateReply(reply, code));
+      sendJson(res, 200, result);
     } finally {
       cancel();
-      clearTimeout(timer);
       res.off("close", cancel);
       busy = false;
     }
