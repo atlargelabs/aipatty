@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import type { Config } from "./config.ts";
 import { stageDelegates } from "./pi-delegates.ts";
 import { instructions, maxSummary, taskPrompt, type PromptInput } from "./pi-prompt.ts";
-import { addUsage, githubLink, readReport, RunTrace, usageKey, type JobUsage, type Review } from "./pi-trace.ts";
+import { addUsage, githubLink, readReport, repeatedEventTypes, RunTrace, usageKey, type JobUsage, type Review } from "./pi-trace.ts";
 import { readPiRunSnapshot, runLogParts } from "./pi-run-view.ts";
 import { runInspector } from "./pi-run-inspect.ts";
 import { runStatuses, type PiRunSnapshot, type RunStatus } from "./protocol.ts";
@@ -245,7 +245,7 @@ function lineSplitter(onLine: (line: string, whole: boolean) => void) {
 }
 
 /** Events that only repeat what others carry: streaming deltas, and the copies of whole turns and conversations. */
-const repeats = ["message_update", "tool_execution_update", "turn_end", "agent_end"].map(type => Buffer.from(`{"type":"${type}"`));
+const repeats = repeatedEventTypes.map(type => Buffer.from(`{"type":"${type}"`));
 const eventPrefixBytes = Math.max(...repeats.map(prefix => prefix.length));
 
 /** Keep the recorded bytes even when trace analysis cannot fit a whole event in memory. */

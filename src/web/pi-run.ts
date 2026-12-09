@@ -427,11 +427,11 @@ export function createRunInspector(options: Options) {
     hide(jump, hidden);
   }
 
-  function keepPlace(change: () => void, goToTop = false) {
-    const follow = current && canFollow(current.scope);
+  function keepPlace(change: () => void, place: "follow" | "preserve" | "top" = "follow") {
+    const follow = place === "follow" && current && canFollow(current.scope);
     // Let scroll anchoring keep a reader's position through insertions above the viewport. Don't replace old rows.
     change();
-    if (goToTop) view.scrollTop = 0;
+    if (place === "top") view.scrollTop = 0;
     else if (follow) view.scrollTop = view.scrollHeight;
     syncJump();
   }
@@ -743,12 +743,13 @@ export function createRunInspector(options: Options) {
       const ms = snapshot.durationMs ?? o.run.durationMs;
       status(snapshot.runId + " · " + snapshot.status.replaceAll("_", " "),
         ms === undefined ? "" : " · " + Math.floor(ms / 60_000) + "m " + Math.floor(ms / 1000) % 60 + "s");
-      const follow = canFollow(scope);
-      keepPlace(() => draw(o, scope, snapshot, overview, scanMessage), scope.topOnDraw === true && scope.section === "timeline" && view.scrollTop === 0);
+      const follow = !advance && canFollow(scope);
+      const place = advance ? "preserve" : scope.topOnDraw && scope.section === "timeline" && view.scrollTop === 0 ? "top" : "follow";
+      keepPlace(() => draw(o, scope, snapshot, overview, scanMessage), place);
       scope.topOnDraw = false;
       switched = follow && selectNewest(o);
       // A cached tail can have a backlog, even after settlement. Advance only while making progress.
-      catchUp = !scanMessage && follow && scope.mode === "latest" && snapshot.page?.more === true
+      catchUp = follow && scope.mode === "latest" && snapshot.page?.more === true
         && (scope.stream !== previous || snapshot.page.cursor !== previousCursor);
     } catch (error) {
       if (!valid()) return;

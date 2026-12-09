@@ -3,7 +3,7 @@ import type { Stats } from "node:fs";
 import { readdir, type FileHandle } from "node:fs/promises";
 import { HttpError } from "./http.ts";
 import { absent, childDirectory, clip, object, openRunLog, parse, readAt, readRunArchive } from "./pi-run-view.ts";
-import { eventText } from "./pi-trace.ts";
+import { eventText, repeatedEventTypes } from "./pi-trace.ts";
 import type { PiDelegateRecord, PiEventPage, PiRecordedEvent, PiRecordedSpan, PiRunInspection } from "./protocol.ts";
 
 const parentFiles = ["events.jsonl", "prompt.md", "instructions.md", "result.json", "stderr.log"];
@@ -15,6 +15,7 @@ const windowBytes = 256 * 1024;
 const maxRows = 60;
 const previewBytes = 32 * 1024;
 const jobBytes = 256 * 1024;
+const repeatedEventPrefix = new RegExp(`^\\s*\\{\\s*"type"\\s*:\\s*"(?:${repeatedEventTypes.join("|")})"\\s*,`);
 const fileVersion = (stat: Stats) => [stat.dev, stat.ino, Math.floor(stat.birthtimeMs)].map(n => n.toString(16)).join("-");
 const versionPattern = /^[a-f0-9-]{1,112}$/;
 // Event spans and .log previews must survive appends. Other artifacts can be rewritten in place.
@@ -151,10 +152,13 @@ function projection(bytes: Buffer, span: PiRecordedSpan): PiRecordedEvent | unde
 
 // Pi emits these three header fields before the arguments/result. Only use identity when we see that
 // exact JSON prefix; other large records still get a byte-exact link, not a guessed type or association.
-function largeProjection(bytes: Buffer, span: PiRecordedSpan): PiRecordedEvent {
+function largeProjection(bytes: Buffer, span: PiRecordedSpan): PiRecordedEvent | undefined {
+  const prefix = bytes.toString("utf8");
+  // Delegates may record full streaming updates. Leave them in the raw log, just like small updates.
+  if (repeatedEventPrefix.test(prefix)) return undefined;
   const string = '"(?:[^"\\\\\x00-\x1f]|\\\\.)*"';
   const header = new RegExp(`^\\s*\\{\\s*"type"\\s*:\\s*"tool_execution_(start|end)"\\s*,\\s*"toolCallId"\\s*:\\s*(${string})\\s*,\\s*"toolName"\\s*:\\s*(${string})\\s*,`);
-  const match = header.exec(bytes.toString("utf8", 0, Math.min(bytes.length, 4096)));
+  const match = header.exec(prefix);
   if (match) {
     try {
       const id = JSON.parse(match[2]) as string;

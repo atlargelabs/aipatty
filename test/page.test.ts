@@ -1848,7 +1848,11 @@ test("one historical page seek crosses ignored delegate events within a visible 
   await mkdir(job, { recursive: true });
   const rows = (label: string) => jsonLines(...Array.from({ length: 60 }, (_, i) => proseEvent(`${label} ${i + 1}`)));
   const ignored = jsonLine({ type: "tool_execution_update", partialResult: "x".repeat(1024) }).repeat(256);
-  await writeFile(join(job, "child-1.log"), rows("First visible page") + ignored.repeat(4) + rows("Next visible page")
+  const oversized = jsonLines(
+    { type: "tool_execution_update", partialResult: "x".repeat(400_000) },
+    { type: "message_update", message: "y".repeat(330_000) },
+  );
+  await writeFile(join(job, "child-1.log"), rows("First visible page") + ignored.repeat(4) + oversized + rows("Next visible page")
     + ignored.repeat(30) + jsonLine(proseEvent("Final visible record")));
   await writeFile(join(job, viewChild), jsonLine(proseEvent("Newest continuation")));
 
@@ -1873,13 +1877,17 @@ test("one historical page seek crosses ignored delegate events within a visible 
   }`);
   await shows("First visible page 60");
   const advance = `${scope} .run-timeline > button:last-child`;
-  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = 100`);
-  await click(advance);
+  const oldBottom = await browser.evaluate(`{
+    const view = document.querySelector('#pi-run-view');
+    view.focus({ preventScroll: true }); view.scrollTop = view.scrollHeight; view.scrollTop;
+  }`);
+  // Simulate a browser that doesn't focus buttons on pointer activation.
+  await browser.evaluate(`document.querySelector('${advance}').click()`);
   await shows("Next visible page 60");
   assert.ok(cursors.length > 3, "one seek advanced through multiple empty windows");
-  assert.equal(await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop`), 100);
-  assert.equal(await browser.evaluate(`document.activeElement.matches('${advance}')`), true);
-  assert.doesNotMatch(await visible(), /Final visible record/);
+  assert.equal(await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop`), oldBottom);
+  assert.equal(await browser.evaluate(`document.activeElement.id`), "pi-run-view");
+  assert.doesNotMatch(await visible(), /Large recorded event|Final visible record/);
 
   const beforeBudget = cursors.length;
   await click(advance);
