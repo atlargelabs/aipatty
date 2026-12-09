@@ -96,7 +96,7 @@ export const page = `<!doctype html>
       <section id="import-preview" class="panel" aria-labelledby="preview-heading" hidden>
         <h3 id="preview-heading">Import preview</h3>
         <p id="preview-summary"></p>
-        <p id="preview-errors" class="notice error" hidden>Nothing will be imported. Fix the files or pick a corrected subset and preview again.</p>
+        <p id="preview-errors" class="notice error" hidden>Batch preview validation failed. No files were imported. Fix the files or pick a corrected subset and preview again.</p>
         <p id="preview-overlaps" class="notice warning" hidden>Possible overlaps match the day, bank details and amount of a ledger row or a row in an earlier selected file, without a stable bank ID on both sides. Identical purchases can be legitimate. If any are not new, use a CSV without the already covered rows or pick a corrected subset.</p>
         <div id="preview-rows"></div>
         <section id="pdf-review" aria-labelledby="pdf-review-heading" hidden>

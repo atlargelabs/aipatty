@@ -43,9 +43,29 @@ export async function request(path, query, options) {
     if (Array.isArray(value)) for (const item of value.length ? value : [""]) search.append(name, item);
     else if (value !== "" && value != null) search.append(name, value);
   }
-  const response = await fetch("/apps/accounts/api/" + path + (search.size ? "?" + search : ""), options);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error ?? "Accounts request failed (" + response.status + ").");
+  // A write may have committed even if the browser didn't receive its reply.
+  const recovery = options.method === "GET" || path === "import/pdf" || path.endsWith("/preview")
+    ? "Check the connection and try again."
+    : "Check the connection, then refresh to see whether your changes were saved.";
+  let response;
+  try { response = await fetch("/apps/accounts/api/" + path + (search.size ? "?" + search : ""), options); }
+  catch {
+    if (options.signal?.reason?.name === "TimeoutError") {
+      throw new Error(`The browser timed out without an HTTP response. ${recovery}`);
+    }
+    options.signal?.throwIfAborted(); // The import form separately ignores a cancelled selection.
+    throw new Error(`The browser received no HTTP response. ${recovery}`);
+  }
+  let data;
+  try { data = await response.json(); }
+  catch {
+    if (options.signal?.reason?.name === "TimeoutError") {
+      throw new Error(`The browser timed out reading the response (HTTP ${response.status}). ${recovery}`);
+    }
+    options.signal?.throwIfAborted();
+    throw new Error(`The browser could not read an Accounts response (HTTP ${response.status}). ${recovery}`);
+  }
+  if (!response.ok) throw new Error(typeof data?.error === "string" ? data.error : `Accounts request failed (HTTP ${response.status}).`);
   return data;
 }
 

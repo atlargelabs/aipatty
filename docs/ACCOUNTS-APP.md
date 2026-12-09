@@ -50,14 +50,23 @@ ambiguous, incomplete or invalid model results. A valid-looking result can still
 Don't confirm if anything differs. Use a CSV export if a PDF cannot be read correctly. PDF results have no stable
 bank transaction IDs; the usual batch retry and overlap rules still apply, but model results may vary across attempts.
 
-Limits: one PDF at a time, 5 MiB per file, 24 pages, 96 KiB of extracted text, 160 KiB of model output text and 400
-candidate transactions, with a 90-second request deadline including up to 45 seconds to upload (10 seconds idle)
-and 5 seconds to parse locally. With ChatGPT sign-in, Pi omits the advisory output-token setting from the request.
-Accounts enforces only local limits (including a 12 MiB response stream cap), not a quota on provider token usage.
-Accounts doesn't import a truncated result. PDF needs readable text on every page: no OCR, empty/image-only pages,
-password prompts or mixed currencies. Import files only from sources you trust: Poppler has time and output limits,
-not a hard RAM cap.
-CSV is still available if Poppler or the model is unavailable.
+Limits: one PDF at a time, 5 MiB per file, 24 pages, 96 KiB of extracted text, 160 KiB of model output and 400
+candidate transactions. Each PDF has its own **five-minute server deadline**, from upload through result validation,
+not five minutes for the whole batch. Upload is still limited to 45 seconds total or 10 seconds without receiving data.
+Local Poppler conversion has a five-second cap. The model disclosure before consent has a separate five-second lookup
+cap; the model recheck after upload shares that PDF's five-minute deadline. There are no automatic retries.
+
+Accounts reports whether it failed during upload, local conversion, disclosure or model lookup, the model request,
+result validation, or the final batch preview. Provider diagnostics are not shown. The browser waits five extra seconds
+per PDF to let the server's deadline response arrive. A browser timeout, lost connection or proxy error can occur before
+the browser receives that response; in that case the browser cannot tell which server stage was active. Selecting different
+files, an account or a currency cancels stale preview work without reporting a timeout. A failed preview imports nothing.
+
+With ChatGPT sign-in, Pi omits the advisory output-token setting from the request. Accounts enforces only local limits
+(including a 12 MiB response stream cap), not a quota on provider token usage. Accounts doesn't import a truncated result.
+PDF needs readable text on every page: no OCR, empty/image-only pages, password prompts or mixed currencies. Import files
+only from sources you trust: Poppler has time and output limits, not a hard RAM cap. CSV is still available if Poppler
+or the model is unavailable.
 
 ### CSV format
 

@@ -3,20 +3,56 @@ import { contentText, createModels, fauxAssistantMessage, fauxProvider, getCurre
 import { getBuiltinModelDataGeneratedAt } from "@earendil-works/pi-ai/providers/all";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
+import type { AppChat } from "../src/apps/app.ts";
+import { accountsApp } from "../src/apps/accounts/index.ts";
+import { pdfImport } from "../src/apps/accounts/pdf.ts";
 import { openHost } from "../src/host.ts";
 import { complete, hasPoppler, signedPdf, signedRows, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
-import { fauxConfig, fixture, realConfig } from "./helpers.ts";
+import { fauxConfig, fixture, realConfig, until } from "./helpers.ts";
 
-async function open(t: TestContext) {
+function controlledDeadlines() {
+  let next: { match: (ms: number) => boolean; resolve: (controller: AbortController) => void } | undefined;
+  return {
+    capture(match: (ms: number) => boolean) {
+      assert.equal(next, undefined, "consume the previous timer first");
+      const { promise, resolve } = Promise.withResolvers<AbortController>();
+      next = { match, resolve };
+      return promise;
+    },
+    after(ms: number) {
+      if (!next?.match(ms)) return AbortSignal.timeout(ms);
+      const controller = new AbortController();
+      next.resolve(controller);
+      next = undefined;
+      return controller.signal;
+    },
+  };
+}
+
+async function open(t: TestContext, deadlines?: ReturnType<typeof controlledDeadlines>, wrapModel?: (model: AppChat["model"]) => AppChat["model"]) {
   const dir = await fixture(t);
   const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-accounts" }] });
   const models = createModels();
   models.setProvider(faux.provider);
-  const host = await openHost(fauxConfig(dir), { models });
+  const host = await openHost(fauxConfig(dir), {
+    models, ...(deadlines && { apps: [{
+      ...accountsApp,
+      open(context) {
+        const app = accountsApp.open(context);
+        const chat = { ...context.chat, model: wrapModel?.(context.chat.model) ?? context.chat.model };
+        // Use a known GBP test account for deadline control; other routes still use the real fixture store.
+        const pdf = pdfImport(chat, () => ({ selectedCurrency: "GBP" }), deadlines.after);
+        return { ...app, handle: (req, res, path) => path === "/api/import/pdf"
+          ? pdf(req, res, new URL(req.url!, "http://localhost").searchParams)
+          : app.handle(req, res, path) };
+      },
+    }] }),
+  });
   const api = await startApi(host, { ok: true, commit: "test", startedAt: "now", version: "0" }, 0);
   t.after(async () => { await api.close(); await host.close(); });
   const origin = `http://127.0.0.1:${api.port}`;
@@ -25,16 +61,16 @@ async function open(t: TestContext) {
     const response = await fetch(base + "import/pdf" + (branch ? `?branch=${branch}` : ""));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
-    return await response.json() as { provider: string; modelId: string; consent: string; consentHeader: string; accountHeader: string; maxPdfBytes: number };
+    return await response.json() as { provider: string; modelId: string; consent: string; consentHeader: string; accountHeader: string; maxPdfBytes: number; timeoutMs: number };
   }
-  const extract = (pdf: Buffer, options: { consent?: string; branch?: number; currency?: string; account?: string; origin?: string } = {}) => {
-    const { consent, branch, currency = "GBP", account = "Example checking", origin: source = origin } = options;
+  const extract = (pdf: Buffer, options: { consent?: string; branch?: number; currency?: string; account?: string; origin?: string; signal?: AbortSignal } = {}) => {
+    const { consent, branch, currency = "GBP", account = "Example checking", origin: source = origin, signal } = options;
     return fetch(base + `import/pdf?currency=${currency}` + (branch ? `&branch=${branch}` : ""), {
       method: "POST", headers: {
         "Content-Type": "application/pdf", Origin: source, "X-Accounts-PDF-Account": encodeURIComponent(account),
         ...(consent ? { "X-Accounts-PDF-Consent": consent } : {}),
       },
-      body: new Uint8Array(pdf),
+      body: new Uint8Array(pdf), signal,
     });
   };
   const post = (path: string, body: unknown) => fetch(base + `import/${path}`, {
@@ -64,6 +100,7 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
   const root = await disclose();
   const branchModel = await disclose(branch);
   assert.deepEqual([root.provider, root.modelId, branchModel.provider, branchModel.modelId], ["faux", "faux-1", "faux", "faux-accounts"]);
+  assert.equal(root.timeoutMs, 300_000, "the disclosed budget is per PDF");
   const pdf = splitPdf();
   const consent = branchModel.consent;
   await responseStatus(await extract(pdf, { consent, branch, origin: "https://example.invalid" }), 403);
@@ -92,7 +129,8 @@ test("Accounts PDF consent pins the model; real local layouts become ordinary CS
   assert.match(pages[0], /Example Store, "main" {2,}23\.45 *\n +Branch <b>fixture<\/b>/);
   assert.match(pages[1], /Example last page row/);
   assert.doesNotMatch(text, /%PDF-|Example PDF branch/);
-  assert.deepEqual([options?.cacheRetention, options?.disableContinuation, options?.sessionId, options?.maxRetries], ["none", true, undefined, 0]);
+  assert.deepEqual([options?.timeoutMs, options?.cacheRetention, options?.disableContinuation, options?.sessionId, options?.maxRetries],
+    [300_000, "none", true, undefined, 0]);
   assert.deepEqual((await target.entries({}, 30, undefined, ctx)).items, before, "nothing is added to chat");
   assert.equal(extracted.rows.length, splitRows.length);
   assert.match(extracted.csv, /"Example Store, ""main""\nBranch <b>fixture<\/b>"/);
@@ -149,10 +187,12 @@ test("Accounts PDF binds the outbound OpenAI URL and model even with catalog ove
   const url = origin + "/apps/accounts/api/import/pdf";
   const actual = globalThis.fetch;
   const calls: { url: string; init?: RequestInit }[] = [];
+  let oversized = false;
   t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     if (String(input).startsWith(origin + "/")) return actual(input, init);
     calls.push({ url: String(input), init });
-    return Response.json({ error: { message: "Private diagnostic marker" } }, { status: 400 });
+    if (oversized) return new Response(new Uint8Array(12 * 1024 * 1024 + 1), { headers: { "Content-Type": "text/event-stream" } });
+    return Response.json({ error: { message: "Private diagnostic marker: SDK timeout" } }, { status: 400 });
   });
   const oldLog = process.env.OPENAI_LOG;
   t.after(() => { if (oldLog === undefined) delete process.env.OPENAI_LOG; else process.env.OPENAI_LOG = oldLog; });
@@ -173,20 +213,23 @@ test("Accounts PDF binds the outbound OpenAI URL and model even with catalog ove
   const payload = JSON.parse(String(init?.body));
   assert.deepEqual([payload.model, payload.tools, payload.store, payload.prompt_cache_key], [model.id, undefined, false, undefined]);
   assert.match(String(init?.body), /Example last page row/);
-  assert.doesNotMatch(String(init?.body), /%PDF-|Tab-only example/);
+  assert.doesNotMatch(String(init?.body), /%PDF-|Tab-only example|timeout/i);
+  oversized = true;
+  await responseStatus(await send(), 422, /PDF result validation .*12 MiB response stream/);
+  assert.equal(calls.length, 2, "each attempt makes at most one provider request");
   await host.setModel({ provider: "openai", modelId: external.id });
   await responseStatus(await fetch(url), 503, /supported OpenAI PDF extraction endpoint/);
   await responseStatus(await send(), 503, /supported OpenAI PDF extraction endpoint/);
-  assert.equal(calls.length, 1, "an unauthorized endpoint receives neither text nor the dummy token");
+  assert.equal(calls.length, 2, "an unauthorized endpoint receives neither text nor the dummy token");
 });
 
 test("Accounts rejects bad, scanned and over-limit PDFs without a model call", integration, async t => {
   const { base, faux, disclose, extract, ledger } = await open(t);
   const { consent, consentHeader, accountHeader, maxPdfBytes } = await disclose();
   const send = (pdf: Buffer) => extract(pdf, { consent });
-  await responseStatus(await send(Buffer.alloc(0)), 422, /Could not read this PDF/);
-  await responseStatus(await send(Buffer.from("Private diagnostic marker, not a PDF")), 422, /Could not read this PDF/);
-  await responseStatus(await send(Buffer.from("%PDF-1.4\nPrivate diagnostic marker")), 422, /Could not read this PDF/);
+  await responseStatus(await send(Buffer.alloc(0)), 422, /Local PDF-to-text conversion .*supported PDF header/);
+  await responseStatus(await send(Buffer.from("Private diagnostic marker, not a PDF")), 422, /supported PDF header/);
+  await responseStatus(await send(Buffer.from("%PDF-1.4\nPrivate diagnostic marker")), 422, /Local PDF-to-text conversion .*could not read this PDF.*without a password/);
   const imageOnly = "q 100 0 0 100 20 20 cm BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 00> EI Q";
   await responseStatus(await send(syntheticPdf([imageOnly])), 422, /no readable text/);
   await responseStatus(await send(syntheticPdf([textPage("Searchable cover"), imageOnly])), 422, /no readable text/);
@@ -205,23 +248,33 @@ test("Accounts rejects bad, scanned and over-limit PDFs without a model call", i
   assert.deepEqual(await ledger(), []);
 });
 
-test("A stalled PDF upload gets a timeout, and missing Poppler does not disable CSV", { timeout: 20_000 }, async t => {
-  const { dir, base, faux, disclose, extract, post } = await open(t);
+test("Accounts distinguishes idle and total PDF upload timeouts; missing Poppler does not disable CSV", { timeout: 25_000 }, async t => {
+  const deadlines = controlledDeadlines();
+  const { dir, base, faux, disclose, extract, post, ledger } = await open(t, deadlines);
   const { consent, consentHeader, accountHeader } = await disclose();
-  const stalled = await new Promise<number | undefined>((resolve, reject) => {
+  const stall = () => new Promise<Response>((resolve, reject) => {
     const req = request(base + "import/pdf?currency=GBP", {
       method: "POST", headers: { [consentHeader]: consent, [accountHeader]: "Example", "Content-Type": "application/pdf" },
-      signal: AbortSignal.timeout(15_000),
-    }, res => { res.resume(); resolve(res.statusCode); });
+      signal: AbortSignal.timeout(20_000),
+    }, res => {
+      const chunks: Buffer[] = [];
+      res.on("data", chunk => chunks.push(chunk)).on("error", reject).on("end", () => {
+        resolve(new Response(Buffer.concat(chunks), { status: res.statusCode }));
+      });
+    });
     t.after(() => { req.destroy(); });
     req.on("error", reject).write("%PDF-1.4\n");
     // Leave the synthetic upload unfinished; the host should reply before closing the connection.
   });
-  assert.equal(stalled, 408);
+  await responseStatus(await stall(), 408, /PDF upload .*no data arrived for 10 seconds/);
+  const total = deadlines.capture(ms => ms === 45_000);
+  const held = stall();
+  (await Promise.race([total, held.then(res => assert.fail(`Upload ended early (${res.status})`))])).abort();
+  await responseStatus(await held, 408, /PDF upload .*upload took more than 45 seconds/);
   const path = process.env.PATH;
   try {
     process.env.PATH = dir;
-    await responseStatus(await extract(splitPdf(), { consent }), 503, /needs Poppler/);
+    await responseStatus(await extract(splitPdf(), { consent }), 503, /Local PDF-to-text conversion .*Poppler \(pdftotext\) is missing/);
     const preview = await responseStatus(await post("preview", { account: "Example", currency: "GBP", csv: "date,details,amount\n2026-01-01,Example CSV,1.02" }), 200);
     assert.equal(preview.additions, 1);
   } finally {
@@ -229,6 +282,110 @@ test("A stalled PDF upload gets a timeout, and missing Poppler does not disable 
     else process.env.PATH = path;
   }
   assert.equal(faux.state.callCount, 0);
+  assert.deepEqual(await ledger(), []);
+});
+
+const perPdfTimer = (ms: number) => ms > 299_000 && ms <= 300_000;
+
+test("Accounts identifies the Poppler guard versus the shared deadline during local conversion", { timeout: 25_000 }, async t => {
+  const deadlines = controlledDeadlines();
+  const { dir, faux, disclose, extract, ledger } = await open(t, deadlines);
+  const { consent } = await disclose();
+  const pdf = splitPdf();
+  const marker = join(dir, "parser-pid");
+  await writeFile(join(dir, "pdftotext"), `#!/bin/sh\necho 'Private diagnostic marker' >&2\necho "$$" > ${JSON.stringify(marker)}\nexec /bin/sleep 60\n`, { mode: 0o700 });
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = dir;
+    // Test timers are fired only once the synthetic process has actually been reached.
+    for (const [match, message] of [
+      [perPdfTimer, /Local PDF-to-text conversion .*the 5-minute per-PDF deadline expired/],
+      [(ms: number) => ms === 5_000, /Local PDF-to-text conversion .*Poppler did not finish within 5 seconds/],
+    ] as const) {
+      const deadline = deadlines.capture(match);
+      const held = extract(pdf, { consent });
+      const pid = await until(async () => {
+        try { return Number(await readFile(marker, "utf-8")); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0; throw error; }
+      }, value => value > 1);
+      (await deadline).abort();
+      await responseStatus(await held, 504, message);
+      await until(() => {
+        try { process.kill(pid, 0); return false; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
+      });
+      await unlink(marker);
+    }
+  } finally {
+    if (path === undefined) delete process.env.PATH;
+    else process.env.PATH = path;
+  }
+  assert.equal(faux.state.callCount, 0);
+  assert.deepEqual(await ledger(), []);
+});
+
+test("Accounts bounds disclosure, attributes the POST deadline to lookup or model response, and cancels on disconnect", integration, async t => {
+  const deadlines = controlledDeadlines();
+  let onLookup: (() => Promise<void>) | undefined;
+  const { base, faux, disclose, extract, ledger } = await open(t, deadlines, model => async branch => {
+    await onLookup?.();
+    return model(branch);
+  });
+  const { consent } = await disclose();
+  onLookup = async () => { throw new Error("Private diagnostic marker"); };
+  await responseStatus(await fetch(base + "import/pdf"), 503, /PDF model disclosure .*could not check the selected model/);
+  const run = (signal?: AbortSignal) => extract(splitPdf(), { consent, signal });
+  await responseStatus(await run(), 503, /PDF model lookup .*could not check the selected model/);
+
+  for (const method of ["GET", "POST"] as const) {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    onLookup = () => { started.resolve(); return release.promise; };
+    const timer = deadlines.capture(method === "GET" ? ms => ms === 5_000 : perPdfTimer);
+    const held = method === "GET" ? fetch(base + "import/pdf") : run();
+    try {
+      await Promise.race([started.promise, held.then(res => assert.fail(`Model lookup ended early (${res.status})`))]);
+      (await timer).abort();
+      await responseStatus(await held, 504, method === "GET"
+        ? /PDF model disclosure .*took more than 5 seconds/
+        : /PDF model lookup .*the 5-minute per-PDF deadline expired/);
+    } finally { release.resolve(); }
+  }
+  assert.equal(faux.state.callCount, 0, "an expired lookup must not later start extraction");
+
+  onLookup = undefined;
+  for (const stop of ["deadline", "disconnect"]) {
+    const started = Promise.withResolvers<AbortSignal>();
+    const release = Promise.withResolvers<void>();
+    faux.setResponses([async (_, options) => {
+      started.resolve(options!.signal!);
+      await release.promise;
+      return fauxAssistantMessage(complete("GBP", splitRows));
+    }]);
+    const timer = deadlines.capture(perPdfTimer);
+    const client = new AbortController();
+    const held = run(client.signal);
+    try {
+      const modelSignal = await Promise.race([started.promise, held.then(res => assert.fail(`Model response ended early (${res.status})`))]);
+      await responseStatus(await run(), 429, /already being processed/);
+      assert.equal(modelSignal.aborted, false);
+      const deadline = await timer;
+      if (stop === "deadline") {
+        deadline.abort();
+        await responseStatus(await held, 504, /Waiting for PDF model response .*the 5-minute per-PDF deadline expired/);
+      } else {
+        client.abort();
+        await assert.rejects(held, { name: "AbortError" });
+        await until(() => modelSignal.aborted);
+        assert.equal(deadline.signal.aborted, false, "disconnect cancels without waiting for the server deadline");
+      }
+      assert.equal(modelSignal.aborted, true, `${stop} cancels the provider wait`);
+    } finally { release.resolve(); }
+    faux.setResponses([fauxAssistantMessage(complete("GBP", splitRows))]);
+    await responseStatus(await run(), 200);
+  }
+  assert.equal(faux.state.callCount, 4, "no retries or model switches, and timeout or disconnect frees the slot");
+  assert.deepEqual(await ledger(), [], "neither timeouts nor a successful preview write to the ledger");
 });
 
 test("Accounts PDF has one in-flight request, fails closed on model errors or invalid rows, and leaves CSV available", integration, async t => {
@@ -251,19 +408,21 @@ test("Accounts PDF has one in-flight request, fails closed on model errors or in
     const preview = await responseStatus(await post("preview", { account: "Example", currency: "GBP", csv: "date,details,amount\n2026-01-01,Example CSV,-1" }), 200);
     assert.equal(preview.additions, 1);
   } finally { release.resolve(); }
-  await responseStatus(await held, 502, /selected model/);
+  await responseStatus(await held, 502, /Waiting for PDF model response .*selected model request failed/);
   const invalid = [
-    fauxAssistantMessage(good, { stopReason: "length" }),
-    fauxAssistantMessage('{"status":"incomplete"}'),
-    fauxAssistantMessage('not JSON: Private diagnostic marker'),
-    fauxAssistantMessage(complete("USD", splitRows)),
-    fauxAssistantMessage(complete("GBP", Array(401).fill(splitRows[0]))),
-    fauxAssistantMessage(complete("GBP", [...splitRows, ["2026-02-09", "Card", "Private diagnostic marker", "5", "1"]])),
-    fauxAssistantMessage(complete("GBP", [["2026-02-30", "Cash", "Example", "0", "10.00"]])),
-  ];
-  for (const reply of invalid) {
+    [fauxAssistantMessage(good, { stopReason: "length" }), /stopped at its output limit/],
+    [fauxAssistantMessage('{"status":"incomplete"}'), /did not return a complete set/],
+    [fauxAssistantMessage('not JSON: Private diagnostic marker'), /invalid transaction data/],
+    [fauxAssistantMessage(complete("USD", splitRows)), /invalid transaction data/],
+    [fauxAssistantMessage(complete("GBP", Array(401).fill(splitRows[0]))), /exceeded 400 transactions/],
+    [fauxAssistantMessage(complete("GBP", [...splitRows, ["2026-02-09", "Card", "Private diagnostic marker", "5", "1"]])), /invalid transaction data/],
+    [fauxAssistantMessage(complete("GBP", [["2026-02-30", "Cash", "Example", "0", "10.00"]])), /invalid transaction data/],
+    [fauxAssistantMessage("Private diagnostic marker".padEnd(161 * 1024, "x")), /exceeded 160 KiB/],
+  ] as const;
+  for (const [reply, message] of invalid) {
     faux.setResponses([reply]);
-    await responseStatus(await run(), 422, /complete, valid statement/);
+    const failure = await responseStatus(await run(), 422, /PDF result validation/);
+    assert.match(failure.error, message);
   }
   assert.deepEqual(await ledger(), []);
 });

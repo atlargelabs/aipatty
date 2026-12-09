@@ -2467,6 +2467,7 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   await wait("document.querySelector('#preview-rows section:nth-child(2)')?.textContent.includes('invalid.csv')");
   assert.match(await evaluate<string>("document.querySelector('#preview-rows section:nth-child(2)').textContent"), /at most 2 fractional digits/);
   assert.match(await evaluate<string>("document.querySelector('#preview-summary').textContent"), /1 invalid/);
+  assert.match(await evaluate<string>("document.querySelector('#preview-errors').innerText"), /Batch preview validation failed\. No files were imported/);
   assert.equal(await evaluate("document.querySelector('#commit-import').hidden"), true);
   assert.equal(faux.state.callCount, 1, "neither the cancelled preview nor the CSV-only selection starts another PDF");
   assert.equal(await ledger(), 0);
@@ -2483,7 +2484,7 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   await holdFirstPdf();
   await host.setModel({ provider: "faux", modelId: "faux-1" }, branch);
   await evaluate("window.releaseReply()");
-  await wait("document.querySelector('#import-status').textContent.includes('File 3: 03-synthetic.pdf — The selected PDF model changed')");
+  await wait("document.querySelector('#import-status').textContent.includes('File 3: 03-synthetic.pdf — PDF model lookup — the selected PDF model changed')");
   await disclosure("faux-1");
   assert.equal(await evaluate("document.querySelector('#import-preview').hidden && !document.querySelector('#pdf-consent').checked"), true);
   assert.equal(faux.state.callCount, 2, "the second PDF was not sent to the newly selected model");
@@ -2512,6 +2513,67 @@ test("Accounts mixes PDFs and CSV in one confirmation, cancelling stale work and
   await wait(`document.querySelector('#import-status').textContent.includes('Imported ${added} transactions')`);
   assert.equal(await evaluate("window.batchCommits"), 1);
   assert.equal(await ledger(), added);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("Accounts shows measured PDF errors separately from browser timeouts and batch preview failures", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const host = await openHost(fauxConfig(dir));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const pdf = join(dir, "synthetic.pdf");
+  await writeFile(pdf, splitPdf());
+  const base = `http://127.0.0.1:${api.port}/apps/accounts/`;
+  const browser = await openBrowser(t);
+  const { evaluate } = browser;
+  const wait = (expression: string) => until(() => evaluate<boolean>(expression));
+  await browser.navigate(base + "#import");
+  await wait("!document.getElementById('import').hidden");
+  await evaluate(`{
+    document.getElementById('import-account').value = 'Example';
+    document.getElementById('import-currency').value = 'GBP';
+    const fetchActual = window.fetch.bind(window), timeoutActual = AbortSignal.timeout.bind(AbortSignal);
+    window.pdfTimeouts = [];
+    AbortSignal.timeout = ms => {
+      if (ms > 20_000) {
+        window.pdfTimeouts.push(ms);
+        if (window.outcome === 'browser') return AbortSignal.abort(new DOMException('Private diagnostic marker', 'TimeoutError'));
+      }
+      return timeoutActual(ms);
+    };
+    window.fetch = async (url, options) => {
+      if (options?.method === 'POST' && url.includes('/api/import/pdf?')) {
+        options.signal.throwIfAborted();
+        if (window.outcome === 'network') throw new TypeError('Private diagnostic marker');
+        if (window.outcome === 'proxy') return new Response('<p>Private diagnostic marker</p>', { status: 504 });
+        if (window.outcome === 'server') return Response.json({ error: 'Waiting for PDF model response — the 5-minute per-PDF deadline expired.' }, { status: 504 });
+        return Response.json({ csv: 'date,details,amount\\n2026-02-01,Fixture,1', rows: [] });
+      }
+      if (options?.method === 'POST' && url.endsWith('/api/import/batch/preview')) {
+        return Response.json({ error: 'Example batch limit.' }, { status: 413 });
+      }
+      return fetchActual(url, options);
+    };
+  }`);
+  await browser.chooseFiles(() => activate(browser, "#import-file"), [pdf]);
+  const status = "document.getElementById('import-status').textContent";
+  for (const [outcome, message] of [
+    ["server", "File 1: synthetic.pdf — Waiting for PDF model response"],
+    ["browser", "File 1: synthetic.pdf — The browser timed out without an HTTP response"],
+    ["network", "File 1: synthetic.pdf — The browser received no HTTP response"],
+    ["proxy", "File 1: synthetic.pdf — The browser could not read an Accounts response (HTTP 504)"],
+    ["batch", "Batch preview — Example batch limit."],
+  ]) {
+    await wait("!document.getElementById('pdf-consent-label').hidden && !document.getElementById('preview-import').disabled");
+    await evaluate(`window.outcome = ${JSON.stringify(outcome)}; document.getElementById('pdf-consent').click(); document.getElementById('preview-import').click();`);
+    await wait(`${status}.startsWith(${JSON.stringify(message)})`);
+    const text = await evaluate<string>(status);
+    assert.match(text, /No files were imported\.$/);
+    assert.doesNotMatch(text, /Private diagnostic marker/);
+    assert.equal(await evaluate("document.getElementById('import-preview').hidden"), true);
+  }
+  assert.deepEqual(await evaluate("window.pdfTimeouts"), Array(5).fill(305_000));
+  assert.deepEqual((await (await fetch(base + "api/ledger")).json()).rows, []);
   assert.deepEqual(browser.errors, []);
 });
 
