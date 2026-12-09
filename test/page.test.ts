@@ -1629,9 +1629,9 @@ test("child continuations preserve reading and pinning across tabs, and resume a
   const runDir = join(dir, "logs", "runs", viewRun);
   const job = join(runDir, "delegates", viewJob);
   await mkdir(job, { recursive: true });
-  const first = "child-1.log", second = "child-2.log", third = "child-3.log";
+  const first = "child-1.log", second = "child-2.log", third = "child-3.log", fourth = "child-4.log";
   const rows = (label: string, count: number) => jsonLines(...Array.from({ length: count }, (_, i) => proseEvent(`${label} row ${i + 1}.`)));
-  await writeFile(join(job, first), rows("First attempt", 45));
+  await writeFile(join(job, first), rows("First attempt", 45) + jsonLines(startTool("notes", "read", { path: "synthetic-notes.md" })));
 
   const browser = await openBrowser(t);
   await browser.viewport(1100, 580);
@@ -1659,39 +1659,75 @@ test("child continuations preserve reading and pinning across tabs, and resume a
   await shows("Open delegate log · " + viewJob);
   await click(`${scope} .run-delegate button`);
   await atLatest("First attempt row 45.");
-  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = 90`);
-  const position = await until(read, state => state.top === 90 && state.jump);
+  const visibleRecord = () => browser.evaluate<{ text: string; offset: number }>(`{
+    const top = document.querySelector('#pi-run-view').getBoundingClientRect().top;
+    const row = [...document.querySelectorAll('${stream} .run-prose')].find(row => row.getBoundingClientRect().bottom > top);
+    ({ text: row.textContent, offset: row.getBoundingClientRect().top - top });
+  }`);
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = 250`);
+  const position = await until(read, state => state.top === 250 && state.jump);
+  const record = await visibleRecord();
   await click("#pi-run-files");
-  await writeFile(join(job, second), rows("Second attempt", 70));
+  await writeFile(join(job, "job.json"), JSON.stringify({ id: viewJob, invocation: {
+    name: "Synthetic delegate", task: "The recorded delegate task\n".repeat(5),
+  }, summary: "The recorded progress summary\n".repeat(5) }));
+  await writeFile(join(job, second), rows("Second attempt", 3));
   await shows(second);
   await click("#pi-run-timeline");
   await shows(`Viewing ${first}. Choose ${second}`);
-  assert.deepEqual(await read(), position, "return to the same concrete stream and scroll position without pinning it");
+  const restored = await read();
+  assert.equal(restored.text, position.text);
+  assert.ok(restored.top > position.top, "the new metadata has moved the log down");
+  const returned = await visibleRecord();
+  assert.equal(returned.text, record.text, "restore the same visible record despite new metadata above it");
+  assert.ok(Math.abs(returned.offset - record.offset) <= 1, "restore the same position in that record, to the nearest pixel");
+  assert.equal(await chosen(), "");
+
+  await click(`${stream} .run-group > summary`);
+  await click(`${stream} .run-row > summary`);
+  await shows("synthetic-notes.md");
+  const filesButton = await browser.evaluate<{ x: number; y: number }>(`{
+    const view = document.querySelector('#pi-run-view');
+    view.querySelector('${stream} pre').focus();
+    view.scrollTop = view.scrollHeight;
+    const rect = document.querySelector('#pi-run-files').getBoundingClientRect();
+    ({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 });
+  }`);
+  await until(read, state => state.atBottom);
+  assert.equal(await browser.evaluate(`document.activeElement.matches('${stream} pre') && getSelection().isCollapsed`), true);
+  await browser.mouse("mousePressed", filesButton.x, filesButton.y);
+  assert.equal(await browser.evaluate("document.activeElement.id"), "pi-run-files");
+  await browser.mouse("mouseReleased", filesButton.x, filesButton.y);
+  await writeFile(join(job, third), rows("Third attempt", 70));
+  await shows(third);
+  await click("#pi-run-timeline");
+  await shows(`Viewing ${first}. Choose ${third}`);
+  assert.equal((await read()).atBottom, true, "a focus-only pause survives clicking Files, even at the bottom");
   assert.equal(await chosen(), "");
   await click("#pi-run-jump");
-  await atLatest("Second attempt row 70.");
+  await atLatest("Third attempt row 70.");
 
   await click(`${scope} .run-browse`);
-  await shows("Second attempt row 1.");
+  await shows("Third attempt row 1.");
   await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
   await until(read, state => state.atBottom);
-  await writeFile(join(job, third), rows("Third attempt", 3));
-  await until(() => browser.evaluate(`!!document.querySelector('${select} option[value="${third}"]')`));
-  assert.equal(await chosen(), second);
+  await writeFile(join(job, fourth), rows("Fourth attempt", 3));
+  await until(() => browser.evaluate(`!!document.querySelector('${select} option[value="${fourth}"]')`));
+  assert.equal(await chosen(), third);
   const pinned = await read();
-  assert.match(pinned.text, /Second attempt row 1\./);
-  assert.doesNotMatch(pinned.text, /Third attempt/);
+  assert.match(pinned.text, /Third attempt row 1\./);
+  assert.doesNotMatch(pinned.text, /Fourth attempt/);
   await click("#pi-run-files");
-  await shows(third);
+  await shows(fourth);
   await click("#pi-run-timeline");
   assert.deepEqual(await read(), pinned, "a pinned log stays visible even while at the bottom and a newer continuation exists");
 
   await choose("");
-  await atLatest("Third attempt row 3.");
+  await atLatest("Fourth attempt row 3.");
   await browser.evaluate(`window.cachedChild = document.querySelector('${stream} .run-prose')`);
-  await choose(second);
-  await shows("Second attempt row 1.");
-  await appendFile(join(job, third), "x".repeat(600_000) + "\n" + rows("Settled backlog", 183));
+  await choose(third);
+  await shows("Third attempt row 1.");
+  await appendFile(join(job, fourth), "x".repeat(600_000) + "\n" + rows("Settled backlog", 183));
   await archivedPiRun(dir, viewRun, { summary: "Synthetic fixture completed." });
   active = false;
   await shows("completed");

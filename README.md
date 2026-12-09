@@ -170,7 +170,8 @@ its final metadata is archived and for older jobs without a link to a specific c
 continuations; switching logs does not pair records across files. **Parent run** returns to the original scroll position
 and control. While the run is active, the pane checks the displayed log about every 1.5 seconds and follows at the
 bottom without closing open rows or dragging you down while you read. Returning from **Files & raw** keeps your log
-if you scrolled back or pinned a specific attempt. **Jump to latest** goes to the bottom or opens a bounded tail.
+and reading position if you scrolled back, were focused inside a record, or pinned a specific attempt.
+**Jump to latest** goes to the bottom or opens a bounded tail.
 Choosing **Follow newest child log** catches up on an already open tail page by page, even after the run ends, as
 long as you stay at the bottom. Use **Browse from start** from a tail or **Load next event page** in the chronological
 view to read earlier or more records. The pane is read-only, not a terminal.

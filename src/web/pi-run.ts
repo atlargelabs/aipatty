@@ -303,6 +303,7 @@ interface Scope {
   logNamesKey?: string;
   followNewest: boolean;
   followPaused?: boolean;
+  timelinePlace?: { record: HTMLElement; offset: number };
   refreshTimeline?: boolean;
   newestChild?: string;
   logBody: HTMLElement;
@@ -367,8 +368,9 @@ const childFiles = (files: PiRunArtifact[]) => files.filter(file => file.present
 
 export function createRunInspector(options: Options) {
   const pane = $("pi-run"), view = $("pi-run-view"), jump = $("pi-run-jump"), data = $("pi-run-data");
+  const filesTab = $("pi-run-files");
   const narrow = matchMedia("(max-width: 900px)");
-  let current: Open | undefined;
+  let current: Open | undefined, filesFromReading: Scope | undefined;
   const bottom = () => view.scrollHeight - view.clientHeight;
   const atBottom = () => view.scrollTop + bottomTolerance >= bottom();
   const reading = () => {
@@ -378,7 +380,8 @@ export function createRunInspector(options: Options) {
       const el = node instanceof Element ? node : node?.parentElement;
       return !!el && view.contains(el) && el.getClientRects().length > 0;
     };
-    return view.contains(focused) && focused !== view && focused !== current?.scope.logSelect
+    return (!!filesFromReading && filesFromReading === current?.scope)
+      || view.contains(focused) && focused !== view && focused !== current?.scope.logSelect
       || (!!selection && !selection.isCollapsed && (visibleSelection(selection.anchorNode) || visibleSelection(selection.focusNode)));
   };
   const canFollow = (scope: Scope) => scope.section === "timeline" && !scope.followPaused && atBottom() && !reading();
@@ -681,13 +684,33 @@ export function createRunInspector(options: Options) {
     }
   }
 
+  function visibleRecord(scope: Scope): Scope["timelinePlace"] {
+    const stream = scope.stream;
+    if (!stream) return;
+    const { top, bottom } = view.getBoundingClientRect();
+    for (const record of stream.node.querySelectorAll<HTMLElement>(".run-prose, summary, h4, .run-payload")) {
+      const rect = record.getBoundingClientRect();
+      if (rect.height && rect.bottom > top && rect.top < bottom && record.checkVisibility()) {
+        return { record, offset: rect.top - top };
+      }
+    }
+  }
+
   function section(scope: Scope, restoreBottom = false) {
     scope.timeline.hidden = scope.section !== "timeline";
     scope.files.hidden = scope.section !== "files";
     $("pi-run-timeline").setAttribute("aria-pressed", String(scope.section === "timeline"));
     $("pi-run-files").setAttribute("aria-pressed", String(scope.section === "files"));
     view.scrollTop = restoreBottom ? view.scrollHeight : scope.scroll[scope.section];
-    if (scope.section === "timeline" && !atBottom()) scope.followPaused = false;
+    if (scope.section === "timeline") {
+      const place = scope.timelinePlace;
+      scope.timelinePlace = undefined;
+      if (!restoreBottom && place?.record.checkVisibility()) {
+        // Metadata can grow above the log while Files is open. Restore the record, not just its old scrollTop.
+        view.scrollTop += place.record.getBoundingClientRect().top - view.getBoundingClientRect().top - place.offset;
+      }
+      if (!atBottom()) scope.followPaused = false;
+    }
     syncJump();
   }
 
@@ -745,9 +768,18 @@ export function createRunInspector(options: Options) {
     stopRequest(current);
     current.lifetime.abort();
     current = undefined;
+    filesFromReading = undefined;
   }
 
   narrow.addEventListener("change", syncPane);
+  // Clicking or tabbing to Files moves focus before activation. Carry a payload's reading pause to that tab.
+  view.addEventListener("focusout", event => {
+    const scope = current?.scope;
+    if (scope?.section === "timeline" && event.relatedTarget === filesTab && event.target !== view && event.target !== scope.logSelect) {
+      filesFromReading = scope;
+    }
+  });
+  filesTab.addEventListener("blur", () => { filesFromReading = undefined; });
   view.addEventListener("scroll", () => {
     const scope = current?.scope;
     if (scope?.section === "timeline" && !atBottom()) scope.followPaused = false;
@@ -778,10 +810,14 @@ export function createRunInspector(options: Options) {
     if (!o || o.scope.section === name) return;
     const scope = o.scope;
     scope.scroll[scope.section] = view.scrollTop;
-    // Restoring a reading position can clamp it to the new bottom. Don't mistake that for opting in.
-    if (name === "files") scope.followPaused = !canFollow(scope);
+    if (name === "files") {
+      // A restored position can clamp to the new bottom. Don't mistake that for opting in.
+      scope.followPaused = !canFollow(scope);
+      scope.timelinePlace = scope.followPaused || !scope.followNewest ? visibleRecord(scope) : undefined;
+      filesFromReading = undefined;
+    }
     scope.section = name;
-    section(scope, name === "timeline" && !scope.followPaused);
+    section(scope, name === "timeline" && !scope.followPaused && scope.followNewest);
     if (name === "timeline") {
       const more = scope.stream?.more;
       const resume = canFollow(scope) && (selectNewest(o) || scope.mode === "latest" && more);
