@@ -2,7 +2,7 @@ import { AccountsError, currencies, key, maxMinor, validDay, type Currency } fro
 
 export const maxCsvBytes = 512 * 1024;
 export const maxImportRows = 2_000;
-export const maxBatchFiles = 10;
+export const maxBatchFiles = 12;
 export const maxBatchCsvBytes = 2 * 1024 * 1024;
 export const errorLimit = 12;
 
