@@ -7,7 +7,7 @@ export const groupedExpected = Array.from({ length: 160 }, (_, i) => {
   const paymentType = ["TFR", ")))", "SO", "VIS", "BP", "CR"][n % 6];
   const details = n === 7 ? 'Plover Market, "east"\nKite workshop\nHall D' :
     n === 42 ? 'Copperlane Books Annex\nDesk "two"' : n === 61 ? 'Violet Orchard\nCloth bags\nCounter 8' :
-      n === 91 ? 'Moss Fair 5.25 voucher' : n === 102 ? 'BALANCE CARRIED FORWARD' :
+      n === 14 ? 'BAM' : n === 91 ? 'Moss Fair 5.25 voucher' : n === 102 ? 'BALANCE CARRIED FORWARD' :
         `Synthetic ${["Plover", "Linen", "Aster", "Quartz"][n % 4]} ${n}`;
   const credit = n % 5 === 0 || n % 9 === 2;
   const amount = n % 31 === 0 ? 137_124 + n : 73 + n * 27;
@@ -26,13 +26,14 @@ export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "a
   "preamble orphan" | "preamble orphan from previous page" | "info row" | "info continuation" | "no heading" |
   "currency code" | "currency name" | "amount currency" | "amount label" | "plural currency" | "detached currency" |
   "detached currency name" | "detached currency label" | "currency beside identifier" | "info currency" | "account number" |
-  "date" | "summary" | "page number" | "slash page label" | "split page label" | "truncated footer" | "truncated carry" | "csv details";
+  "date" | "summary" | "page number" | "slash page label" | "split page label" | "truncated footer" | "truncated carry" |
+  "missing start" | "csv details";
 
 export function groupedPdf(damage?: Damage) {
   let running = groupedOpening;
   let previousDate: string | undefined;
   let index = 0;
-  const truncated = damage === "truncated footer" || damage === "truncated carry";
+  const truncated = damage === "truncated footer" || damage === "truncated carry" || damage === "missing start";
   const pages = (truncated ? [39] : [39, 43, 37, 41]).map((count, page) => {
     // Deliberately reflow the amount columns, but not by the same number of characters each time.
     const out = [73, 79, 72, 77][page], incoming = [87, 96, 88, 92][page], balance = [103, 111, 102, 109][page];
@@ -48,7 +49,7 @@ export function groupedPdf(damage?: Damage) {
       ...(!truncated ? [page < 2 ? `Page ${page === 0 && damage === "split page label" ? 2 : page + 1} of 5    Statement date: 11 Feb 2027` :
         `Page ${damage === "slash page label" ? 2 : page + 1}/${damage === "page number" ? 6 : 5}`] : []),
       ...(page === 0 ? ["IBAN: GB00 ZZZZ 0000 0000 0000 17"] : page === 1 ?
-        [`Account number    ${damage === "account number" ? "0000 0024" : "0000 0017"}`] : []),
+        [`Account No. ${damage === "account number" ? "00000024" : "0000 0017"}`] : []),
       ...(page === 0 && !truncated ? [damage === "amount label" ? "Transaction amounts: usd" :
         damage === "amount currency" ? "All amounts are in usd" : damage === "plural currency" ? "All amounts are in Danish kroner" :
           "ALL AMOUNTS ARE IN GBP", "25 Jan to 11 Feb 2027",
@@ -60,7 +61,7 @@ export function groupedPdf(damage?: Damage) {
       "",
     ];
     const lines = [header,
-      amounts(left(page ? "16 Jan 27" : "24 Jan 2027", "", "BALANCE BROUGHT FORWARD"), "", "",
+      amounts(left(page ? "16 Jan 27" : "24 Jan 2027", "", damage === "truncated carry" ? "OPENING BALANCE" : "BALANCE BROUGHT FORWARD"), "", "",
         pounds(running + (page === 1 && damage === "opening" ? 1 : 0))),
     ];
     for (let local = 0; local < count; local++, index++) {
@@ -95,10 +96,11 @@ export function groupedPdf(damage?: Damage) {
       if (index === 92 && damage === "csv details") lines.push(...Array.from({ length: 29 }, () =>
         left("", "", "Synthetic passage of repeated text")));
     }
-    lines.push(amounts(left("19 Jan 27", "", "BALANCE CARRIED FORWARD"), "", "",
+    lines.push(amounts(left("19 Jan 27", "", damage === "missing start" ? "CLOSING BALANCE" : "BALANCE CARRIED FORWARD"), "", "",
       pounds(running + (page === 3 && damage === "closing" ? 1 : 0))));
-    if (truncated) preamble.unshift(`Closing Balance    ${pounds(running)}`);
+    if (truncated && damage !== "missing start") preamble.unshift(`Closing Balance    ${pounds(running)}`);
     if (damage === "truncated footer") {
+      preamble.unshift(`Opening Balance    ${pounds(groupedOpening)}`);
       const printed = groupedExpected.slice(0, count);
       preamble.unshift(`Payments In    ${pounds(printed.reduce((sum, row) => sum + row.amountIn, 0))}`,
         `Payments Out    ${pounds(printed.reduce((sum, row) => sum + row.amountOut, 0))}`);

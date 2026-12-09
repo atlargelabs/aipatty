@@ -62,9 +62,6 @@ function readLine(line: string, grid: Layout) {
     if (first.start < grid.date - wiggle || !match || !(day = dayOf(match[1], match[2]))) return;
     parts.shift();
   }
-  // A detached date, amount or foreign denomination is not a fragment of the narrative.
-  if (parts.some(part => printedDate.test(part.text) || money(part.text) || standaloneCurrencyName.test(part.text) ||
-      hasForeignCode(part.text, standaloneCurrencyCode))) return;
   const [out, incoming, balance] = values;
   return { parts, day, out, incoming, balance, body: parts.length ? line.slice(parts[0].start, parts.at(-1)!.end) : "" };
 }
@@ -76,7 +73,8 @@ const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +pa
 const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
 const summaryLine = /^(Opening Balance|Closing Balance|Payments In|Payments Out):? +£?([-\d,.]+)$/iu;
 const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
-const identifier = /^(Sort *code|Account +number|Contact +tel|Text +phone|IBAN|BIC)\b *:? *(.*)$/iu;
+const identifier = /^(Sort *code|(?:Account|Acct|A\/C) +(?:number|no)|Contact +tel|Text +phone|IBAN|BIC)\b\.? *:? *(.*)$/iu;
+const accountCue = /^(?:Account|Acct|A\/C) *(?:number\b|no\b|#|\d)/iu;
 const identifierValues: Readonly<Record<string, RegExp>> = {
   sortcode: /^\d{2}(?:[- ]?\d{2}){2}$/u,
   accountnumber: /^(?:\d{8}|\d{4} +\d{4})$/u,
@@ -92,7 +90,6 @@ const nonSterlingNames = new Set([...currencyCodes].flatMap(code => {
 }));
 const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
 const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
-const standaloneCurrencyName = new RegExp(`^${currencyNames}$`, "iu");
 const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b/iu;
 const amountLabel = /\b(?:amounts?|balances?|figures?|values?|totals?|units?)\b/iu;
 function currencyCue(text: string) {
@@ -111,13 +108,13 @@ const hasForeignCode = (text: string, pattern: RegExp) =>
 // An unmarked code uses ISO capitalisation; ordinary lowercase words like "all" aren't codes.
 // Look for either case in explicit currency contexts, and decline unknown denomination labels.
 const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
-  !pageCue.test(text) && !identifier.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
+  !pageCue.test(text) && !identifier.test(text) && !accountCue.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
   !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
   !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, titleCurrencyCode);
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string]; identifiers: Map<string, string> };
 function matchIdentifier(summary: Summary, label: string, value: string) {
-  const key = label.toLowerCase().replaceAll(" ", "");
+  const key = label.toLowerCase().replaceAll(" ", "").replace(/^(?:acct|a\/c)/u, "account").replace(/^accountno$/u, "accountnumber");
   if (!identifierValues[key].test(value)) return false;
   if (key === "contacttel" || key === "textphone") return true;
   const normalized = value.replace(/[ -]/gu, "").toUpperCase();
@@ -208,6 +205,7 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
   const rows: GroupedRow[] = [];
   const summary: Summary = { identifiers: new Map() };
   let info = false, carried = false, expectsTable = false;
+  let startsWithCarry = false, firstPageNumbered = false;
   let initial: bigint | undefined, running: bigint | undefined;
   let paidIn = 0n, paidOut = 0n;
   let day: string | undefined;
@@ -215,7 +213,9 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
   for (const [p, page] of pages.entries()) {
     const isPageLabel = (text: string) => {
       const match = pageLabel.exec(text);
-      return !!match && Number(match[1]) === p + 1 && (!match[2] || Number(match[2]) === pages.length);
+      const valid = !!match && Number(match[1]) === p + 1 && (!match[2] || Number(match[2]) === pages.length);
+      if (valid && p === 0) firstPageNumbered = true;
+      return valid;
     };
     const lines = page.split("\n");
     const head = lines.findIndex(line => headings.test(line));
@@ -273,6 +273,7 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
         if (row.out || row.incoming || !row.balance || !finish()) return;
         if (opening.test(row.body)) {
           if (opened || running !== undefined && (row.balance.minor !== running || /^Opening\b/iu.test(row.body))) return;
+          if (initial === undefined) startsWithCarry = !/^Opening\b/iu.test(row.body);
           initial ??= row.balance.minor;
           running = row.balance.minor;
           opened = true;
@@ -284,13 +285,13 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
         // Dates on controls are validated as dates but do not start a date group.
         continue;
       }
-      if (!opened || row.out && row.incoming || hasForeignCode(row.body, markedCurrencyCode)) return;
+      if (!opened || row.out && row.incoming) return;
       const [first, second] = row.parts;
       const startsTransaction = first && near(first.start, columns.type);
-      // Don't absorb an extra denomination field into the narrative. The first description
-      // cell can contain a currency-related merchant name; the detached cells are ambiguous.
-      if (row.parts.slice(startsTransaction ? 2 : 1).some(part => currencyCue(part.text) ||
-          namedCurrency.test(part.text) || hasForeignCode(part.text, /\b[A-Z]{3}\b/giu))) return;
+      // Don't absorb extra date, money or denomination fields into the narrative. Check detached
+      // cells, not the first description cell: a merchant name itself can look like a code.
+      if (row.parts.slice(startsTransaction ? 2 : 1).some(({ text }) => printedDate.test(text) || money(text) ||
+          currencyCue(text) || namedCurrency.test(text) || hasForeignCode(text, /\b[A-Z]{3}\b/giu))) return;
       if (startsTransaction) {
         if (!second || !near(second.start, columns.details) || first.text.length > 8 ||
             !finish() || !day && !row.day) return;
@@ -310,10 +311,12 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
     }
     if (!closed) return;
   }
-  // A carried balance by itself only reconciles one page. Even a matching net closing balance
-  // could miss an omitted page with offsetting debits and credits; require the statement totals.
+  // Carry controls alone don't show that the start or end of the statement is present. When
+  // relying on the summary, require both payment totals: omitted credits/debits could net to zero.
+  const hasTotals = summary.in !== undefined && summary.out !== undefined;
   if (initial === undefined || running === undefined ||
-      carried && (summary.closing === undefined || summary.in === undefined || summary.out === undefined) ||
+      startsWithCarry && !firstPageNumbered && !(summary.opening !== undefined && hasTotals) ||
+      carried && !(summary.closing !== undefined && hasTotals) ||
       summary.opening !== undefined && summary.opening !== initial ||
       summary.closing !== undefined && summary.closing !== running || summary.in !== undefined && summary.in !== paidIn ||
       summary.out !== undefined && summary.out !== paidOut ||
