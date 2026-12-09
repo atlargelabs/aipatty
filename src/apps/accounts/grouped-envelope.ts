@@ -59,22 +59,31 @@ const isoCurrencies = Intl.supportedValuesOf("currency").filter(code => code !==
 const currencyCodes = new Set([...isoCurrencies, "XAU", "XAG", "XPD", "XPT", "XTS", "XXX", "RMB", "CNH", "GBX",
   "BTC", "XBT", "ETH", "USDC", "USDT"]);
 const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
-  const format = new Intl.NumberFormat("en-GB", { style: "currency", currency: code, currencyDisplay: "name" });
-  return [1, 2].map(n => format.formatToParts(n).find(part => part.type === "currency")!.value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
+  const format = new Intl.NumberFormat("en-GB", {
+    style: "currency", currency: code, currencyDisplay: "name", minimumFractionDigits: 0,
+  });
+  return [1, 2].map(n => format.formatToParts(n).find(part => part.type === "currency")!.value);
 }));
-const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
+const regexWord = (word: string) => word.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+// Bare unit names such as "peso" occur in denomination slots, but others such as
+// "won" and "marks" are ordinary prose elsewhere. Derive them from the same catalog.
+const nonSterlingUnits = new Set([...nonSterlingNames].map(name => name.toLowerCase().split(" ").at(-1)!)
+  .filter(unit => /^\p{L}+$/u.test(unit) && !/^pounds?$/u.test(unit)));
+const unitName = `(?:${[...nonSterlingUnits].map(regexWord).join("|")}|bitcoin|ether|tether)`;
+const currencyNames = `(?:${[...nonSterlingNames].map(regexWord).join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
 const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
 const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:shown|stated|quoted|expressed|printed|presented|reported|given|settled|recorded|set +out) +(?:in|as)\b|\b(?:in|as) +p\b/iu;
-const statedUnitCode = /\b(?:in|as) +([A-Z]{3})(?: +only)?[.,;]?$/giu;
+const statedUnitCode = /\b(?:in|as) +([A-Z]{3})(?: +only)?(?: *[)\]])?[.,;]?$/giu;
 // These actual currency codes can also be words or names. Outside a denomination slot,
 // don't turn e.g. "in all cases", "Bob", or "try" into evidence of a foreign currency.
 const ordinaryCodeWords = new Set(["all", "bam", "bob", "cad", "cop", "cup", "gel", "mad", "mop", "pen", "ron", "rub", "sos", "top", "try"]);
 const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
 const codeToken = "[A-Z][A-Z0-9]{2,4}";
+const paymentLabels = "transactions?|payments?|debits?|credits?";
 const unitConnector = "(?: *[:=–—−-] *| +(?:(?:can|may|must|should|will) +)?uses? +|" +
   " +(?:(?:is|are|was|were|(?:can|may|must|should|will) +be) +)?(?:(?:made|booked|posted|processed|paid|charged) +)?(?:in|as) +)";
-const transactionUnitCode = new RegExp(`\\b(?:transactions?|payments?|debits?|credits?)${unitConnector}(${sterling}|${codeToken})\\b`, "giu");
-const leadingUnitCode = new RegExp(`^(?:(in|as|uses?) +)?(${codeToken})\\b`, "iu");
+const transactionUnitCode = new RegExp(`\\b(?:${paymentLabels})${unitConnector}(?:[\\[(] *)?(${sterling}|${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "giu");
+const leadingUnitCode = new RegExp(`^(?:(in|as|uses?) +)?(${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "iu");
 // Don't turn conjunctions, dates or common modifiers in payment prose into unit codes.
 // "Payments In and Payments Out" and "payments in the app" are not unit claims.
 const proseUnitWord = (word: string) => months.includes(word.toLowerCase()) ||
@@ -88,14 +97,16 @@ function currencyCue(text: string) {
 }
 const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)${sterling}$`, "iu");
 const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
-const unitQualifier = new RegExp(`\\b(?:(?:account|statement)(?: +(?:details|summary))?|${amountLabels}) *([\\[(])([^\\])]*)([\\])]|$)`, "giu");
+const unitQualifier = new RegExp(`\\b(?:(?:account|statement)(?: +(?:details|summary))?|${amountLabels}|${paymentLabels}) *([\\[(])([^\\])]*)([\\])]|$)`, "giu");
 const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
-const titleCurrencyCode = new RegExp(`\\b(?:(${codeToken}) +(?:(?:current|savings) +)?(?:account|statement)(?: +details)?$|` +
-  `(?:account|statement)(?: +details)? *[:=–—−-] *(${sterling}|${codeToken})\\b)`, "giu");
-function validTitleCode(code: string) {
+const accountTitle = "(?:(?:current|savings|checking) +)?(?:account|statement)";
+const namedForeignTitle = new RegExp(`\\b${unitName} +${accountTitle}\\b`, "iu");
+const titlePrefixCode = new RegExp(`\\b(${codeToken}) +${accountTitle}\\b(?: +details)?`, "giu");
+const titleSuffixUnit = new RegExp(`\\b${accountTitle}(?: +details)? *[:=–—−-] *(${sterling}|${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "giu");
+function validTitleCode(code: string, endsTitle: boolean) {
   const upper = code.toUpperCase();
-  // A capitalized code in a denomination slot isn't harmless just because ISO doesn't list it.
-  const codeLike = code === upper || currencyCodes.has(upper);
+  // A stand-alone capitalized code in a title isn't harmless just because ISO doesn't list it.
+  const codeLike = currencyCodes.has(upper) || endsTitle && code === upper;
   return !codeLike || sterlingUnit.test(code);
 }
 const bareCurrencyCode = new RegExp(`\\b${codeToken}\\b`, "giu");
@@ -113,11 +124,13 @@ const bareForeignCode = (text: string) => [...text.matchAll(bareCurrencyCode)].s
   currencyCodes.has(code.toUpperCase()) && (code === code.toUpperCase() || !ordinaryCodeWords.has(code.toLowerCase())));
 // An unmistakable code can occur in prose without a particular verb or punctuation.
 // For word-like codes use ISO capitalization or an explicit denomination context.
-const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.test(text) &&
+const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.test(text) && !namedForeignTitle.test(text) &&
   !bareForeignCode(text) && !hasForeignCode(text, markedCurrencyCode) &&
   !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, statedUnitCode) && !unverifiedTransactionUnit(text) &&
-  [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
-  [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
+  [...text.matchAll(titlePrefixCode)].every(match => validTitleCode(match[1], match.index + match[0].length === text.length)) &&
+  [...text.matchAll(titleSuffixUnit)].every(([, unit]) => sterlingUnit.test(unit)) &&
+  [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") &&
+    sterlingUnit.test(unit.trimStart().replace(/^(?:in|as) +/iu, "")));
 
 const streetAddress = /^[1-9]\d{0,4}[A-Z]? +[\p{L}][\p{L} .’'-]* +(?:Avenue|Approach|Close|Court|Drive|Gardens|Grove|Hill|Lane|Place|Road|Square|Street|Terrace|Way)$/iu;
 const plainProse = (text: string, verifiedAddress = false) => /\p{L}/u.test(text) && !tableCaption.test(text) && !tableCue.test(text) &&

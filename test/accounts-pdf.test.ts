@@ -188,13 +188,15 @@ test("Accounts grouped parser rejects contextual denomination codes and unexpect
     "All transactions in BTC unless otherwise noted", "All transactions in btc unless otherwise noted",
     "All transactions in USDT unless otherwise noted", "All transactions in usdt unless otherwise noted",
     "Transactions in usdt", "Current Account - USDT", "Current Account - usdt unless otherwise noted",
-    "Transactions in zqx", "Current Account — qvzx",
+    "Transactions in zqx", "Basic Current Account — qvzx", "Payments (in cad)", "Debits in [rub]",
+    "Peso Savings Account", "Dirham Current Account", "Peso Checking Account — Overview",
+    "Cad Savings Account — Domestic", "Transactions in bitcoin",
     "All transactions in\n    btc unless otherwise noted",
     "All transactions in\nusd unless otherwise noted", "All transactions in\n\n    usd unless otherwise noted",
     "These are quoted\nin usd unless otherwise noted"]) {
-    assert.equal(parseGroupedStatement(`${note}\n${text}`, "GBP"), undefined, note);
+    assert.ok(parseGroupedStatement(`${note}\n${text}`, "GBP") === undefined, note);
   }
-  assert.ok(parseGroupedStatement(`Use the contact form in all cases.\nTry the help desk; ask for Bob.\n${text}`, "GBP"));
+  assert.ok(parseGroupedStatement(`Basic Current Account\nUse the contact form in all cases.\nTry the help desk; ask for Bob.\nPayments (in GBP)\n${text}`, "GBP"));
   assert.ok(parseGroupedStatement(`Use the contact form in\n    all cases.\n${text}`, "GBP"));
   const controls = [0xfffd, 0x0b, 0x200b, ...Array.from({ length: 9 }, (_, i) => i),
     ...Array.from({ length: 18 }, (_, i) => i + 0x0e), ...Array.from({ length: 33 }, (_, i) => i + 0x7f)];
