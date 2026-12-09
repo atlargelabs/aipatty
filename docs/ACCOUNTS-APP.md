@@ -41,7 +41,9 @@ Poppler processes the PDF file locally. Accounts can also extract a recognized E
 sending its text: it reads each page's headings, follows grouped transaction dates across matching carried balances,
 keeps wrapped details on their own transaction, and checks all printed balances in pennies. This is deliberately narrow:
 it expects separate paid-out, paid-in and balance columns, distinct payment types, and opening/closing or carry balance
-rows on each table page. Dates must print a year when starting a group (`d MMM yy` assumes 2000–2099, or use `d MMM yyyy`).
+rows on each table page. If the last table ends in a carried balance instead of an explicit closing balance, local
+extraction also requires the printed statement closing balance and both payment totals to reconcile. Dates must print
+a year when starting a group (`d MMM yy` assumes 2000–2099, or use `d MMM yyyy`).
 Unclear denomination or footer text that could be part of the table rules out local extraction. A reconciled local result
 must pass the normal CSV validator and transaction limit; if not, the import stops. No rows from an uncertain local parse
 are used.

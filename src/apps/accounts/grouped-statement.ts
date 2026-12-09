@@ -79,17 +79,19 @@ const currencyCodes = new Set(Intl.supportedValuesOf("currency").filter(code => 
 const currencyNames = new Intl.DisplayNames("en-GB", { type: "currency" });
 const nonSterlingNames = [...currencyCodes].map(code => currencyNames.of(code)!.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
 const namedCurrency = new RegExp(`\\b(?:${nonSterlingNames.join("|")}|dollar|euro|yen|yuan|franc|rupee)s?\\b`, "iu");
-const currencyLabel = /\b(?:currency|denomination|ccy|amounts?|balances?|figures?|values?) *[:=]/iu;
+const currencyCue = /\b(?:currenc(?:y|ies)|denominat(?:ed|ion)|ccy)\b|\b(?:amounts?|balances?|figures?|values?) *[:=]/iu;
 const sterlingNote = /^(?:Currency:? *|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)$/iu;
 const markedCurrencyCode = /(?:[\[(] *|\b(?:in|as) +|[:=] *)([A-Z]{3})\b/giu;
+const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
 // Outside the table, don't treat lines with date, amount or heading cues as metadata or prose.
 const tableCue = /(?:\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b|^(?:\d{1,2} +[A-Za-z]{3,}\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b|Statement +(period|date)\b|Currency\b)|(?:^|\s)[-+£]?\d[\d,]*[.,]\d{1,3}(?![\d%]))/iu;
 const hasForeignCode = (text: string, pattern: RegExp) =>
   [...text.matchAll(pattern)].some(match => currencyCodes.has((match[1] ?? match[0]).toUpperCase()));
-// A cover note is either recognized GBP metadata or text with no currency cue. Don't try to
-// enumerate how every bank might phrase an explicit currency declaration.
+// An unmarked code uses ISO capitalisation; ordinary lowercase words like "all" aren't codes.
+// Look for either case in explicit currency contexts, and decline unknown denomination labels.
 const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
-  !currencyLabel.test(text) && !namedCurrency.test(text) && !hasForeignCode(text, /\b[A-Z]{3}\b/giu);
+  !pageLabel.test(text) && !currencyCue.test(text) && !namedCurrency.test(text) &&
+  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) && !hasForeignCode(text, standaloneCurrencyCode);
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string] };
 type TextColumns = { date: number; type: number; details: number };
@@ -134,11 +136,15 @@ function preamble(lines: string[], summary: Summary, isPageLabel: (text: string)
     if (!text) continue;
     if (note(text)) continue;
     const first = cells(line)[0];
+    const rest = line.slice(first.end).trim();
+    if (rest && note(first.text)) {
+      if (!note(rest)) return false;
+      continue;
+    }
     // Unlabelled text in either page's body columns might be an orphaned wrap, not metadata.
     if (continuation && first.start >= continuation[0] && first.start <= continuation[1]) return false;
     // The statement summary can run beside a mailing address, with a visible gap between them.
-    const rest = line.slice(first.end).trim();
-    if (!plainProse(first.text) || pageLabel.test(text) || rest && !note(rest)) return false;
+    if (!plainProse(first.text) || rest && !note(rest)) return false;
   }
   return true;
 }
@@ -149,7 +155,7 @@ function informational(lines: string[], isPageLabel: (text: string) => boolean) 
   const margin = content[0].search(/\S/u);
   return content.every(line => {
     const trimmed = line.trimStart();
-    return Math.abs(line.search(/\S/u) - margin) <= 1 && !pageLabel.test(trimmed) && cells(line).length === 1 &&
+    return Math.abs(line.search(/\S/u) - margin) <= 1 && cells(line).length === 1 &&
       (sterlingNote.test(trimmed) || plainProse(trimmed));
   });
 }
@@ -260,7 +266,11 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
     }
     if (!closed) return;
   }
-  if (initial === undefined || running === undefined || summary.opening !== undefined && summary.opening !== initial ||
+  // A carried balance by itself only reconciles one page. Even a matching net closing balance
+  // could miss an omitted page with offsetting debits and credits; require the statement totals.
+  if (initial === undefined || running === undefined ||
+      carried && (summary.closing === undefined || summary.in === undefined || summary.out === undefined) ||
+      summary.opening !== undefined && summary.opening !== initial ||
       summary.closing !== undefined && summary.closing !== running || summary.in !== undefined && summary.in !== paidIn ||
       summary.out !== undefined && summary.out !== paidOut ||
       summary.period && rows.some(([date]) => date < summary.period![0] || date > summary.period![1])) return;
