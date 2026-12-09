@@ -92,7 +92,8 @@ const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
 }));
 const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
 const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
-const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:in|as) +p\b/iu;
+const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:shown|stated|quoted|expressed|printed|presented|reported|given|set +out) +(?:in|as)\b|\b(?:in|as) +p\b/iu;
+const statedUnitCode = /\b(?:in|as) +([A-Z]{3})(?: +only)?[.,;]?$/giu;
 const amountLabels = "amounts?|balances?|figures?|values?|totals?|units?";
 const amountLabel = new RegExp(`\\b(?:${amountLabels})\\b`, "iu");
 function currencyCue(text: string) {
@@ -121,7 +122,8 @@ const hasForeignCode = (text: string, pattern: RegExp) =>
 // Look for either case in explicit currency contexts, and decline unknown denomination labels.
 const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
   !pageCue.test(text) && !identityCue.test(text) && !identifier.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
-  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) && !hasForeignCode(text, standaloneCurrencyCode) &&
+  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
+  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, statedUnitCode) &&
   [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
   [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
 
