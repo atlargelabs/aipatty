@@ -93,16 +93,18 @@ const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
 const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
 const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
 const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b/iu;
-const amountLabel = /\b(?:amounts?|balances?|figures?|values?|totals?|units?)\b/iu;
+const amountLabels = "amounts?|balances?|figures?|values?|totals?|units?";
+const amountLabel = new RegExp(`\\b(?:${amountLabels})\\b`, "iu");
 function currencyCue(text: string) {
   if (denominationCue.test(text)) return true;
   const field = amountLabel.exec(text);
-  return !!field && /^(?: *[:=])|\b(?:in|as)\b/iu.test(text.slice(field.index + field[0].length));
+  return !!field && /^(?: *[:=–—-]| +(?:is|are|p)\b)|\b(?:in|as|pence|pennies|cents?|(?:minor +|sub)units?)\b/iu
+    .test(text.slice(field.index + field[0].length));
 }
 const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
 const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)${sterling}$`, "iu");
 const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
-const titleQualifier = /\b(?:account|statement)(?: +(?:details|summary))? *([\[(])([^\])]*)([\])]|$)/giu;
+const unitQualifier = new RegExp(`\\b(?:(?:account|statement)(?: +(?:details|summary))?|${amountLabels}) *([\\[(])([^\\])]*)([\\])]|$)`, "giu");
 const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
 const titleCurrencyCode = /\b(?:([A-Z]{3}) +(?:(?:current|savings) +)?(?:account|statement)(?: +details)?|(?:account|statement)(?: +details)? *[:–—-] *([A-Z]{3}))$/giu;
 function validTitleCode(code: string) {
@@ -122,7 +124,7 @@ const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text)
   !pageCue.test(text) && !identityCue.test(text) && !identifier.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
   !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) && !hasForeignCode(text, standaloneCurrencyCode) &&
   [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
-  [...text.matchAll(titleQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
+  [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string]; identifiers: Map<string, string> };
 function matchIdentifier(summary: Summary, label: string, value: string) {
