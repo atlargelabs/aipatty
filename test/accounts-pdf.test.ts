@@ -190,14 +190,14 @@ test("Accounts grouped parser rejects contextual denomination codes and unexpect
     "Transactions in usdt", "Current Account - USDT", "Current Account - usdt unless otherwise noted",
     "Transactions in zqx", "Basic Current Account — qvzx", "Payments (in cad)", "Debits in [rub]",
     "Peso Savings Account", "Dirham Current Account", "Peso Checking Account — Overview", "Peso Business Account",
-    "Rub Business Account", "Cad only",
+    "Rub Business Account", "Cad Business Account Summary", "Cad only",
     "Cad Savings Account — Domestic", "Transactions in bitcoin",
     "All transactions in\n    btc unless otherwise noted",
     "All transactions in\nusd unless otherwise noted", "All transactions in\n\n    usd unless otherwise noted",
     "These are quoted\nin usd unless otherwise noted"]) {
     assert.ok(parseGroupedStatement(`${note}\n${text}`, "GBP") === undefined, note);
   }
-  assert.ok(parseGroupedStatement(`Basic Current Account\nUse the contact form in all cases.\nTry the help desk; ask for Bob.\nPayments (in GBP)\n${text}`, "GBP"));
+  assert.ok(parseGroupedStatement(`Basic Current Account\nAll account holders may view this statement.\nUse the contact form in all cases.\nTry the help desk; ask for Bob.\nPayments (in GBP)\n${text}`, "GBP"));
   assert.ok(parseGroupedStatement(`Use the contact form in\n    all cases.\n${text}`, "GBP"));
   const controls = [0xfffd, 0x0b, 0x200b, ...Array.from({ length: 9 }, (_, i) => i),
     ...Array.from({ length: 18 }, (_, i) => i + 0x0e), ...Array.from({ length: 33 }, (_, i) => i + 0x7f)];
@@ -269,6 +269,11 @@ test("Accounts declines ambiguous structured envelopes, even when the table reco
     assert.notEqual(altered, printed, name);
     assert.ok(parseGroupedStatement(altered, "GBP") === undefined, name);
   }
+  const splitNote = printed.replace(/^(Fixture Holder +)(Opening Balance.*)\n(42 Example Approach +)(Payments In.*)\n(Exampleton ZY1 9ZZ +)(Payments Out.*)$/mu,
+    (_, left1: string, right1: string, left2: string, right2: string, left3: string, right3: string) =>
+      ["All transactions in".padEnd(left1.length) + right1, " ".repeat(left2.length) + right2, "rub for this period".padEnd(left3.length) + right3].join("\n"));
+  assert.notEqual(splitNote, printed);
+  assert.ok(parseGroupedStatement(splitNote, "GBP") === undefined, "an unfinished unit declaration cannot cross summary-only rows");
   const legacy = groupedText(groupedPdf());
   for (const amount of ["635", "６３５"]) {
     assert.ok(parseGroupedStatement(legacy.replace("Use the contact form in all cases.", `Wire Sample payment ${amount}`), "GBP") === undefined);

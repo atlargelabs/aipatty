@@ -80,9 +80,10 @@ const ordinaryCodeWords = new Set(["all", "bam", "bob", "cad", "cop", "cup", "ge
 const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
 const codeToken = "[A-Z][A-Z0-9]{2,4}";
 const paymentLabels = "transactions?|payments?|debits?|credits?";
-const unitConnector = "(?: *[:=–—−-] *| +(?:(?:can|may|must|should|will) +)?uses? +|" +
-  " +(?:(?:is|are|was|were|(?:can|may|must|should|will) +be) +)?(?:(?:made|booked|posted|processed|paid|charged) +)?(?:in|as) +)";
-const transactionUnitCode = new RegExp(`\\b(?:${paymentLabels})${unitConnector}(?:[\\[(] *)?(${sterling}|${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "giu");
+const unitConnector = "(?: *[:=–—−-]| +(?:(?:can|may|must|should|will) +)?uses?\\b|" +
+  " +(?:(?:is|are|was|were|(?:can|may|must|should|will) +be) +)?(?:(?:made|booked|posted|processed|paid|charged) +)?(?:in|as)\\b)";
+const transactionUnitCode = new RegExp(`\\b(?:${paymentLabels})${unitConnector} *(?:[\\[(] *)?(${sterling}|${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "giu");
+const unfinishedUnit = new RegExp(`(?:(?:^|[.!?:;] +)(?:All +)?|\\bAll +)(?:${paymentLabels})${unitConnector}(?: *[\\[(])? *$`, "iu");
 const leadingUnitCode = new RegExp(`^(?:(in|as|uses?) +)?(${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "iu");
 // Don't turn conjunctions, dates or common modifiers in payment prose into unit codes.
 // "Payments In and Payments Out" and "payments in the app" are not unit claims.
@@ -101,8 +102,18 @@ const unitQualifier = new RegExp(`\\b(?:(?:account|statement)(?: +(?:details|sum
 const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
 const accountTitle = "(?:(?:current|savings|checking) +)?(?:account|statement)";
 // A known denomination can precede product wording without relying on the product's name.
-const namedForeignTitle = new RegExp(`\\b(?:${unitName}|${[...currencyCodes].join("|")}) +` +
-  `(?:[\\p{L}][\\p{L}'’&-]* +){0,5}(?:account|statement)\\b(?: +details)?(?:$| *[:(–—-])`, "iu");
+const namedForeignTitle = new RegExp(`\\b(${unitName}|${[...currencyCodes].join("|")}) +` +
+  `(?:[\\p{L}][\\p{L}'’&-]* +){0,5}?(?:account|statement)\\b`, "giu");
+const ordinaryAccountReference = (text: string, prefix: string, end: number) =>
+  /^all account$/iu.test(prefix) && /^ +(?:holders?|owners?|users?)\b/iu.test(text.slice(end));
+function hasForeignTitle(text: string) {
+  return [...text.matchAll(namedForeignTitle)].some(match => {
+    // Restrict loose word sequences to heading context, not a mention in mid-sentence.
+    const prefix = text.slice(0, match.index);
+    if (prefix && !/^(?:[\p{Lu}][\p{L}'’&-]* +){1,4}$/u.test(prefix)) return false;
+    return !ordinaryAccountReference(text, match[0], match.index + match[0].length);
+  });
+}
 const titlePrefixCode = new RegExp(`\\b(${codeToken}) +${accountTitle}\\b(?: +details)?`, "giu");
 const titleSuffixUnit = new RegExp(`\\b${accountTitle}(?: +details)? *[:=–—−-] *(${sterling}|${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "giu");
 function validTitleCode(code: string, endsTitle: boolean) {
@@ -126,10 +137,13 @@ const bareForeignCode = (text: string) => [...text.matchAll(bareCurrencyCode)].s
   currencyCodes.has(code.toUpperCase()) && (code === code.toUpperCase() || !ordinaryCodeWords.has(code.toLowerCase())));
 // An unmistakable code can occur in prose without a particular verb or punctuation.
 // For word-like codes use ISO capitalization or an explicit denomination context.
-const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.test(text) && !namedForeignTitle.test(text) &&
+const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.test(text) && !hasForeignTitle(text) &&
   !bareForeignCode(text) && !hasForeignCode(text, markedCurrencyCode) &&
   !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, statedUnitCode) && !unverifiedTransactionUnit(text) &&
-  [...text.matchAll(titlePrefixCode)].every(match => validTitleCode(match[1], match.index + match[0].length === text.length)) &&
+  [...text.matchAll(titlePrefixCode)].every(match => {
+    const end = match.index + match[0].length;
+    return validTitleCode(match[1], end === text.length) || ordinaryAccountReference(text, match[0], end);
+  }) &&
   [...text.matchAll(titleSuffixUnit)].every(([, unit]) => sterlingUnit.test(unit)) &&
   [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") &&
     sterlingUnit.test(unit.trimStart().replace(/^(?:in|as) +/iu, "")));
@@ -157,6 +171,11 @@ function ambiguousRegions(rows: Cell[][]) {
     // No envelope slot needs more cells than a split pair of labels and values plus an
     // independent margin. Bound the scan before comparing adjoining fragments.
     if (fields.length > 5) return true;
+    // A complete summary caption/value pair is not a denomination fragment. Otherwise an
+    // unresolved unit label must fall back, even if an unrelated column fills the next row.
+    const openFields = fields.filter((field, i) => !fields[i + 1] || !summaryLabel.test(field.text) ||
+      !summaryLine.test(`${field.text} ${fields[i + 1].text}`));
+    if (openFields.some(field => unfinishedUnit.test(field.text))) return true;
     // An adjacent fragment can complete a denomination claim, even with a hanging indent.
     if (fields.some((field, i) => {
       const unit = leadingUnitCode.exec(field.text);
@@ -166,10 +185,7 @@ function ambiguousRegions(rows: Cell[][]) {
           /(?:\b(?:in|as)|[:=])$/iu.test(slot) && currencyCue(slot);
       });
     })) return true;
-    // A right-aligned value completes its summary caption on this physical line.
-    // Don't join that caption to the next line (which may start in another column).
-    previous = fields.filter((field, i) => !fields[i + 1] || !summaryLabel.test(field.text) ||
-      !summaryLine.test(`${field.text} ${fields[i + 1].text}`));
+    previous = openFields;
   }
   return false;
 }
