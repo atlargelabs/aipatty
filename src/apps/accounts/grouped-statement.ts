@@ -78,15 +78,17 @@ const currencyCodes = new Set(Intl.supportedValuesOf("currency").filter(code => 
 const currencyNames = new Intl.DisplayNames("en-GB", { type: "currency" });
 const nonSterlingNames = [...currencyCodes].map(code => currencyNames.of(code)!.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
 const namedCurrency = new RegExp(`\\b(?:${nonSterlingNames.join("|")}|dollar|euro|yen|yuan|franc|rupee)s?\\b`, "iu");
-const declaredCode = /(?:[([] *([a-z]{3}) *[)\]]|\b(?:currency|account in|statement in) *:? +([a-z]{3})\b|\b([a-z]{3}) +(?:(?:current|savings) +)?(?:currency|account|statement)\b)/giu;
+const declaredCode = /(?:[\[(] *([a-z]{3}) *[)\]]|\b(?:(?:currency|denomination|ccy)(?: +code)?(?: +is)? *[:=]? *|(?:in|as) +)([a-z]{3})\b|\b((?!all +amounts\b)[a-z]{3}) +(?:(?:current|savings) +)?(?:currency|amounts|account|statement)\b)/giu;
 // Outside the table, don't treat lines with date, amount or heading cues as metadata or prose.
 const tableCue = /(?:\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b|^(?:\d{1,2} +[A-Za-z]{3,}\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b|Statement +(period|date)\b|Currency\b)|(?:^|\s)[-+£]?\d[\d,]*[.,]\d{1,3}(?![\d%]))/iu;
 const plain = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text);
-const foreignCurrency = (text: string) => [...text.matchAll(/\b[A-Z]{3}\b/gu)].some(m => currencyCodes.has(m[0]));
-function foreignTitle(text: string) {
-  const label = /\bcurrency *: *(.*)$/iu.exec(text)?.[1];
-  return label !== undefined && !/^(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)$/iu.test(label) || namedCurrency.test(text) ||
+function foreignCurrency(text: string) {
+  return [...text.matchAll(/\b[A-Z]{3}\b/gu)].some(m => currencyCodes.has(m[0])) ||
     [...text.matchAll(declaredCode)].some(([, bracket, after, before]) => currencyCodes.has((bracket ?? after ?? before).toUpperCase()));
+}
+function foreignTitle(text: string) {
+  const label = /\b(?:currency|denomination|ccy) *[:=] *(.*)$/iu.exec(text)?.[1];
+  return label !== undefined && !/^(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)$/iu.test(label) || namedCurrency.test(text);
 }
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string] };
@@ -102,7 +104,7 @@ function textColumns(lines: string[], grid: Layout): TextColumns | undefined {
     return { type: type.start - grid.date, details: details.start - grid.date };
   }
 }
-function preamble(lines: string[], summary: Summary, isPageLabel: (text: string) => boolean, continuation?: TextColumns) {
+function preamble(lines: string[], summary: Summary, isPageLabel: (text: string) => boolean, continuation?: [number, number]) {
   function note(text: string) {
     const total = summaryLine.exec(text);
     if (total) {
@@ -133,7 +135,8 @@ function preamble(lines: string[], summary: Summary, isPageLabel: (text: string)
     if (foreignTitle(text)) return false;
     if (note(text)) continue;
     const first = cells(line)[0];
-    if (continuation && (near(first.start, continuation.type) || near(first.start, continuation.details))) return false;
+    // Unlabelled text in either page's body columns might be an orphaned wrap, not metadata.
+    if (continuation && first.start >= continuation[0] && first.start <= continuation[1]) return false;
     // The statement summary can run beside a mailing address, with a visible gap between them.
     const rest = line.slice(first.end).trim();
     if (!plain(first.text) || pageLabel.test(text) || rest && !note(rest)) return false;
@@ -179,9 +182,11 @@ export function parseGroupedStatement(text: string, currency: Currency): Stateme
     if (info || initial !== undefined && !carried || !grid) return;
     // Use a dated transaction to establish type/details on this page. An entirely undated
     // continuation must still fit the last known text columns, relative to the Date heading.
-    columns = textColumns(lines.slice(head + 1), grid) ?? columns;
-    if (!columns || !preamble(lines.slice(0, head), summary, isPageLabel, initial === undefined ? undefined :
-      { type: grid.date + columns.type, details: grid.date + columns.details })) return;
+    const previous = columns;
+    columns = textColumns(lines.slice(head + 1), grid) ?? previous;
+    if (!columns || !preamble(lines.slice(0, head), summary, isPageLabel, previous && [
+      grid.date + Math.min(previous.type, columns.type) - 1, grid.date + Math.max(previous.details, columns.details) + 1,
+    ])) return;
     expectsTable = false;
     let opened = false, closed = false;
     let tx: { type: string; details: string[]; out?: Money; incoming?: Money; balance?: Money } | undefined;

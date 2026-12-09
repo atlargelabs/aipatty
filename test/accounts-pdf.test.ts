@@ -225,7 +225,8 @@ test("Accounts refuses uncertain grouped layouts locally and only calls the cons
   const { consent } = await disclose();
   const fallback = [splitRows[0]];
   const damages: Damage[] = ["opening", "closing", "checkpoint", "amount column", "amountless type", "orphan", "preamble orphan",
-    "info row", "info continuation", "no heading", "currency code", "currency name", "date", "summary", "page number"];
+    "preamble orphan from previous page", "info row", "info continuation", "no heading", "currency code", "currency name",
+    "amount currency", "date", "summary", "page number"];
   for (const [i, damage] of damages.entries()) {
     const pdf = groupedPdf(damage);
     assert.equal(parseGroupedStatement(groupedText(pdf), "GBP"), undefined, damage);

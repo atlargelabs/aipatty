@@ -23,8 +23,8 @@ const pdfDate = (iso: string, long: boolean) => `${Number(iso.slice(-2))} ${mont
 const pounds = (minor: number) => (minor / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "amountless type" | "orphan" |
-  "preamble orphan" | "info row" | "info continuation" | "no heading" | "currency code" | "currency name" |
-  "date" | "summary" | "page number" | "csv details";
+  "preamble orphan" | "preamble orphan from previous page" | "info row" | "info continuation" | "no heading" |
+  "currency code" | "currency name" | "amount currency" | "date" | "summary" | "page number" | "csv details";
 
 export function groupedPdf(damage?: Damage) {
   let running = groupedOpening;
@@ -43,9 +43,11 @@ export function groupedPdf(damage?: Damage) {
       damage === "currency name" ? "Synthetic Aster US Dollar Account" :
         `Synthetic Aster Current Account (${damage === "currency code" ? "hkd" : "GBP"})`,
       `Page ${page + 1} of ${damage === "page number" ? 6 : 5}`,
-      ...(page === 0 ? ["25 Jan to 11 Feb 2027", `Opening Balance    ${pounds(groupedOpening)}`, `Payments In    ${pounds(totalIn)}`,
+      ...(page === 0 ? [`All amounts are in ${damage === "amount currency" ? "usd" : "GBP"}`, "25 Jan to 11 Feb 2027",
+        `Opening Balance    ${pounds(groupedOpening)}`, `Payments In    ${pounds(totalIn)}`,
         `Payments Out    ${pounds(totalOut)}`, `Closing Balance    ${pounds(groupedClosing + (damage === "summary" ? 1 : 0))}`] : []),
       ...(page === 1 && damage === "preamble orphan" ? [left("", "", "Unbound detail before the repeated heading")] : []),
+      ...(page === 1 && damage === "preamble orphan from previous page" ? [" ".repeat(23) + "Unbound detail in the preceding grid"] : []),
       "", header,
       amounts(left(page ? "16 Jan 27" : "24 Jan 2027", "", "BALANCE BROUGHT FORWARD"), "", "",
         pounds(running + (page === 1 && damage === "opening" ? 1 : 0))),
