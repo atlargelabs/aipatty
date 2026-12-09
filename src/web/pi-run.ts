@@ -160,7 +160,7 @@ interface ToolRow {
   loads: (() => void)[];
   start?: Tool;
   end?: Tool;
-  linked: Set<string>;
+  linked: Map<string, HTMLButtonElement>;
 }
 
 const unmatched = {
@@ -210,7 +210,7 @@ class Timeline {
     const row: ToolRow = {
       node: details, status: add(summary, "span", "", "run-tool-status"),
       args: add(content, "div"), result: add(content, "div"), links: add(content, "div", "", "run-tool-links"),
-      loads: [], linked: new Set(),
+      loads: [], linked: new Map(),
     };
     add(row.args, "p", this.earlier ? "No matching arguments in this tail. Browse from start for earlier records." : "Arguments not recorded.", "run-muted");
     add(row.result, "p", "", "run-muted");
@@ -284,10 +284,15 @@ class Timeline {
     for (const row of this.delegateRows) {
       for (const job of row.end?.jobs ?? []) {
         const item = jobs.get(job);
-        if (!item || job === this.ctx.job || row.linked.has(job)) continue;
-        row.linked.add(job);
-        const control = button(row.links, "Open delegate log · " + (item.name ?? job), from => this.drill(job, from), "run-link");
-        control.title = job;
+        if (!item || job === this.ctx.job) continue;
+        const label = "Open delegate log · " + (item.name ?? job);
+        const existing = row.linked.get(job);
+        if (existing) text(existing, label);
+        else {
+          const control = button(row.links, label, from => this.drill(job, from), "run-link");
+          control.title = job;
+          row.linked.set(job, control);
+        }
       }
     }
   }

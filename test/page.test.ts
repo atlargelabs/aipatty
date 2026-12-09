@@ -1634,6 +1634,7 @@ test("child continuations preserve reading and pinning across tabs, and resume a
   const firstPage = rows("First attempt", 45) + jsonLines(startTool("notes", "read", { path: "synthetic-notes.md" }));
   await writeFile(join(job, first), firstPage);
   await writeFile(join(job, "job.json"), "{partial metadata");
+  await writeFile(join(runDir, "events.jsonl"), jsonLine(endTool("delegate-fixture", "delegate", { details: { delegateResult: { id: viewJob } } })));
 
   const browser = await openBrowser(t);
   await browser.viewport(1100, 580);
@@ -1660,7 +1661,13 @@ test("child continuations preserve reading and pinning across tabs, and resume a
   await click('.toolResult button[data-action="openPane"]');
   await shows("Open delegate log · " + viewJob);
   await shows("job metadata unreadable");
-  await click(`${scope} .run-delegate button`);
+  await click(`${stream} .run-group > summary`);
+  await click(`${stream} .run-row > summary`);
+  const link = `${stream} .run-tool-links button`;
+  assert.equal(await browser.evaluate(`{
+    window.initialDelegateLink = document.querySelector('${link}'); window.initialDelegateLink.textContent;
+  }`), "Open delegate log · " + viewJob);
+  await click(link);
   await atLatest("First attempt row 45.");
   await shows("Job metadata unreadable");
   await click(`${stream} .run-group > summary`);
@@ -1759,6 +1766,9 @@ test("child continuations preserve reading and pinning across tabs, and resume a
   const latest = await atLatest("Settled backlog row 183.");
   assert.equal((latest.text.match(/Settled backlog row \d+\./g) ?? []).length, 183);
   assert.equal(await browser.evaluate(`window.cachedChild === document.querySelector('${stream} .run-prose')`), true);
+  await click("#pi-run-back");
+  await until(() => browser.evaluate(`document.querySelector('${link}').textContent === 'Open delegate log · Synthetic delegate'`));
+  assert.equal(await browser.evaluate(`document.activeElement === window.initialDelegateLink && window.initialDelegateLink === document.querySelector('${link}')`), true);
   assert.deepEqual(browser.errors, []);
 });
 
