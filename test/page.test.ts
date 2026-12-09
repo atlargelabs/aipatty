@@ -1358,6 +1358,23 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
   await sleep(1800);
   assert.equal((await requests()).length, count);
   assert.equal(await browser.evaluate(`document.querySelector('#pi-run').hidden`), true);
+
+  await root.commit(async tx => {
+    await tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage([
+      fauxToolCall("pi", { task: "Refused task" }, { id: "refused" }),
+    ], { stopReason: "toolUse" })] });
+    (await tx.doc(LiveDoc, root.id)).tools = [{ name: "pi", callId: "refused", status: "pending" }];
+  }, ctx);
+  await until(() => browser.evaluate(`!!document.querySelector(${JSON.stringify(liveRun)})`));
+  await click(liveRun);
+  await until(banner, text => text.includes("Waiting for this call"));
+  await root.commit(async tx => {
+    await tx.appendEntry(root.id, { kind: "test", model: [{ role: "toolResult", toolName: "pi", toolCallId: "refused", content: [{ type: "text", text: "Refused" }], timestamp: 0, isError: true }] });
+    (await tx.doc(LiveDoc, root.id)).tools = [{ name: "pi", callId: "refused", status: "done" }];
+  }, ctx);
+  await until(banner, text => text.includes("did not start a Pi run"));
+  assert.doesNotMatch((await pane()).text, /Loading/);
+  assert.equal((await requests()).length, count);
   assert.deepEqual(browser.errors, []);
 });
 
@@ -1476,9 +1493,10 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
   assert.doesNotMatch(await visible(), /Reminder example is valid|Pending result/);
   await chooseLog("");
   await shows("Type check passed. Reminder example is valid.");
-  await click("#pi-run-back");
-  assert.equal(await browser.evaluate(`window.parentDetails.open && document.activeElement === document.querySelector('${scope} .run-delegate button')`), true);
-
+  const continuation = "child-1767319201000.log";
+  await click("#pi-run-files");
+  await writeFile(join(job, continuation), jsonLines(proseEvent("I continued the check after reviewing the Markdown example."),
+    startTool("test", "bash", { command: "npm run check" })) + childEnd);
   await writeFile(join(job, "job.json"), JSON.stringify({ id: viewJob, profileName: "worker", execution: "stopped",
     invocation: { name: "release-check", task: "Verify the Calendar reminder example." }, summary: "The reminder example and type check passed.",
     finishedAt: "2026-01-02T10:01:00Z", usage: { input: 1024, output: 76, cost: 0.02 } }));
@@ -1488,6 +1506,14 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
     usage: { cost: { total: 0.05 } }, usageComplete: true });
   active = false;
   await shows("completed");
+  assert.equal(await browser.evaluate(`window.childDetails.open && !window.childDetails.getClientRects().length`), true);
+  await click("#pi-run-timeline");
+  await shows("I continued the check");
+  await click(`${stream} .run-group > summary`);
+  await click(`${parentTool} > summary`);
+  await shows("Type check passed. Reminder example is valid.");
+  await click("#pi-run-back");
+  assert.equal(await browser.evaluate(`window.parentDetails.open && document.activeElement === document.querySelector('${scope} .run-delegate button')`), true);
   await shows("example passed verification");
   const exactCall = `${stream} .run-row:nth-child(2)`;
   await click(`${exactCall} > summary`);
@@ -1517,7 +1543,7 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
   await browser.allowDownloads(downloads);
   await browser.evaluate(`document.querySelector('${parentTool} a.run-download').focus()`);
   await browser.key("Enter");
-  const saved = await until(() => readFile(join(downloads, viewChild), "utf8").catch(() => ""));
+  const saved = await until(() => readFile(join(downloads, continuation), "utf8").catch(() => ""));
   assert.equal(saved, jsonLine(startTool("test", "bash", { command: "npm run check" })));
   await click("#pi-run-back");
   assert.equal(await browser.evaluate(`document.activeElement === document.querySelector('${exactCall} .run-tool-links button') && window.parentDetails.open`), true);

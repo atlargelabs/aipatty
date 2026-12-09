@@ -302,6 +302,7 @@ interface Scope {
   mode: LogMode;
   logNamesKey?: string;
   followNewest: boolean;
+  newestChild?: string;
   logBody: HTMLElement;
   logMessage: HTMLElement;
   browseStart: HTMLButtonElement;
@@ -386,7 +387,7 @@ export function createRunInspector(options: Options) {
     current.width = width;
     current.height = height;
     current.bottom = bottom();
-    const hidden = current.scope.section !== "timeline" || (atBottom() && !current.scope.stream?.more);
+    const hidden = current.scope.section !== "timeline" || (atBottom() && !current.scope.stream?.more && !nextChild(current.scope));
     if (hidden && document.activeElement === jump) view.focus({ preventScroll: true });
     hide(jump, hidden);
   }
@@ -433,7 +434,7 @@ export function createRunInspector(options: Options) {
     browseStart.title = "Earlier records are not included in this tail view";
     browseStart.hidden = true;
     const logBody = add(timeline, "div");
-    const logMessage = add(timeline, "p", "Loading recorded activity…", "run-muted");
+    const logMessage = add(timeline, "p", "", "run-muted");
     const loadMore = button(timeline, "Load next event page", () => {
       if (current) { stopRequest(current); void poll(current, true); }
     });
@@ -477,6 +478,20 @@ export function createRunInspector(options: Options) {
     }
     stream.node.hidden = false;
     scope.stream = stream;
+  }
+
+  function nextChild(scope: Scope) {
+    return scope.followNewest && scope.mode === "latest" && scope.newestChild !== scope.stream?.file ? scope.newestChild : undefined;
+  }
+
+  function selectNewest(o: Open) {
+    const file = nextChild(o.scope);
+    if (!file) return false;
+    selectLog(o, o.scope, file);
+    text(o.scope.logMessage, "Loading newest child log…");
+    view.scrollTop = view.scrollHeight;
+    syncJump();
+    return true;
   }
 
   function chooseMode(o: Open, mode: LogMode) {
@@ -570,6 +585,7 @@ export function createRunInspector(options: Options) {
     if (page) selectLog(o, scope, page.file);
     const logs = childFiles(snapshot.files);
     const latest = logs.at(-1);
+    scope.newestChild = latest;
     const logKey = JSON.stringify(logs);
     if (scope.job && logKey !== scope.logNamesKey) {
       scope.logNamesKey = logKey;
@@ -624,9 +640,7 @@ export function createRunInspector(options: Options) {
       const liveFollow = scope.mode === "latest" && scope.section === "timeline" && atBottom() && !reading();
       keepPlace(() => draw(o, scope, snapshot, overview), scope.topOnDraw === true && scope.section === "timeline" && view.scrollTop === 0);
       scope.topOnDraw = false;
-      const latest = scope.job ? childFiles(snapshot.files).at(-1) : undefined;
-      if (scope.followNewest && scope.mode === "latest" && latest && latest !== scope.stream?.file && scope.section === "timeline" && atBottom() && !reading()) {
-        selectLog(o, scope, latest);
+      if (scope.section === "timeline" && atBottom() && !reading() && selectNewest(o)) {
         drain = true;
       } else {
         // A final write can span another page. A live reader should reach it without clicking after settlement.
@@ -672,6 +686,7 @@ export function createRunInspector(options: Options) {
     text($("pi-run-back"), !previous?.job ? "← Parent run" : "← Back to delegate");
     text($("pi-run-context"), scope.job ? o.jobs.get(scope.job)?.name ?? "Delegate job" : "");
     section(scope);
+    if (!scope.loaded) text(scope.logMessage, "Loading recorded activity…");
     void poll(o);
   }
 
@@ -704,6 +719,7 @@ export function createRunInspector(options: Options) {
     if (o.active) o.scope.mode = "latest";
     $("pi-run-sections").hidden = false;
     status("Loading Pi run…");
+    text(o.scope.logMessage, "Loading recorded activity…");
     void poll(o);
   }
 
@@ -718,7 +734,11 @@ export function createRunInspector(options: Options) {
   view.addEventListener("scroll", () => syncJump(true));
   new ResizeObserver(() => syncJump(true)).observe(pane);
   jump.addEventListener("click", () => {
-    if (current?.scope.stream?.more) chooseMode(current, "latest");
+    const o = current;
+    if (o && selectNewest(o)) {
+      stopRequest(o);
+      void poll(o);
+    } else if (o?.scope.stream?.more) chooseMode(o, "latest");
     else { view.scrollTop = view.scrollHeight; syncJump(); }
   });
   $("pi-run-close").addEventListener("click", options.onClose);
@@ -732,11 +752,16 @@ export function createRunInspector(options: Options) {
     }
   });
   for (const name of ["timeline", "files"] as const) $("pi-run-" + name).addEventListener("click", () => {
-    const scope = current?.scope;
-    if (!scope || scope.section === name) return;
+    const o = current;
+    if (!o || o.scope.section === name) return;
+    const scope = o.scope;
     scope.scroll[scope.section] = view.scrollTop;
     scope.section = name;
     section(scope);
+    if (name === "timeline" && selectNewest(o)) {
+      stopRequest(o);
+      void poll(o);
+    }
   });
 
   return {
