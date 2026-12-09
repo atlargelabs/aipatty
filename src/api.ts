@@ -12,7 +12,7 @@ import { HttpError, jsonBody, pageHeaders, requireMethod, sendJson } from "./htt
 import { pageAssets, pageHtml, pageJs, pageModules } from "./page.ts";
 import { isPagesPath } from "./pages/index.ts";
 import { pagesLibraryApi } from "./pages/shared.ts";
-import { appCommand, appEntryKind, messageText, piRunApiPath, piRunId, shutdownHeader, streamState, streamUpdate, upgradeCommand, type StreamFrame } from "./protocol.ts";
+import { appCommand, appEntryKind, messageText, piRunApiPath, piRunId, piRunInspectionHeader, shutdownHeader, streamState, streamUpdate, upgradeCommand, type StreamFrame } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
 import { attachmentEntry, uploadIds, uploadName } from "./uploads.ts";
 import { brandAssets, brandFontPaths, brandHeaders } from "./web/brand.ts";
@@ -249,13 +249,47 @@ async function handleHttp(
     }
     return;
   }
-  if (pathname.startsWith(piRunApiPath)) {
+  if (pathname.startsWith(piRunApiPath) || rawPath.startsWith(piRunApiPath)) {
+    for (const [name, value] of Object.entries(pageHeaders)) res.setHeader(name, value);
+    res.setHeader("Cache-Control", "no-store");
     requireMethod(req, res, "GET");
-    const id = pathname.slice(piRunApiPath.length);
-    if (req.url !== pathname || !piRunId.test(id)) throw new HttpError(400, "Invalid Pi run ID");
-    const snapshot = await agent.runs.snapshot(id);
-    if (!snapshot) throw new HttpError(404, "Pi run archive unavailable (not found, removed, or missing its result record)");
-    sendJson(res, 200, snapshot);
+    const site = req.headers["sec-fetch-site"];
+    if (site === "cross-site" || site === "same-site") throw new HttpError(403, "Run inspection is same-origin only");
+    const [id, action, extra] = pathname.slice(piRunApiPath.length).split("/");
+    if (rawPath !== pathname || !piRunId.test(id) || extra !== undefined) throw new HttpError(400, "Invalid Pi run path");
+    if (action === undefined && req.url === pathname) {
+      const snapshot = await agent.runs.snapshot(id);
+      if (!snapshot) throw new HttpError(404, "Pi run archive unavailable (not found, removed, or missing its result record)");
+      sendJson(res, 200, snapshot);
+      return;
+    }
+    if (action !== "inspect" && action !== "preview" && action !== "download") throw new HttpError(400, "Unknown run inspection route");
+    if (site !== undefined && site !== "same-origin") throw new HttpError(403, "Run inspection is same-origin only");
+    const marker = req.headersDistinct[piRunInspectionHeader];
+    // A native download streams to disk without a giant Blob in the browser. Only a user-activated
+    // navigation from this origin (not opaque-origin Pages, a cross-site link, or a direct URL) can do this.
+    const download = action === "download" && site === "same-origin"
+      && req.headers["sec-fetch-mode"] === "navigate" && req.headers["sec-fetch-user"] === "?1";
+    if (!download && (marker?.length !== 1 || marker[0] !== "1")) throw new HttpError(403, "Missing run inspection request header");
+    const read = await agent.runs.inspect(id, action, searchParams);
+    if (read.inspection) {
+      sendJson(res, 200, read.inspection);
+    } else {
+      const { file, name, start, size, end, version } = read.artifact;
+      try {
+        res.writeHead(200, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${name}"`,
+          "Content-Length": size,
+          "X-Aipatty-Artifact-End": end,
+          "X-Aipatty-Artifact-Version": version,
+        });
+        if (size) await pipeline(file.createReadStream({ start, end: start + size - 1, autoClose: false }), res);
+        else res.end();
+      } finally {
+        await file.close();
+      }
+    }
     return;
   }
   // The root's model and thinking level, kept from step 1 for the CLI's defaults.

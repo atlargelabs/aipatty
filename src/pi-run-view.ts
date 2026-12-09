@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { eventText, githubLink } from "./pi-trace.ts";
 import { piRunId, runStatuses, type PiRunActivity, type PiRunSnapshot, type PiRunText } from "./protocol.ts";
@@ -10,7 +10,7 @@ const resultBytes = 256 * 1024;
 const stderrBytes = 12 * 1024;
 const maxActivity = 24;
 
-const absent = (error: NodeJS.ErrnoException) => {
+export const absent = (error: NodeJS.ErrnoException) => {
   if (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "ELOOP") return undefined;
   throw error;
 };
@@ -26,28 +26,59 @@ async function runDirectory(dataDir: string, runId: string): Promise<string | un
   return dir;
 }
 
-/** A bounded read of one regular log file. Never follow a spill path or wait for a pipe. */
-async function readLog(dir: string, name: "events.jsonl" | "stderr.log" | "result.json", limit: number, tail: boolean) {
-  const file = await open(join(dir, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(absent);
+export async function childDirectory(parent: string, name: string) {
+  const dir = join(parent, name);
+  if ((await lstat(dir).catch(absent))?.isDirectory() && await realpath(dir).catch(absent) === dir) return dir;
+}
+
+/** Basenames come from the archive allowlist. Check the path again after open, before reading from the descriptor. */
+export async function openRunLog(dir: string, name: string) {
+  const path = join(dir, name);
+  const before = await lstat(path).catch(absent);
+  if (!before?.isFile() || before.nlink !== 1 || await realpath(dir).catch(absent) !== dir) return undefined;
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(absent);
   if (!file) return undefined;
+  let keep = false;
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || (!tail && stat.size > limit)) return undefined;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino
+      || await realpath(dir).catch(absent) !== dir) return undefined;
+    const after = await lstat(path).catch(absent);
+    if (!after?.isFile() || after.nlink !== 1 || after.dev !== stat.dev || after.ino !== stat.ino) return undefined;
+    keep = true;
+    return { file, stat };
+  } finally {
+    if (!keep) await file.close();
+  }
+}
+
+export async function readAt(file: FileHandle, start: number, size: number) {
+  const buffer = Buffer.alloc(size);
+  const { bytesRead } = await file.read(buffer, 0, size, start);
+  return buffer.subarray(0, bytesRead);
+}
+
+/** A bounded read of one regular log file. Never follow a spill path or wait for a pipe. */
+export async function readLog(dir: string, name: string, limit: number, tail = false) {
+  const opened = await openRunLog(dir, name);
+  if (!opened) return undefined;
+  const { file, stat } = opened;
+  try {
+    if (!tail && stat.size > limit) return undefined;
     const size = Math.min(limit, stat.size);
-    const buffer = Buffer.alloc(size);
-    const { bytesRead } = await file.read(buffer, 0, size, tail ? stat.size - size : 0);
-    if (!tail && bytesRead !== size) return undefined;
-    return { text: buffer.toString("utf8", 0, bytesRead), truncated: stat.size > size || bytesRead !== size };
+    const buffer = await readAt(file, tail ? stat.size - size : 0, size);
+    if (!tail && buffer.length !== size) return undefined;
+    return { text: buffer.toString("utf8"), truncated: stat.size > size || buffer.length !== size };
   } finally {
     await file.close();
   }
 }
 
-function object(value: unknown): Record<string, unknown> | undefined {
+export function object(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function parse(text: string | undefined) {
+export function parse(text: string | undefined) {
   try { return text === undefined ? undefined : object(JSON.parse(text)); } catch { return undefined; }
 }
 
@@ -55,7 +86,7 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[]) {
   return allowed.find(item => item === value);
 }
 
-function clip(value: unknown, limit: number): PiRunText | undefined {
+export function clip(value: unknown, limit: number): PiRunText | undefined {
   return typeof value === "string" && value.length ? { text: value.slice(0, limit), truncated: value.length > limit } : undefined;
 }
 
@@ -141,9 +172,7 @@ function activityOf(log: PiRunText): NonNullable<PiRunSnapshot["activity"]> {
 }
 
 /** Inspect only the occupied slot or a run with a matching archived result, independent of the recovery cache. */
-export async function readPiRunSnapshot(
-  dataDir: string, repo: string, runId: string, activeSince: () => number | undefined,
-): Promise<PiRunSnapshot | undefined> {
+export async function readRunArchive(dataDir: string, repo: string, runId: string, activeSince: () => number | undefined) {
   if (!piRunId.test(runId)) return undefined;
   const startedAt = activeSince();
   const dir = await runDirectory(dataDir, runId);
@@ -158,6 +187,15 @@ export async function readPiRunSnapshot(
     if (!outcome || outcome.runId !== runId || !status || !count(copy?.taskId) || typeof copy?.reconciled !== "boolean") return undefined;
     snapshot = { runId, status, durationMs: count(outcome.durationMs), result: outcomeOf(outcome, repo) };
   }
+  return { dir, snapshot };
+}
+
+export async function readPiRunSnapshot(
+  dataDir: string, repo: string, runId: string, activeSince: () => number | undefined,
+): Promise<PiRunSnapshot | undefined> {
+  const archive = await readRunArchive(dataDir, repo, runId, activeSince);
+  if (!archive) return undefined;
+  const { dir, snapshot } = archive;
   if (dir) {
     const [events, stderr] = await Promise.all([
       readLog(dir, "events.jsonl", eventBytes, true), readLog(dir, "stderr.log", stderrBytes, true),

@@ -4,7 +4,7 @@ import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
@@ -13,11 +13,13 @@ import { startApi } from "../src/api.ts";
 import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
-import { messageText, piRunApiPath, upgradeEntryKind, type PiRunSnapshot } from "../src/protocol.ts";
+import { runInspector } from "../src/pi-run-inspect.ts";
+import { messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
 import { brandStylePath } from "../src/web/brand.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fauxPages, pagesBrowserFixture } from "./fixtures/pages.ts";
+import { endTool, jsonLine, jsonLines, proseEvent, startTool, toolResultEvent, viewChild, viewJob, viewRun } from "./fixtures/pi-run-view.ts";
 import { archivedPiRun, checkout, fauxConfig, fixture, realConfig, until } from "./helpers.ts";
 
 const health = { ok: true as const, commit: "test", startedAt: "now", version: "0" };
@@ -1032,9 +1034,11 @@ test("Pi calls open the exact archive across pages and forks, without rebuilding
   const first = "20260101T010101-aaaaaaaa", second = "20260101T020202-bbbbbbbb", missing = "20260101T030303-cccccccc";
   const duplicate = "20260101T040404-dddddddd";
   const markup = '<img src="x" onerror="window.bad = true">';
-  const firstArchive = await archivedPiRun(dir, first, { summary: "First archive " + markup }, JSON.stringify({
-    type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Visible activity" }] },
-  }) + "\n");
+  const firstArchive = await archivedPiRun(dir, first, { summary: "First archive " + markup }, jsonLines(
+    proseEvent("Visible activity"), ...Array.from({ length: 58 }, (_, i) => proseEvent(`Activity line ${i + 1}`)),
+    startTool("later", "read", { path: "page-boundary.md" }), endTool("later", "read", { content: [{ type: "text", text: "In the next page" }] }),
+    ...Array.from({ length: 18 }, (_, i) => proseEvent(`Activity line ${i + 59}`)),
+  ));
   await writeFile(join(firstArchive, "stderr.log"), "x".repeat(15_000) + "recent diagnostic");
   await archivedPiRun(dir, second, { summary: "Second archive", status: "failed", durationMs: 65_000 });
   await archivedPiRun(dir, duplicate, { summary: "Duplicate-ID archive" });
@@ -1119,11 +1123,19 @@ test("Pi calls open the exact archive across pages and forks, without rebuilding
   const content = await shows("First archive");
   assert.match(content, /completed · 0m 2s/);
   assert.ok(content.includes(markup) && content.includes("Visible activity"));
-  assert.match(content.trimEnd(), /Pi stderr\[Earlier stderr omitted\][^]*recent diagnostic$/);
-  assert.equal(await browser.evaluate(`(() => {
-    const view = document.querySelector('#pi-run-view');
-    return view.scrollTop > 0 && view.scrollHeight - view.clientHeight - view.scrollTop < 2;
-  })()`), true);
+  await shows("More recorded events");
+  assert.doesNotMatch(await paneText(), /Activity line 76/);
+  await browser.evaluate(`document.querySelector('.run-group > summary').click()`);
+  assert.match(await browser.evaluate<string>(`document.querySelector('#pi-run-view').innerText`), /Result not loaded/);
+  await browser.evaluate(`document.querySelector('#pi-run-jump').click()`);
+  await shows("Activity line 76");
+  assert.equal(await browser.evaluate(`document.querySelector('#pi-run-view').innerText.includes('Visible activity')`), false);
+  await browser.evaluate(`document.querySelector('.run-browse').click()`);
+  await until(() => browser.evaluate(`document.querySelector('#pi-run-view').innerText.includes('Visible activity')`));
+  await browser.evaluate(`document.querySelector('#pi-run-files').click();
+    [...document.querySelectorAll('.run-artifacts summary')].find(row => row.textContent.includes('Pi stderr')).click()`);
+  await shows("recent diagnostic");
+  assert.equal(await browser.evaluate(`document.querySelector('.run-artifacts details[data-present="false"]') !== null`), true);
   assert.equal(await browser.evaluate(`(${chatOffset}) === window.entryOffset`), true);
   assert.equal(await browser.evaluate(`!!document.querySelector('#pi-run img') || !!window.bad`), false);
   assert.equal(await browser.evaluate(`document.querySelector('main').getBoundingClientRect().right <= document.querySelector('#pi-run').getBoundingClientRect().left`), true);
@@ -1157,7 +1169,7 @@ test("Pi calls open the exact archive across pages and forks, without rebuilding
   assert.deepEqual(browser.errors, []);
 });
 
-test("the Pi run pane follows snapshots, freezes while reading, and stops watching", { skip: !chrome, timeout: 60_000 }, async t => {
+test("the Pi run pane follows appended events, keeps its reading position, and stops watching", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(fauxConfig(await fixture(t)));
   const api = await startApi(host, health, 0);
   t.after(async () => { await api.close(); await host.close(); });
@@ -1191,22 +1203,22 @@ test("the Pi run pane follows snapshots, freezes while reading, and stops watchi
   let count = 0;
   const next = async (id = first) => {
     const seen = await until(requests, paths => paths.length > count);
-    assert.equal(seen[count++], piRunApiPath + id);
+    assert.equal(new URL(seen[count++], 'http://localhost').pathname, piRunApiPath + id + "/inspect");
     assert.equal(seen.length, count);
   };
-  const reply = (body: PiRunSnapshot | { error: string }, status = 200, index = count - 1) =>
+  const reply = (body: PiRunInspection | { error: string }, status = 200, index = count - 1) =>
     browser.evaluate(`window.runRequests[${index}].reply(Response.json(${JSON.stringify(body)}, { status: ${status} }))`);
-  const snapshot = (labels: string[], { runId = first, status = "running", truncated = false }: {
-    runId?: string; status?: PiRunSnapshot["status"]; truncated?: boolean;
-  } = {}): PiRunSnapshot => ({
-    runId, status, activity: { truncated, incomplete: false, items: labels.map(label => ({
-      kind: "text", output: { text: Array.from({ length: 40 }, (_, i) => `${label} ${i}`).join("\n"), truncated: false },
-    })) },
+  const snapshot = (label: string, cursor: number, { runId = first, status = "running" }: {
+    runId?: string; status?: PiRunInspection["status"];
+  } = {}): PiRunInspection => ({
+    runId, status, files: [], page: { file: "events.jsonl", version: "1-1-1", cursor: `1-1-1:${cursor}:${cursor}`, more: false, partial: false, events: [{
+      kind: "text", output: { text: Array.from({ length: 40 }, (_, i) => `${label} ${i}`).join("\n"), truncated: false }, start: cursor - 1, end: cursor,
+    }] },
   });
   const pane = () => browser.evaluate<{ text: string; top: number; bottom: boolean; jump: boolean }>(`(() => {
     const view = document.querySelector('#pi-run-view');
     return { text: view.textContent, top: view.scrollTop,
-      bottom: view.scrollHeight - view.clientHeight - view.scrollTop < 2,
+      bottom: view.scrollHeight - view.clientHeight - view.scrollTop <= 4,
       jump: !document.querySelector('#pi-run-jump').hidden };
   })()`);
   const banner = () => browser.evaluate<string>(`document.querySelector('#pi-run > .run-status').textContent`);
@@ -1230,55 +1242,63 @@ test("the Pi run pane follows snapshots, freezes while reading, and stops watchi
   }, ctx);
   await next();
   assert.equal(await browser.evaluate("window.liveButton.isConnected"), true, "a change of the live state keeps the card's button");
-  const initialSnapshot = snapshot(["first output"]);
+  const initialSnapshot = snapshot("first output", 1);
+  initialSnapshot.page!.earlier = true;
   await reply({ ...initialSnapshot, durationMs: 1000 });
   const initial = await atLatest("first output 39");
   await browser.viewport(1100, 470);
   assert.ok((await atLatest("first output 39")).top > initial.top);
-  await browser.evaluate(`window.logBeforeTick = document.querySelector('#pi-run-data pre');
+  await browser.evaluate(`window.logBeforeTick = document.querySelector('#pi-run-data .run-prose');
     window.statusBeforeTick = document.querySelector('#pi-run-message').firstChild`);
   await next();
+  assert.match((await requests()).at(-1)!, /cursor=1-1-1%3A1%3A1$/);
   await reply({ ...initialSnapshot, durationMs: 2500 });
   await until(banner, text => text.includes("running · 0m 2s"));
   assert.equal(await browser.evaluate("window.logBeforeTick.isConnected && window.statusBeforeTick.isConnected"), true);
   await next();
-  await reply(snapshot(["first output", "appended output"]));
+  await reply(snapshot("appended output", 2));
   await atLatest("appended output 39");
 
   const reading = await pause();
-  await browser.evaluate(`window.reading = document.querySelector('#pi-run-data pre')`);
+  await browser.evaluate(`window.reading = document.querySelector('#pi-run-data .run-prose')`);
   await next();
-  await reply(snapshot(["superseded tail"], { truncated: true }));
+  await reply(snapshot("intermediate output", 3));
   await next();
   await reply({ error: "Temporary failure" }, 503);
   await next();
   assert.match(await banner(), /Retrying/);
-  assert.deepEqual(await pane(), reading);
-  await reply(snapshot(["latest tail"], { truncated: true }));
+  assert.equal((await pane()).top, reading.top);
+  await reply(snapshot("latest output", 4));
   await next();
-  assert.deepEqual(await pane(), reading);
+  assert.equal((await pane()).top, reading.top);
+  assert.equal((await pane()).jump, true);
   assert.equal(await browser.evaluate("window.reading.isConnected"), true);
   await browser.evaluate(`{
     const view = document.querySelector('#pi-run-view');
     view.scrollTop = view.scrollHeight - view.clientHeight - 2;
   }`);
-  const resumed = await atLatest("latest tail 39");
-  assert.doesNotMatch(resumed.text, /superseded tail|first output/);
-  assert.match(resumed.text, /Activity truncated/);
+  const resumed = await atLatest("latest output 39");
+  assert.match(resumed.text, /first output[^]*intermediate output[^]*latest output/);
 
   const beforeCompletion = await pause();
   // A slow request must not trigger a second one while still in flight.
   await sleep(1800);
   assert.equal((await requests()).length, count);
-  await reply(snapshot(["final tail"], { status: "completed" }));
+  await reply(snapshot("final output", 5, { status: "completed" }));
   await until(banner, text => text.includes("completed"));
   await sleep(1800);
   assert.equal((await requests()).length, count);
-  assert.deepEqual(await pane(), beforeCompletion);
+  assert.equal((await pane()).top, beforeCompletion.top);
   await browser.evaluate(`document.querySelector('#pi-run-jump').focus()`);
   await browser.key("Enter");
-  await atLatest("final tail 39");
+  await atLatest("final output 39");
   assert.equal(await browser.evaluate(`document.activeElement.id`), "pi-run-view");
+  await click(".run-browse");
+  await next();
+  assert.equal(new URL((await requests()).at(-1)!, 'http://localhost').search, "");
+  await reply(snapshot("start of saved log", 1, { status: "completed" }));
+  const beginning = await until(pane, value => value.text.includes("start of saved log"));
+  assert.equal(beginning.top, 0, "Browse from start stays at the top even when the first page overflows");
 
   const stale = count;
   await click(liveRun);
@@ -1286,17 +1306,59 @@ test("the Pi run pane follows snapshots, freezes while reading, and stops watchi
   await click(oldRun);
   await next(second);
   assert.equal(await browser.evaluate(`window.runRequests[${stale}].signal.aborted`), true);
-  await reply(snapshot(["other run"], { runId: second, status: "completed" }));
+  await reply(snapshot("other run", 1, { runId: second, status: "completed" }));
   const other = await atLatest("other run 39");
-  await reply(snapshot(["stale response"]), 200, stale);
+  await reply(snapshot("stale response", 1), 200, stale);
   await sleep(1800);
   assert.deepEqual(await pane(), other);
   assert.equal((await requests()).length, count);
 
   await click(liveRun);
   await next();
-  await reply(snapshot(["reopened"]));
+  const reopened = snapshot("reopened", 1);
+  reopened.page!.earlier = true;
+  await reply(reopened);
   await atLatest("reopened 39");
+  await click(".run-browse");
+  await next();
+  const history = snapshot("history page one", 1);
+  history.page!.more = true;
+  await reply(history);
+  await next();
+  assert.match((await requests()).at(-1)!, /\?overview=1$/);
+  await click("#pi-run-files");
+  await reply({ runId: first, status: "running", files: [] });
+  await next();
+  assert.match((await requests()).at(-1)!, /\?overview=1$/);
+  await click("#pi-run-timeline");
+  assert.equal((await pane()).top, 0);
+  const advance = ".run-timeline button:not([hidden])";
+  await browser.evaluate(`document.querySelector('${advance}').focus({ preventScroll: true })`);
+  await click(advance);
+  await next();
+  assert.match((await requests()).at(-1)!, /\?cursor=1-1-1%3A1%3A1$/);
+  const emptyWindow = snapshot("ignored", 2);
+  emptyWindow.page!.events = [];
+  emptyWindow.page!.more = true;
+  await reply(emptyWindow);
+  await next();
+  assert.match((await requests()).at(-1)!, /\?cursor=1-1-1%3A2%3A2$/);
+  await click(advance); // Cancel the seek without leaving the historical selection.
+  assert.equal(await browser.evaluate(`window.runRequests[${count - 1}].signal.aborted`), true);
+  await reply(snapshot("canceled response", 3));
+  await until(pane, value => value.text.includes("Scan canceled"));
+  assert.doesNotMatch((await pane()).text, /canceled response/);
+  await click(advance);
+  await next();
+  assert.match((await requests()).at(-1)!, /\?cursor=1-1-1%3A2%3A2$/, "retry from the last scanned window");
+  await reply(emptyWindow);
+  await until(pane, value => value.text.includes("cursor did not advance"));
+  assert.equal((await requests()).length, count);
+  await click(advance);
+  await next();
+  await reply(snapshot("history page two", 3));
+  await until(pane, value => value.text.includes("history page two"));
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
   // When the result is saved, its card takes the place of the live one, and the open pane stays on the run.
   await root.commit(async tx => {
     await tx.appendEntry(root.id, { kind: "test", model: [{
@@ -1311,13 +1373,700 @@ test("the Pi run pane follows snapshots, freezes while reading, and stops watchi
     ["Open Pi run", "Open Pi run · Current task"]);
   assert.equal(await browser.evaluate(`document.querySelector('#pi-run').hidden`), false);
   await next();
-  await reply(snapshot(["finished"], { status: "completed" }));
-  await atLatest("finished 39");
+  const settled = (label: string, cursor: number) => {
+    const page = snapshot(label, cursor, { status: "completed" });
+    page.page!.more = true;
+    return page;
+  };
+  await reply(settled("finished", 4));
+  await until(pane, state => state.text.includes("finished 39") && state.jump);
+  await click("#pi-run-jump");
+  await next();
+  assert.match((await requests()).at(-1)!, /\?tail=1$/);
+  assert.match((await pane()).text, /finished 39/, "a pending jump doesn't clear the window");
+  await reply({ error: "Synthetic tail failure" }, 503);
+  const failedJump = await until(pane, state => state.text.includes("Could not load latest activity"));
+  assert.match(failedJump.text, /finished 39/, "a failed jump doesn't clear the window");
+  assert.equal(failedJump.jump, true);
+  await click("#pi-run-jump");
+  await next();
+  assert.match((await requests()).at(-1)!, /\?tail=1$/);
+  await reply(settled("first catch-up page", 4));
+  await next();
+  const interrupted = await pause();
+  await reply(settled("second catch-up page", 5));
+  await until(pane, state => state.text.includes("second catch-up page 39"));
+  await sleep(350);
+  assert.equal((await pane()).top, interrupted.top);
+  assert.equal((await requests()).length, count, "scrolling back interrupts settled catch-up");
+
+  await click("#pi-run-jump");
+  await next();
+  const stalled = settled("same cursor", 5);
+  await reply(stalled);
+  await next();
+  await reply(stalled);
+  await sleep(350);
+  assert.equal((await requests()).length, count, "a repeated cursor stops automatic paging");
+  assert.equal((await pane()).jump, true, "the reader can still retry manually");
   await click("#pi-run-close");
   await sleep(1800);
   assert.equal((await requests()).length, count);
   assert.equal(await browser.evaluate(`document.querySelector('#pi-run').hidden`), true);
+
+  await root.commit(async tx => {
+    await tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage([
+      fauxToolCall("pi", { task: "Refused task" }, { id: "refused" }),
+    ], { stopReason: "toolUse" })] });
+    (await tx.doc(LiveDoc, root.id)).tools = [{ name: "pi", callId: "refused", status: "pending" }];
+  }, ctx);
+  await until(() => browser.evaluate(`!!document.querySelector(${JSON.stringify(liveRun)})`));
+  await click(liveRun);
+  await until(banner, text => text.includes("Waiting for this call"));
+  await root.commit(async tx => {
+    await tx.appendEntry(root.id, { kind: "test", model: [{ role: "toolResult", toolName: "pi", toolCallId: "refused", content: [{ type: "text", text: "Refused" }], timestamp: 0, isError: true }] });
+    (await tx.doc(LiveDoc, root.id)).tools = [{ name: "pi", callId: "refused", status: "done" }];
+  }, ctx);
+  await until(banner, text => text.includes("did not start a Pi run"));
+  assert.doesNotMatch((await pane()).text, /Loading/);
+  assert.equal((await requests()).length, count);
   assert.deepEqual(browser.errors, []);
+});
+
+test("Pi pairs oversized results and bounds automatic growth without stopping explicit history paging", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const config = fauxConfig(dir);
+  const host = await openHost(config);
+  let active = true;
+  const startedAt = Date.now();
+  const inspect = runInspector(dir, config.pi.repo, id => active && id === viewRun ? startedAt : undefined);
+  const requests: string[] = [];
+  const api = await startApi({ ...host, runs: { ...host.runs, inspect(id, action, query) {
+    if (action === "inspect") requests.push(query.toString());
+    return inspect(id, action, query);
+  } } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  await root.commit(async tx => {
+    (await tx.doc(LiveDoc, root.id)).tools = [{ name: "pi", callId: "long-live", status: "running", details: { runId: viewRun } }];
+  }, ctx);
+  const rows = (label: string, count: number) => jsonLines(...Array.from({ length: count }, (_, i) => proseEvent(`${label} ${i + 1}.`)));
+  const log = join(await archivedPiRun(dir, viewRun, { summary: "Synthetic long run finished." }, jsonLines(
+    proseEvent("First recorded activity"), startTool("both", "read", {}), endTool("both", "read", { output: "Done" }),
+    startTool("wrapper", "bash", {}), startTool("missing-status", "write", {}), startTool("later", "edit", { path: "synthetic-cap.md" }),
+  ) + rows("Initial activity", 55)), "events.jsonl");
+  const browser = await openBrowser(t);
+  await browser.viewport(1100, 580);
+  await browser.navigate(`http://127.0.0.1:${api.port}/`);
+  const opener = '#live .liveTool button[data-action="openPane"]';
+  await until(() => browser.evaluate(`!!document.querySelector(${JSON.stringify(opener)})`));
+  const stream = ".run-stream:not([hidden])";
+  const click = (selector: string) => browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const shows = (label: string) => until(() => browser.evaluate<string>("document.querySelector('#pi-run').innerText"), value => value.includes(label));
+  const statuses = () => browser.evaluate<string[]>(`Array.from(document.querySelectorAll('${stream} .run-tool-status'), el => el.textContent)`);
+  const prose = () => browser.evaluate<number>(`document.querySelectorAll('${stream} .run-prose').length`);
+  await click(opener);
+  await shows("Initial activity 55.");
+  assert.equal(requests[0], "tail=1");
+  assert.deepEqual(await statuses(), ["Finished", "Pending result", "Pending result", "Pending result"]);
+  const output = "Synthetic large output\n".repeat(12_000);
+  const duplicate = toolResultEvent("both", "read", output), wrapper = toolResultEvent("wrapper", "bash", output, true);
+  // Pi includes structuredContent only in the execution end, so its wrapper can carry readable status.
+  const failure = toolResultEvent("missing-status", "write", "Write failed", true);
+  const failedEnd = jsonLine(endTool("missing-status", "write", { content: failure.message.content, structuredContent: { output } }, true));
+  await appendFile(log, jsonLines({ ...duplicate, type: "message_start" }, duplicate, { ...wrapper, type: "message_start" }, wrapper)
+    + failedEnd + jsonLine(failure));
+  await until(statuses, labels => labels[2] === "Error");
+  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Error", "Pending result"], "use available status from the matching wrapper without guessing");
+  assert.equal(await browser.evaluate(`document.querySelectorAll('${stream} .run-log > .run-row').length`), 0, "no duplicate diagnostics");
+
+  await appendFile(log, rows("Catch-up activity", 526)); // 590 projected records including duplicate wrappers.
+  await shows("Catch-up activity 526.");
+  const failedRow = `${stream} .run-row:nth-child(3)`;
+  await click(`${stream} .run-group > summary`);
+  await click(`${failedRow} > summary`);
+  const recordedLength = await until(() => browser.evaluate<number>(`{
+    const links = document.querySelectorAll('${failedRow} .run-download');
+    const span = links.length === 2 ? new URL(links[1].href).searchParams : null;
+    span ? Number(span.get('end')) - Number(span.get('offset')) : 0;
+  }`));
+  assert.equal(recordedLength, Buffer.byteLength(failedEnd), "filling in status preserves the original execution result span");
+  await click(`${failedRow} > summary`);
+  const editRow = `${stream} .run-row:last-child`;
+  await click(`${editRow} > summary`);
+  await shows("synthetic-cap.md");
+  const top = await browser.evaluate<number>(`{
+    const view = document.querySelector('#pi-run-view');
+    window.readRow = view.querySelector('${editRow}'); window.readArgs = window.readRow.querySelector('pre');
+    window.readRow.querySelector('summary').focus({ preventScroll: true });
+    getSelection().setBaseAndExtent(window.readArgs.firstChild, 4, window.readArgs.firstChild, 14);
+    view.scrollTop = 100; view.scrollTop;
+  }`);
+  await appendFile(log, rows("Last retained activity", 10) + jsonLine(endTool("later", "edit", { output: "After the window" }))
+    + rows("Unrendered activity", 20));
+  await shows("Latest window is full");
+  assert.equal(await prose(), 591);
+  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Error", "Result not loaded"]);
+  assert.equal(await browser.evaluate(`window.readRow.open && window.readArgs.isConnected
+    && document.activeElement === window.readRow.querySelector('summary') && getSelection().anchorNode === window.readArgs.firstChild
+    && document.querySelector('#pi-run-view').scrollTop === ${top}`), true, "reaching the limit preserves reading and selection");
+
+  const stopped = requests.length;
+  await appendFile(log, rows("More recorded activity", 65));
+  await until(() => requests.length, n => n > stopped);
+  assert.ok(requests.slice(stopped).every(query => query === "overview=1"));
+  assert.equal(await prose(), 591, "overview polling does not accumulate timeline rows");
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
+  assert.equal(await browser.evaluate("document.querySelector('#pi-run-jump').hidden"), false, "Jump is available even at the bottom of a full window");
+  await click("#pi-run-jump");
+  await shows("More recorded activity 65.");
+  assert.equal(requests.at(-1), "tail=1");
+  assert.equal(await prose(), 60);
+  assert.equal(await browser.evaluate("window.readRow.isConnected"), false, "only the explicit jump replaces the live window");
+  await click(".run-browse");
+  await shows("First recorded activity");
+  assert.equal(requests.at(-1), "", "Browse fetches the start of the same log");
+
+  const nextPage = ".run-timeline > button:last-child";
+  for (let i = 0; !await browser.evaluate(`document.querySelector('${nextPage}').hidden`); i++) {
+    assert.ok(i < 25, "history paging makes progress");
+    await click(nextPage);
+    await until(() => browser.evaluate(`document.querySelector('${nextPage}').textContent !== 'Cancel scan'`));
+  }
+  await shows("More recorded activity 65.");
+  const historical = await prose();
+  // Arrive at EOF each time, so the historical stream would keep growing forever without the cap.
+  for (let i = 1; i <= 10; i++) {
+    await appendFile(log, rows(`Live page ${i}, row`, 57));
+    await shows(`Live page ${i}, row 57.`);
+  }
+  await shows("Automatic updates paused at the window limit");
+  assert.equal(await prose(), historical + 570, "history finishes the page containing the limit");
+  const paused = requests.length;
+  await appendFile(log, jsonLines(proseEvent("Recorded while history is paused"), startTool("not-recorded", "read", {})));
+  active = false;
+  await shows("Synthetic long run finished.");
+  assert.ok(requests.length > paused && requests.slice(paused).every(query => query === "overview=1"));
+  assert.equal(await prose(), historical + 570, "history also stops growing automatically, even on settlement");
+  await click(nextPage);
+  await shows("Recorded while history is paused");
+  assert.equal(await prose(), historical + 571, "manual paging resumes from exactly the last rendered page");
+  assert.equal((await statuses()).at(-1), "Result not recorded", "a settled EOF is final even after a capped seek");
+  assert.equal(await browser.evaluate(`document.querySelector('${nextPage}').hidden`), true);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("Pi inspection keeps live payloads in place and drills into the actual delegate archive", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const config = fauxConfig(dir);
+  const host = await openHost(config);
+  const startedAt = Date.now();
+  let active = true, polls = 0;
+  const inspect = runInspector(dir, config.pi.repo, id => active && id === viewRun ? startedAt : undefined);
+  const api = await startApi({ ...host, runs: { ...host.runs, inspect(id, action, query) {
+    if (action === "inspect") polls++;
+    return inspect(id, action, query);
+  } } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  const task = "Draft Calendar release notes and verify the Markdown example.";
+  await root.commit(async tx => {
+    await tx.appendEntry(root.id, { kind: "test", model: [{ role: "user", content: "Please draft the Calendar release notes and have a delegate verify the example.", timestamp: 0 }] });
+    await tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage([
+      { type: "text", text: "I’ll ask Pi to draft the notes and check the reminder example before handing them back." },
+      fauxToolCall("pi", { task }, { id: "calendar" }),
+    ], { stopReason: "toolUse" })] });
+    await tx.appendEntry(root.id, { kind: "test", model: [{
+      role: "toolResult", toolName: "pi", toolCallId: "calendar", timestamp: 0, isError: false, details: { runId: viewRun },
+      content: [{ type: "text", text: "The release notes describe the new reminder layout. The delegate verified the Markdown example and the project checks passed." }],
+    }] });
+  }, ctx);
+  const runDir = join(dir, "logs", "runs", viewRun);
+  const job = join(runDir, "delegates", viewJob);
+  await mkdir(job, { recursive: true });
+  const events = join(runDir, "events.jsonl"), child = join(job, viewChild);
+  const parentEnd = jsonLine(endTool("read-notes", "read", { content: [{ type: "text", text: "Calendar reminders: choose 5, 10, or 30 minutes before an event." }] }));
+  const delegateStart = startTool("calendar-review", "delegate", { profile: "worker", name: "release-check", task: "Verify the Calendar reminder example." });
+  await writeFile(events, jsonLines(proseEvent("I’ll review the draft and ask a delegate to verify the example."),
+    startTool("read-notes", "read", { path: "docs/calendar-release-notes.md" })) + parentEnd.slice(0, -3));
+  const firstPromptPage = (task + "\n" + "Synthetic prompt line\n".repeat(500)).padEnd(32_767, " ");
+  const secondPromptPage = "☃ second preview page\n" + "Synthetic continuation line\n".repeat(100);
+  await writeFile(join(runDir, "prompt.md"), firstPromptPage + secondPromptPage);
+  await writeFile(join(job, "prompt.md"), "Verify the Calendar reminder example.");
+  const childEnd = jsonLine(endTool("test", "bash", { content: [{ type: "text", text: "Type check passed. Reminder example is valid." }], details: { exitCode: 0 } }));
+  await writeFile(child, jsonLines(proseEvent("The sample uses a supported reminder offset. I’ll run the project checks."),
+    startTool("test", "bash", { command: "npm run check" })) + childEnd.slice(0, -5));
+  await writeFile(join(job, "child-1.log"), jsonLines(startTool("test", "bash", { command: "echo previous attempt" }),
+    endTool("test", "bash", { content: [{ type: "text", text: "Previous attempt result" }] }), startTool("unmatched", "read", { path: "old.md" })));
+
+  const browser = await openBrowser(t);
+  const base = `http://127.0.0.1:${api.port}`;
+  await browser.viewport(1480, 1080);
+  await browser.navigate(base);
+  await waitFor(browser, "the Calendar tool result", state => state.messages.some(message => message.includes("verified the Markdown example")));
+  const click = (selector: string) => browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const scope = '.run-current:not([hidden])';
+  const stream = `${scope} .run-stream:not([hidden])`;
+  const parentTool = `${stream} .run-row:first-child`;
+  const visible = () => browser.evaluate<string>(`document.querySelector('#pi-run').innerText`);
+  const shows = (phrase: string) => until(visible, value => value.includes(phrase));
+  const waitForPoll = (count: number) => until(() => polls, n => n > count);
+  await click('.toolResult button[data-action="openPane"]');
+  await shows("Tool activity");
+  assert.equal(await browser.evaluate(`document.querySelector('${stream} .run-group').open || !!document.querySelector('#pi-run pre')`), false);
+  await browser.evaluate(`document.querySelector('${stream} .run-group > summary').focus()`);
+  await browser.key("Enter");
+  await shows("Pending result");
+  assert.equal(await browser.evaluate(`document.querySelector('${parentTool}').open`), false);
+  await browser.evaluate(`document.querySelector('${parentTool} > summary').focus()`);
+  await browser.key("Enter");
+  await shows("docs/calendar-release-notes.md");
+  assert.doesNotMatch(await visible(), /Calendar reminders: choose/);
+  await browser.evaluate(`{
+    const details = document.querySelector('${parentTool}');
+    window.parentDetails = details;
+    window.parentSummary = details.firstElementChild;
+    window.parentArgs = details.querySelector('pre');
+    window.parentText = window.parentArgs.firstChild;
+    window.getSelection().setBaseAndExtent(window.parentText, 2, window.parentText, 14);
+    window.parentChanges = 0;
+    new MutationObserver(records => window.parentChanges += records.length).observe(details, { subtree: true, childList: true, characterData: true, attributes: true });
+  }`);
+  await waitForPoll(polls);
+  assert.equal(await browser.evaluate("window.parentChanges"), 0);
+  await appendFile(events, parentEnd.slice(-3) + jsonLines({ type: "message_end", message: {
+    role: "toolResult", toolCallId: "read-notes", toolName: "read", content: [{ type: "text", text: "Calendar reminders: choose 5, 10, or 30 minutes before an event." }], isError: false,
+  } }, delegateStart));
+  await shows("Calendar reminders: choose 5, 10, or 30 minutes");
+  assert.equal(await browser.evaluate(`window.parentDetails.open && window.parentArgs.isConnected
+    && document.activeElement === window.parentSummary && window.getSelection().anchorNode === window.parentText`), true);
+
+  // The list discovers the running job by its real directory even though no manifest or delegate result is present.
+  await shows("Open delegate log · " + viewJob);
+  assert.match(await visible(), /no job status recorded/);
+  await click(`${scope} .run-delegate button`);
+  await shows("The sample uses a supported reminder offset.");
+  assert.match(await visible(), /Parent run/);
+  await click(`${stream} .run-group > summary`);
+  await click(`${parentTool} > summary`);
+  await shows("npm run check");
+  await shows("No result yet");
+  assert.doesNotMatch(await visible(), /Previous attempt result/);
+  await browser.evaluate(`{
+    const details = document.querySelector('${parentTool}');
+    window.childDetails = details;
+    window.childArgs = details.querySelector('pre');
+    details.firstElementChild.focus();
+  }`);
+  await appendFile(child, childEnd.slice(-5));
+  await shows("Type check passed. Reminder example is valid.");
+  assert.equal(await browser.evaluate(`window.childDetails.open && window.childArgs.isConnected && document.activeElement === window.childDetails.firstElementChild`), true);
+  const chooseLog = (file: string) => browser.evaluate(`{
+    const select = document.querySelector('${scope} select'); select.value = ${JSON.stringify(file)}; select.dispatchEvent(new Event('change'));
+  }`);
+  await chooseLog("child-1.log");
+  await until(() => browser.evaluate(`!window.childDetails.getClientRects().length && !!document.querySelector('${stream} .run-group')`));
+  await click(`${stream} .run-group > summary`);
+  await click(`${parentTool} > summary`);
+  await shows("Previous attempt result");
+  assert.match(await visible(), /Result not recorded/);
+  assert.doesNotMatch(await visible(), /Reminder example is valid|Pending result/);
+  await chooseLog("");
+  await shows("Type check passed. Reminder example is valid.");
+  await browser.evaluate(`document.querySelector('${scope} select').focus();
+    document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
+  const intermediate = "child-1767319200500.log";
+  await writeFile(join(job, intermediate), "x".repeat(270_000) + "\n" + jsonLine(proseEvent("A continuation queued the final check.")));
+  await shows("A continuation queued the final check.");
+  assert.equal(await browser.evaluate(`document.activeElement === document.querySelector('${scope} select')`), true);
+  await click(`${scope} .run-browse`);
+  assert.equal(await browser.evaluate(`document.querySelector('${scope} select').value`), intermediate);
+  await chooseLog("");
+  await shows("A continuation queued the final check.");
+  const continuation = "child-1767319201000.log";
+  await click("#pi-run-files");
+  await writeFile(join(job, continuation), jsonLines(proseEvent("I continued the check after reviewing the Markdown example."),
+    startTool("test", "bash", { command: "npm run check" })) + childEnd);
+  await writeFile(join(job, "job.json"), JSON.stringify({ id: viewJob, profileName: "worker", execution: "stopped",
+    invocation: { name: "release-check", task: "Verify the Calendar reminder example." }, summary: "The reminder example and type check passed.",
+    finishedAt: "2026-01-02T10:01:00Z", usage: { input: 1024, output: 76, cost: 0.02 } }));
+  await appendFile(events, jsonLines(endTool("calendar-review", "delegate", { details: { delegateResult: { id: viewJob } } }),
+    proseEvent("The example passed verification. I’ve included it in the notes.")));
+  await archivedPiRun(dir, viewRun, { summary: "Drafted the Calendar release notes and verified the reminder example.", durationMs: 72_000,
+    usage: { cost: { total: 0.05 } }, usageComplete: true });
+  active = false;
+  await shows("completed");
+  assert.equal(await browser.evaluate(`window.childDetails.open && !window.childDetails.getClientRects().length`), true);
+  await click("#pi-run-timeline");
+  await shows("I continued the check");
+  await click(`${stream} .run-group > summary`);
+  await click(`${parentTool} > summary`);
+  await shows("Type check passed. Reminder example is valid.");
+  await click("#pi-run-back");
+  assert.equal(await browser.evaluate(`window.parentDetails.open && document.activeElement === document.querySelector('${scope} .run-delegate button')`), true);
+  await shows("example passed verification");
+  const exactCall = `${stream} .run-row:nth-child(2)`;
+  await click(`${exactCall} > summary`);
+  await shows("Open delegate log · release-check");
+  await until(() => browser.evaluate(`document.querySelector('${exactCall} .run-tool-links button')?.textContent.includes('release-check')`));
+  const ready = async () => {
+    await browser.evaluate(`document.fonts.ready.then(() => true)`);
+    await browser.evaluate(`window.getSelection().removeAllRanges(); document.querySelector('#pi-run-view').scrollTop = 0`);
+  };
+  if (process.env.PI_INSPECTOR_SCREENSHOTS) {
+    await click(`${exactCall} > summary`);
+    await ready();
+    await browser.screenshot(join(process.env.PI_INSPECTOR_SCREENSHOTS, "pi-inspector-parent.png"));
+    await click(`${exactCall} > summary`);
+  }
+  await click(`${exactCall} .run-tool-links button`);
+  await shows("Type check passed. Reminder example is valid.");
+  await shows("Last recorded: stopped");
+  if (process.env.PI_INSPECTOR_SCREENSHOTS) {
+    await ready();
+    await browser.screenshot(join(process.env.PI_INSPECTOR_SCREENSHOTS, "pi-inspector-delegate.png"));
+  }
+
+  // Real navigation does not pull a Blob into the page or take the reader out of the inspector.
+  const downloads = join(dir, "fixture-downloads");
+  await mkdir(downloads);
+  await browser.allowDownloads(downloads);
+  await browser.evaluate(`document.querySelector('${parentTool} a.run-download').focus()`);
+  await browser.key("Enter");
+  const saved = await until(() => readFile(join(downloads, continuation), "utf8").catch(() => ""));
+  assert.equal(saved, jsonLine(startTool("test", "bash", { command: "npm run check" })));
+  await click("#pi-run-back");
+  assert.equal(await browser.evaluate(`document.activeElement === document.querySelector('${exactCall} .run-tool-links button') && window.parentDetails.open`), true);
+
+  // A failed or pending byte request leaves the old page and inner scroll in place. A successful
+  // page change starts at the top, including when a UTF-8 character crosses the byte boundary.
+  await click("#pi-run-files");
+  await browser.evaluate(`{
+    window.fixtureFetch = window.fetch;
+    window.fetch = (url, init) => {
+      if (new URL(url, location.origin).searchParams.get('offset') !== '32768') return window.fixtureFetch(url, init);
+      if (!window.previewFailed) {
+        window.previewFailed = true;
+        return Promise.resolve(Response.json({ error: 'Temporary preview failure' }, { status: 503 }));
+      }
+      return new Promise(resolve => { window.releasePreview = () => resolve(window.fixtureFetch(url, init)); });
+    };
+    [...document.querySelectorAll('${scope} .run-artifacts summary')].find(row => row.textContent.includes('Task prompt')).click();
+  }`);
+  await shows("Recorded bytes 1–32768");
+  const promptRow = `${scope} .run-artifacts details[open]`;
+  const nextBytes = `${promptRow} .run-preview-controls button:first-of-type`;
+  const restartBytes = `${promptRow} .run-preview-controls button:last-of-type`;
+  const scrollPreview = () => browser.evaluate(`document.querySelector('${promptRow} pre').scrollTop = 100`);
+  const previewTop = () => browser.evaluate(`document.querySelector('${promptRow} pre').scrollTop`);
+  await scrollPreview();
+  await click(nextBytes);
+  await shows("Temporary preview failure");
+  assert.equal(await previewTop(), 100);
+  await click(restartBytes);
+  await shows("Recorded bytes 1–32768");
+  assert.equal(await previewTop(), 100, "reloading the same first page is not a page change");
+  await click(nextBytes);
+  await until(() => browser.evaluate(`typeof window.releasePreview === 'function'`));
+  assert.equal(await previewTop(), 100);
+  assert.equal(await browser.evaluate(`document.querySelector('${restartBytes}').ariaDisabled`), "true");
+  await click(restartBytes);
+  await browser.evaluate(`window.releasePreview(); window.fetch = window.fixtureFetch; undefined`);
+  await shows("Recorded bytes 32769");
+  assert.equal(await browser.evaluate(`document.querySelector('${promptRow} pre').textContent`), secondPromptPage);
+  assert.equal(await previewTop(), 0);
+  await scrollPreview();
+  assert.equal(await previewTop(), 100);
+  await click(restartBytes);
+  await shows("Recorded bytes 1–32768");
+  assert.equal(await previewTop(), 0, "restarting from a later page also resets inner scroll");
+  await rm(join(runDir, "prompt.md"));
+  const failedDownload = await browser.evaluate<string>(`{
+    const link = document.querySelector('${promptRow} a.run-download'); link.focus(); link.href;
+  }`);
+  await browser.key("Enter");
+  await until(() => browser.tabs(), tabs => tabs.includes(failedDownload));
+  assert.equal(await browser.evaluate(`location.pathname === '/' && !document.querySelector('#pi-run').hidden`), true);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("child continuations preserve reading and pinning across tabs, and resume a settled backlog", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const config = fauxConfig(dir);
+  const host = await openHost(config);
+  const startedAt = Date.now();
+  let active = true;
+  const api = await startApi({ ...host, runs: { ...host.runs,
+    inspect: runInspector(dir, config.pi.repo, id => active && id === viewRun ? startedAt : undefined),
+  } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  await root.commit(tx => tx.appendEntry(root.id, { kind: "test", model: [{
+    role: "toolResult", toolName: "pi", toolCallId: "continuations", timestamp: 0, isError: false,
+    details: { runId: viewRun }, content: [{ type: "text", text: "Synthetic continuation fixture" }],
+  }] }), ctx);
+  const runDir = join(dir, "logs", "runs", viewRun);
+  const job = join(runDir, "delegates", viewJob);
+  await mkdir(job, { recursive: true });
+  const first = "child-1.log", second = "child-2.log", third = "child-3.log", fourth = "child-4.log";
+  const rows = (label: string, count: number) => jsonLines(...Array.from({ length: count }, (_, i) => proseEvent(`${label} row ${i + 1}.`)));
+  const firstPage = rows("First attempt", 45) + jsonLines(startTool("notes", "read", { path: "synthetic-notes.md" }));
+  await writeFile(join(job, first), firstPage);
+  await writeFile(join(job, "prompt.md"), "Synthetic profile instructions\n".repeat(100));
+  await writeFile(join(job, "job.json"), "{partial metadata");
+  await writeFile(join(runDir, "events.jsonl"), jsonLine(endTool("delegate-fixture", "delegate", { details: { delegateResult: { id: viewJob } } })));
+
+  const browser = await openBrowser(t);
+  await browser.viewport(1100, 580);
+  await browser.navigate(`http://127.0.0.1:${api.port}/`);
+  await waitFor(browser, "the synthetic tool result", state => state.messages.some(text => text.includes("Synthetic continuation fixture")));
+  const scope = ".run-current:not([hidden])", stream = `${scope} .run-stream:not([hidden])`;
+  const click = (selector: string) => browser.evaluate(`{
+    const control = document.querySelector(${JSON.stringify(selector)}); control.focus({ preventScroll: true }); control.click();
+  }`);
+  const visible = () => browser.evaluate<string>(`document.querySelector('#pi-run').innerText`);
+  const shows = (phrase: string) => until(visible, value => value.includes(phrase));
+  const select = `${scope} select`;
+  const choose = (file: string) => browser.evaluate(`{
+    const control = document.querySelector('${select}'); control.focus({ preventScroll: true });
+    control.value = ${JSON.stringify(file)}; control.dispatchEvent(new Event('change'));
+  }`);
+  const chosen = () => browser.evaluate<string>(`document.querySelector('${select}').value`);
+  const read = () => browser.evaluate<{ top: number; atBottom: boolean; text: string; jump: boolean }>(`{
+    const view = document.querySelector('#pi-run-view');
+    ({ top: view.scrollTop, atBottom: view.scrollHeight - view.clientHeight - view.scrollTop <= 4,
+      text: document.querySelector('${stream}')?.innerText ?? '', jump: !document.querySelector('#pi-run-jump').hidden });
+  }`);
+  const atLatest = (label: string) => until(read, state => state.text.includes(label) && state.atBottom && !state.jump);
+  await click('.toolResult button[data-action="openPane"]');
+  await shows("Open delegate log · " + viewJob);
+  await shows("job metadata unreadable");
+  await click(`${stream} .run-group > summary`);
+  await click(`${stream} .run-row > summary`);
+  const link = `${stream} .run-tool-links button`;
+  assert.equal(await browser.evaluate(`{
+    window.initialDelegateLink = document.querySelector('${link}'); window.initialDelegateLink.textContent;
+  }`), "Open delegate log · " + viewJob);
+  await click(link);
+  await atLatest("First attempt row 45.");
+  await shows("Job metadata unreadable");
+  await click(`${stream} .run-group > summary`);
+  await click(`${stream} .run-row > summary`);
+  await shows("synthetic-notes.md");
+  await browser.evaluate(`{
+    const view = document.querySelector('#pi-run-view');
+    view.focus({ preventScroll: true }); view.scrollTop = view.scrollHeight;
+    const fetch = window.fetch;
+    window.fetch = (url, init) => {
+      const request = new URL(url, location.origin);
+      return request.pathname.endsWith('/preview') && request.searchParams.get('offset') === '${Buffer.byteLength(firstPage)}'
+        ? new Promise(resolve => { window.releaseFirstResult = () => { window.fetch = fetch; resolve(fetch(url, init)); }; })
+        : fetch(url, init);
+    };
+  }`);
+  await appendFile(join(job, first), jsonLine(endTool("notes", "read", { entries: Array(25).fill("Synthetic result line") })));
+  await until(() => browser.evaluate(`typeof window.releaseFirstResult === 'function'`));
+  await until(read, state => state.atBottom);
+  await browser.evaluate(`window.releaseFirstResult()`);
+  await shows("Synthetic result line");
+  const afterPreview = await read();
+  assert.equal(afterPreview.atBottom, true, "a delayed result preview keeps an unfocused follower at the bottom");
+  assert.equal(afterPreview.jump, false);
+
+  const visibleRecord = () => browser.evaluate<{ text: string; offset: number }>(`{
+    const top = document.querySelector('#pi-run-view').getBoundingClientRect().top;
+    const row = [...document.querySelectorAll('${stream} .run-prose')].find(row => row.getBoundingClientRect().bottom > top);
+    ({ text: row.textContent, offset: row.getBoundingClientRect().top - top });
+  }`);
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = 250`);
+  const position = await until(read, state => state.top === 250 && state.jump);
+  const record = await visibleRecord();
+  await click("#pi-run-files");
+  const raw = `${scope} .run-artifacts details[data-present="true"]`;
+  await click(`${raw} > summary`); // Profile instructions (first present artifact).
+  await shows("Synthetic profile instructions");
+  await browser.evaluate(`document.querySelector('${raw} pre').scrollTop = 100`);
+  await writeFile(join(job, "job.json"), JSON.stringify({ id: viewJob, invocation: {
+    name: "Synthetic delegate", task: "The recorded delegate task\n".repeat(5),
+  }, summary: "The recorded progress summary\n".repeat(5) }));
+  await writeFile(join(job, second), rows("Second attempt", 3));
+  await shows(second);
+  assert.equal(await browser.evaluate(`document.querySelector('${raw} pre').scrollTop`), 100, "a live overview leaves inner scroll alone");
+  await click("#pi-run-timeline");
+  await shows(`Viewing ${first}. Choose ${second}`);
+  const restored = await read();
+  assert.equal(restored.text, position.text);
+  assert.ok(restored.top > position.top, "the new metadata has moved the log down");
+  const returned = await visibleRecord();
+  assert.equal(returned.text, record.text, "restore the same visible record despite new metadata above it");
+  assert.ok(Math.abs(returned.offset - record.offset) <= 1, "restore the same position in that record, to the nearest pixel");
+  assert.equal(await chosen(), "");
+
+  const filesButton = await browser.evaluate<{ x: number; y: number }>(`{
+    const view = document.querySelector('#pi-run-view');
+    view.querySelector('${stream} pre').focus();
+    view.scrollTop = view.scrollHeight;
+    const rect = document.querySelector('#pi-run-files').getBoundingClientRect();
+    ({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 });
+  }`);
+  await until(read, state => state.atBottom);
+  assert.equal(await browser.evaluate(`document.activeElement.matches('${stream} pre') && getSelection().isCollapsed`), true);
+  await browser.mouse("mousePressed", filesButton.x, filesButton.y);
+  assert.equal(await browser.evaluate("document.activeElement.id"), "pi-run-files");
+  await browser.mouse("mouseReleased", filesButton.x, filesButton.y);
+  await writeFile(join(job, third), rows("Third attempt", 70));
+  await shows(third);
+  await click("#pi-run-timeline");
+  await shows(`Viewing ${first}. Choose ${third}`);
+  assert.equal((await read()).atBottom, true, "a focus-only pause survives clicking Files, even at the bottom");
+  assert.equal(await chosen(), "");
+  await click("#pi-run-jump");
+  await atLatest("Third attempt row 70.");
+
+  await click(`${scope} .run-browse`);
+  await shows("Third attempt row 1.");
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
+  await until(read, state => state.atBottom);
+  await writeFile(join(job, fourth), rows("Fourth attempt", 3));
+  await until(() => browser.evaluate(`!!document.querySelector('${select} option[value="${fourth}"]')`));
+  assert.equal(await chosen(), third);
+  const pinned = await read();
+  assert.match(pinned.text, /Third attempt row 1\./);
+  assert.doesNotMatch(pinned.text, /Fourth attempt/);
+  await click("#pi-run-files");
+  await shows(fourth);
+  await click("#pi-run-timeline");
+  assert.deepEqual(await read(), pinned, "a pinned log stays visible even while at the bottom and a newer continuation exists");
+
+  await choose("");
+  await atLatest("Fourth attempt row 3.");
+  await browser.evaluate(`window.cachedChild = document.querySelector('${stream} .run-prose')`);
+  await choose(third);
+  await shows("Third attempt row 1.");
+  await appendFile(join(job, fourth), "x".repeat(600_000) + "\n" + rows("Settled backlog", 183));
+  await archivedPiRun(dir, viewRun, { summary: "Synthetic fixture completed." });
+  active = false;
+  await shows("completed");
+  await choose("");
+  const latest = await atLatest("Settled backlog row 183.");
+  assert.equal((latest.text.match(/Settled backlog row \d+\./g) ?? []).length, 183);
+  assert.equal(await browser.evaluate(`window.cachedChild === document.querySelector('${stream} .run-prose')`), true);
+  await click("#pi-run-back");
+  await until(() => browser.evaluate(`document.querySelector('${link}').textContent === 'Open delegate log · Synthetic delegate'`));
+  assert.equal(await browser.evaluate(`document.activeElement === window.initialDelegateLink && window.initialDelegateLink === document.querySelector('${link}')`), true);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("one historical page seek crosses ignored delegate events within a visible request budget", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const config = fauxConfig(dir);
+  const host = await openHost(config);
+  const inspect = runInspector(dir, config.pi.repo, () => undefined);
+  const cursors: string[] = [];
+  const api = await startApi({ ...host, runs: { ...host.runs, inspect(id, action, query) {
+    const cursor = query.get("cursor");
+    if (action === "inspect" && query.get("log") === "child-1.log" && cursor) cursors.push(cursor);
+    return inspect(id, action, query);
+  } } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  await root.commit(tx => tx.appendEntry(root.id, { kind: "test", model: [{
+    role: "toolResult", toolName: "pi", toolCallId: "ignored-windows", timestamp: 0, isError: false,
+    details: { runId: viewRun }, content: [{ type: "text", text: "Synthetic historical delegate" }],
+  }] }), ctx);
+  const runDir = await archivedPiRun(dir, viewRun, { summary: "Synthetic scan fixture" });
+  const job = join(runDir, "delegates", viewJob);
+  await mkdir(job, { recursive: true });
+  const rows = (label: string) => jsonLines(...Array.from({ length: 60 }, (_, i) => proseEvent(`${label} ${i + 1}`)));
+  const ignored = jsonLine({ type: "tool_execution_update", partialResult: "x".repeat(1024) }).repeat(256);
+  const oversized = jsonLines(
+    { type: "tool_execution_update", partialResult: "x".repeat(400_000) },
+    { type: "message_update", message: "y".repeat(330_000) },
+  );
+  await writeFile(join(job, "child-1.log"), rows("First visible page") + ignored.repeat(4) + oversized + rows("Next visible page")
+    + ignored.repeat(30) + jsonLine(proseEvent("Final visible record")));
+  await writeFile(join(job, viewChild), jsonLine(proseEvent("Newest continuation")));
+
+  const browser = await openBrowser(t);
+  await browser.viewport(1100, 580);
+  await browser.navigate(`http://127.0.0.1:${api.port}/`);
+  await waitFor(browser, "the historical delegate fixture", state => state.messages.includes("Synthetic historical delegate"));
+  const scope = ".run-current:not([hidden])";
+  const visible = () => browser.evaluate<string>(`document.querySelector('#pi-run').innerText`);
+  const shows = (phrase: string) => until(visible, value => value.includes(phrase));
+  const click = (selector: string) => browser.evaluate(`{
+    const control = document.querySelector(${JSON.stringify(selector)});
+    control.focus({ preventScroll: true }); control.click();
+  }`);
+  await click('.toolResult button[data-action="openPane"]');
+  await shows("Open delegate log");
+  await click(`${scope} .run-delegate button`);
+  await shows("Newest continuation");
+  await browser.evaluate(`{
+    const select = document.querySelector('${scope} select');
+    select.value = 'child-1.log'; select.dispatchEvent(new Event('change'));
+  }`);
+  await shows("First visible page 60");
+  const advance = `${scope} .run-timeline > button:last-child`;
+  const oldBottom = await browser.evaluate(`{
+    const view = document.querySelector('#pi-run-view');
+    view.focus({ preventScroll: true }); view.scrollTop = view.scrollHeight; view.scrollTop;
+  }`);
+  // Simulate a browser that doesn't focus buttons on pointer activation.
+  await browser.evaluate(`document.querySelector('${advance}').click()`);
+  await shows("Next visible page 60");
+  assert.ok(cursors.length > 3, "one seek advanced through multiple empty windows");
+  assert.equal(await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop`), oldBottom);
+  assert.equal(await browser.evaluate(`document.activeElement.id`), "pi-run-view");
+  assert.doesNotMatch(await visible(), /Large recorded event|Final visible record/);
+
+  const beforeBudget = cursors.length;
+  await click(advance);
+  await shows("No recorded events in this scan");
+  assert.equal(cursors.length - beforeBudget, 24, "a long gap stops at the advertised window budget");
+  await click(advance);
+  await shows("Final visible record");
+  assert.equal(new Set(cursors).size, cursors.length, "the next seek resumes from the saved scan cursor");
+  assert.equal(await browser.evaluate(`document.querySelector('${advance}').hidden`), true, "the seek reached the end");
+  await click("#pi-run-jump");
+  assert.equal(await browser.evaluate(`document.querySelector('#pi-run-jump').hidden`), true, "Jump to latest works from history");
+  assert.equal(await browser.evaluate(`document.querySelector('${scope} select').value`), "child-1.log", "the historical attempt stays pinned");
+  assert.deepEqual(browser.errors, []);
+});
+
+test("a published sandbox cannot read or navigate to Pi run artifacts", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const faux = fauxPages();
+  const host = await openHost(fauxConfig(dir), { models: faux.models });
+  let admitted = 0;
+  const api = await startApi({ ...host, runs: { ...host.runs, inspect(...args) {
+    admitted++;
+    return host.runs.inspect(...args);
+  } } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const archive = await archivedPiRun(dir, viewRun, {}, jsonLine(proseEvent("private synthetic archive")));
+  await writeFile(join(archive, "prompt.md"), "private synthetic prompt");
+  const prefix = piRunApiPath + viewRun;
+  const { page } = await faux.publish(host, "root", { title: "Sandbox archive probe", interactive: true, html: `<!doctype html>
+    <a id="download" href="${prefix}/download?file=prompt.md">Attempt download</a>
+    <script>
+      Promise.all([
+        fetch('${prefix}/inspect', { headers: { '${piRunInspectionHeader}': '1' } }).then(() => 'readable', () => 'blocked'),
+        fetch('${prefix}/preview?file=prompt.md', { mode: 'no-cors' }).then(r => r.type, () => 'blocked')
+      ]).then(result => { window.probe = result; });
+    </script>` });
+  const browser = await openBrowser(t);
+  const requested = await browser.watchRequests();
+  const base = `http://127.0.0.1:${api.port}`;
+  await browser.navigate(base + pagePath(page.id));
+  const probe = await until(() => browser.evaluate<string[]>("window.probe"));
+  assert.deepEqual(probe, ["blocked", "opaque"]);
+  await browser.evaluate(`document.querySelector('#download').focus()`);
+  await browser.key("Enter");
+  await until(() => requested.includes(base + prefix + "/download?file=prompt.md"));
+  // A user-activated same-host navigation from an opaque sandbox is still not a chat download.
+  await sleep(400);
+  assert.equal(admitted, 0);
 });
 
 test("an upgrade's report appears in the open transcript", { skip: !chrome, timeout: 60_000 }, async t => {

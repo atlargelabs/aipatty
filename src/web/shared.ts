@@ -3,6 +3,7 @@
  * `pageModules` in ../page.ts), so it may import types only. Server code reads these through ../protocol.ts.
  */
 import type { EntryRecord } from "@earendil-works/pi-durable";
+import type { PiRunArtifact } from "../protocol.ts";
 
 /** The kind of a transcript entry about an upgrade: `data.text` is shown to people and is not model context. */
 export const upgradeEntryKind = "aipatty.upgrade";
@@ -53,5 +54,9 @@ export function isOwnMessage(entry: EntryRecord, branchId: number): boolean {
 }
 
 export const piRunApiPath = "/api/pi-runs/";
+export const piRunInspectionHeader = "x-aipatty-run-inspection";
 /** A timestamp to the second, then eight hex digits (see the generator in pi-run.ts). */
 export const piRunId = /^\d{8}T\d{6}-[0-9a-f]{8}$/;
+export const piChildLog = /^child-\d{1,16}\.log$/;
+export const piChildLogs = (files: readonly PiRunArtifact[]) => files.filter(file => file.present && piChildLog.test(file.name))
+  .map(file => file.name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));

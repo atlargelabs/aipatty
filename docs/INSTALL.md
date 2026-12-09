@@ -415,6 +415,24 @@ used the fallback) before repointing `current` and restarting. PR runs on the ol
 reviewer file; if it was not retained, restore it before running PR work there. On returning to a pinned
 release, set the `deploy/current` value again while stopped. No release edits the setting for you.
 
+## Inspecting a Pi run
+
+In chat, **Open Pi run** opens the retained archive in place. **Files & raw** reads known files under the configured
+`dataDir/logs/runs/<run-id>/`, including its `delegates/<job-id>/` child logs. No worktree or external file mentioned
+in a tool result or job manifest is opened. A missing delegate manifest does not make its logs unreadable. Logs from
+older releases can be absent or incomplete; ordinary text and unfamiliar event formats are still available as raw
+bytes when the log exists. If a browser can't initiate the native attachment download, the in-pane preview can page
+through the bytes. Treat downloads as private; they can contain the original task, tool inputs, and returned data.
+A fresh tail can omit an oversized record whose start is outside its byte window. **Browse from start** can scan for
+it chronologically. When a timeline reaches its automatic load limit, status still refreshes. **Jump to latest**
+starts a fresh tail and **Load next event page** continues chronological browsing, without changing the archive.
+
+To regenerate the inspector screenshots with synthetic archives and headless Chrome from a checkout:
+
+```sh
+PI_INSPECTOR_SCREENSHOTS="$PWD/docs/screenshots" node --test --test-name-pattern='Pi inspection keeps live' test/page.test.ts
+```
+
 ## Pi run state cutover and rollback
 
 Use the **actual configured data directory** for these checks: usually `$ROOT/data`, or the override

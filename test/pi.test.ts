@@ -13,7 +13,8 @@ import { openHost, type AgentHost } from "../src/host.ts";
 import { openPiRuns, outcomeText, type RunOutcome, type RunRequest } from "../src/pi-run.ts";
 import { readReport, readReview } from "../src/pi-trace.ts";
 import { listProcesses, newOwned, remember, runProcesses, stopRun } from "../src/processes.ts";
-import { messageText, piRunApiPath, type PiRunSnapshot } from "../src/protocol.ts";
+import { messageText, piRunApiPath, piRunInspectionHeader, type PiRunInspection, type PiRunSnapshot } from "../src/protocol.ts";
+import { endTool, jsonLine, startTool } from "./fixtures/pi-run-view.ts";
 import { checkout, connect, fauxConfig, fixture, until } from "./helpers.ts";
 
 const exec = promisify(execFile);
@@ -957,7 +958,10 @@ test("two conversation branches get isolated Pi clones and snapshots; aborting o
   const side = await host.fork(root, { title: "Second branch" });
   const branch = (await host.conversation(String(side.id)))!;
   await scenario(config, [assistant("Working on A.", 0.5, "toolUse"), ...delegate("c1", { id: "job-pr", profile: "prmanager", task: "Publish.", cost: 1, prUrl }), { spawn: true }, { hang: true }], {}, root.id);
-  await scenario(config, [assistant("Working on B.", 0.25, "toolUse"), { ready: "b-ready", waitFor: "b-go" }, assistant(report({ summary: "Finished B.", pr: null, issue: null }), 0.5), settled], {}, branch.id);
+  const finalLine = jsonLine(endTool("fixture-read", "read", { text: "completed recorded result" }));
+  await scenario(config, [assistant("Working on B.", 0.25, "toolUse"), { emit: startTool("fixture-read", "read", { path: "README.md" }) },
+    { raw: finalLine.slice(0, -6), ready: "b-ready", waitFor: "b-go" }, { raw: finalLine.slice(-6) },
+    assistant(report({ summary: "Finished B.", pr: null, issue: null }), 0.5), settled], {}, branch.id);
   const api = await startApi(host, { ok: true, commit: "test", startedAt: "now", version: "0" }, 0);
   t.after(() => api.close());
   const base = `http://127.0.0.1:${api.port}`;
@@ -992,6 +996,20 @@ test("two conversation branches get isolated Pi clones and snapshots; aborting o
     assert.ok(running.activity!.items.some(item => item.kind === "text" && item.output.text === `Working on ${name}.`));
   }
 
+  const inspect = async (cursor?: string) => {
+    const response = await fetch(base + piRunApiPath + otherId + "/inspect" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""),
+      { headers: { [piRunInspectionHeader]: "1" } });
+    assert.equal(response.status, 200);
+    return response.json() as Promise<PiRunInspection>;
+  };
+  const beforeEnd = await until(() => inspect(), value => value.page?.partial === true);
+  assert.equal(beforeEnd.status, "running");
+  assert.deepEqual(beforeEnd.page!.events.filter(event => event.kind !== "text").map(event => event.kind), ["start"]);
+  const args = beforeEnd.page!.events.find(event => event.kind === "start")!;
+  const response = await fetch(`${base}${piRunApiPath}${otherId}/preview?file=events.jsonl&offset=${args.start}&end=${args.end}`,
+    { headers: { [piRunInspectionHeader]: "1" } });
+  assert.deepEqual((await response.json()).args, { path: "README.md" });
+
   await host.abort(root);
   const archived = await snapshot(id);
   assert.equal(archived.status, "aborted");
@@ -1007,6 +1025,10 @@ test("two conversation branches get isolated Pi clones and snapshots; aborting o
   await writeFile(flag(config, "b-go"), "go");
   assert.equal((await other.wait(ctx)).status, "done");
   assert.equal((await snapshot(otherId)).status, "completed");
+  const afterEnd = await inspect(beforeEnd.page!.cursor);
+  assert.equal(afterEnd.status, "completed");
+  assert.equal(afterEnd.page?.partial, false);
+  assert.deepEqual(afterEnd.page?.events.map(event => event.kind), ["end", "text"]);
   assert.equal(host.runs.hasActive(), false);
   assert.deepEqual(await readdir(config.runsDir), []);
   const { items } = await root.entries({}, 10, undefined, ctx);
@@ -1015,6 +1037,20 @@ test("two conversation branches get isolated Pi clones and snapshots; aborting o
   assert.match(results[0], new RegExp(`Pi run ${id}: aborted[^]*PR: ${prUrl} \\(NOT CONFIRMED with GitHub\\)[^]*Cost: \\$1\\.50 \\(incomplete`));
   assert.equal((await host.branch(root)).cost, 1.5);
   assert.equal((await host.branch(branch)).cost, 0.75);
+});
+
+test("the parent archive retains a finished event larger than the trace analysis limit", { timeout: 30_000 }, async t => {
+  const config = await setup(t);
+  const runs = await openPiRuns(config);
+  const start = startTool("large", "read", { path: "fixture" });
+  const end = endTool("large", "read", { marker: "x".repeat(16 * 1024 * 1024), tail: "the last byte matters" });
+  await scenario(config, [{ emit: start }, { emit: { ...start, type: "tool_execution_update", sentinel: "do not retain deltas" } },
+    { emit: end }, assistant("Fixture done"), settled]);
+  const result = await runs.run(request({ clone: false, pr: false, base: undefined }));
+  const recorded = await readFile(join(config.dataDir, "logs", "runs", result.runId, "events.jsonl"), "utf8");
+  assert.ok(recorded.includes(jsonLine(start)));
+  assert.ok(recorded.includes(jsonLine(end)));
+  assert.ok(!recorded.includes("do not retain deltas"));
 });
 
 test("a branch abort waiting on Pi finalization does not delay another branch's admission or abort", { timeout: 45_000 }, async t => {

@@ -1,5 +1,9 @@
 import type { Usage } from "@earendil-works/pi-ai";
 
+/** Streaming updates and whole-turn copies repeat information carried by other events. */
+export const repeatedEventTypes = ["message_update", "tool_execution_update", "turn_end", "agent_end"] as const;
+const repeatedEventPrefix = new RegExp(`^\\{"type":"(?:${repeatedEventTypes.join("|")})"`);
+
 /** A review by a `crmanager` delegate, as its result reported it. */
 export interface Review {
   /** The first line of the delegate's task, such as `/review pr 12`. */
@@ -225,7 +229,7 @@ export class RunTrace {
     if (!text.trim()) return;
     if (!whole) {
       // The CLI's copies of a whole turn or conversation are not read. Anything else that long is a loss.
-      if (/^\{"type":"(agent_end|turn_end|message_update|tool_execution_update)"/.test(text)) this.events++;
+      if (repeatedEventPrefix.test(text)) this.events++;
       else this.oversized++;
       return;
     }
