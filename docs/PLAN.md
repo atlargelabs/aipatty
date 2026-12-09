@@ -311,7 +311,7 @@ from a release that predates `/upgrade`, which is one more manual deploy. See
    from the workout log. Steve's trial is two real workouts on a phone before expanding the experiment.
 7. **Accounts:** a [private connected app](ACCOUNTS-APP.md) with previewed, atomic batches of CSVs and searchable PDFs
    for one account and currency; a reviewable ledger, exact operator-taught rules, and currency-separated spending
-   charts. PDF extraction has a five-minute deadline per PDF; it uses Poppler locally then sends text only to the model
+   charts. PDF extraction has a five-minute deadline per PDF; it uses Poppler locally then sends page images and text only to the model
    disclosed for that batch. CSV needs no provider; ledger tools in connected chat return bounded read-only summaries
    without bank descriptions or merchant fields. Separate [chat attachment instructions](ACCOUNTS-APP.md#in-accounts-connected-chat)
    require explicit, informed permission for a specific file and task. No OCR, bank integration, scheduled imports,

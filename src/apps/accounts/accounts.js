@@ -146,12 +146,12 @@ async function loadPdfModel() {
   $("pdf-disclosure").hidden = !count;
   if (!count) return;
   const selected = `${count} selected PDF${count === 1 ? "" : "s"}`;
-  setStatus("pdf-model-status", `${selected}. Checking which model will receive PDF text…`);
+  setStatus("pdf-model-status", `${selected}. Checking which model will receive the PDF pages…`);
   try {
     const model = await api("import/pdf", { branch });
     if (sequence !== modelSequence) return;
     pdfModel = model;
-    $("pdf-consent-text").textContent = `PDF text will be sent to ${model.provider}/${model.modelId} for ${selected}. I agree for this batch.`;
+    $("pdf-consent-text").textContent = `Page images and text will be sent to ${model.provider}/${model.modelId} for ${selected}. I agree for this batch.`;
     $("pdf-consent-label").hidden = false;
     setStatus("pdf-model-status", "");
   } catch (error) {
@@ -248,9 +248,9 @@ $("import-form").addEventListener("submit", async event => {
     if (hasPdf && !accepted) {
       if (!pdfModel) await loadPdfModel();
       if (signal.aborted || !pdfModel) return;
-      throw new Error("Accept the disclosed model before extracting PDF text, or choose CSV.");
+      throw new Error("Accept the disclosed model before extracting PDF transactions, or choose CSV.");
     }
-    // Reject locally detectable size and encoding errors before sending any PDF text off-host.
+    // Reject locally detectable size and encoding errors before sending any PDF pages off-host.
     for (const [index, file] of files.entries()) {
       current = fileLabel(file, index);
       if (isPdf(file)) {

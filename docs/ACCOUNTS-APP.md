@@ -30,33 +30,36 @@ by your browser's file picker.
 ### Searchable PDF (optional)
 
 [Install Poppler on the Accounts host](INSTALL.md#accounts). Before previewing any PDFs, opt in to the disclosure naming
-how many selected PDFs there are and the exact `provider/model` that will receive their text. Accounts uses the connected
-branch's saved model, or the root model when you open Accounts directly. Production PDF extraction uses the official
-OpenAI Responses endpoint with the existing ChatGPT sign-in, not arbitrary model endpoints. Consent is for one preview of
-one batch; changing files, account or currency clears it and cancels ongoing extraction. PDFs are extracted sequentially.
+how many selected PDFs there are and the exact `provider/model` that will receive their pages. Accounts uses the connected
+branch's saved model, or the root model when you open Accounts directly. The model must accept images. Production PDF
+extraction uses the official OpenAI Responses endpoint with the existing ChatGPT sign-in, not arbitrary model endpoints. Consent is for one preview of
+one batch; changing files, account or currency clears it and cancels ongoing extraction. PDFs are extracted sequentially, one PDF per model request.
 If an extraction fails or the selected model no longer matches the disclosure before a request, the batch stops. Accounts
 never silently switches models.
 
-The PDF file itself is processed locally on the Accounts host. Only its extracted text (including private information
-printed on the statement), the selected currency and extraction instructions are sent in one standalone model request per PDF.
-Accounts does not save the PDF or raw text and does not put them in uploads, chat history or logs. The model gets no
-tools. Accounts requests no prompt caching where supported, but the provider handles the text under its own policies;
+Accounts converts the PDF locally with Poppler, then sends an image of every page, the extracted text, the selected
+currency and extraction instructions in one standalone model request per PDF. The images and text include everything
+printed on the statement, such as names, addresses and account numbers. The PDF file itself is not sent. Accounts does
+not save the PDF, page images or raw text and does not put them in uploads, chat history or logs. The model gets no
+tools. Accounts requests no prompt caching where supported, but the provider handles the pages under its own policies;
 this is not a guarantee about provider retention. Use CSV if you want to keep the statement away from a provider.
 
 The model reads transaction dates, types, details and amounts by column, including signed amounts when the direction
-is clear. Balances (including blank cells), headers and totals are not transactions. Accounts rejects failed,
-ambiguous, incomplete or invalid model results. A valid-looking result can still miss a row or get it wrong. Compare
+is clear and dates that a statement prints once per group and does not repeat after a page break. It uses the images
+for layout and the text for exact digits. Balances (including blank cells), headers and totals are not transactions.
+There is no local statement parser and Accounts does not check the model's reading against the PDF; it rejects only
+failed, incomplete or malformed results. A valid-looking result can still miss a row or get it wrong. Compare
 **all extracted transactions** to the original, including the row count, dates, types, details, amounts and directions.
 Don't confirm if anything differs. Use a CSV export if a PDF cannot be read correctly. PDF results have no stable
 bank transaction IDs; the usual batch retry and overlap rules still apply, but model results may vary across attempts.
 
-Limits: one PDF at a time, 5 MiB per file, 24 pages, 96 KiB of extracted text, 160 KiB of model output and 400
-candidate transactions. Each PDF has its own **five-minute server deadline**, from upload through result validation,
+Limits: one PDF at a time, 5 MiB per file, 24 pages, 96 KiB of extracted text, 1 MiB per page image (rendered at
+100 dpi), 160 KiB of model output and 400 candidate transactions. Each PDF has its own **five-minute server deadline**, from upload through result validation,
 not five minutes for the whole batch. Upload is still limited to 45 seconds total or 10 seconds without receiving data.
-Local Poppler conversion has a five-second cap. The model disclosure before consent has a separate five-second lookup
+Local text conversion has a five-second cap and page rendering a 30-second cap. The model disclosure before consent has a separate five-second lookup
 cap; the model recheck after upload shares that PDF's five-minute deadline. There are no automatic retries.
 
-Accounts reports whether it failed during upload, local conversion, disclosure or model lookup, the model request,
+Accounts reports whether it failed during upload, local conversion, page rendering, disclosure or model lookup, the model request,
 result validation, or the final batch preview. Provider diagnostics are not shown. The browser waits five extra seconds
 per PDF to let the server's deadline response arrive. A browser timeout, lost connection or proxy error can occur before
 the browser receives that response; in that case the browser cannot tell which server stage was active. Selecting different
@@ -155,7 +158,7 @@ conversation database but removes Accounts support, `/disconnect accounts` on co
 
 Use only the existing private SSH forward or tailnet access. Accounts uses aipatty's same Host, Origin and content
 security policy; there is no extra login, port, external analytics or public link. In the Accounts page, CSV,
-classification and charts stay local without a model; only the optional PDF import sends statement text after its own
+classification and charts stay local without a model; only the optional PDF import sends statement page images and text after its own
 opt-in. Don't put statements or other finance data in Pages, repositories or PRs.
 
 ### In Accounts-connected chat
