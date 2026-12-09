@@ -129,7 +129,7 @@ a per-file hash for exact retries, not the uploaded files.
   regex draft. It reaches every matching **Unassigned** row in the example's account and money direction, regardless of
   ledger filters, pages or the 25-row preview sample. It skips all other kinds, including partly categorized and
   **Automatic** classifications, and skips **Operator-approved** rows even if they're Unassigned. The open transaction
-  is still edited and approved explicitly. For bulk assignment to income, expense or refund, choose both the category
+  is still edited and approved explicitly. To use this checkbox with income, expense or refund, choose both the category
   and subcategory; transfers and savings don't need either.
 - The two checkboxes are independent: applying to existing rows uses **only this draft**, even where another rule would
   win on import. It does not run other rules or change any saved rule unless you also choose to save and enable this one.
@@ -148,8 +148,9 @@ a per-file hash for exact retries, not the uploaded files.
   not the classification currently on its example transaction. Saving from **Rules** keeps the example and the rule's
   paused/active state unchanged; any backfill must be selected separately. The Rules editor still offers **Apply to all
   eligible past matches** for exact rules, including matches already marked Automatic, but not operator-approved rows.
-  In the ledger, teaching the same exact key or identical regex text again updates and enables that rule rather than
-  creating a duplicate. There is no undo history.
+  That option can still apply a partial category from the saved rule; those rows remain in **Needs review**. In the ledger,
+  teaching the same exact key or identical regex text again updates and enables that rule rather than creating a duplicate.
+  There is no undo history.
 
 ### Regex syntax and limits
 

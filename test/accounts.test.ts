@@ -290,6 +290,12 @@ test("Accounts rules are exact, direction- and account-scoped; backfill and paus
   assert.equal(find("human").merchant, "Human exception");
   assert.equal(find("human").details, "Example   Market");
   assert.equal(find("new").details, "  eXaMpLe market  ");
+
+  // Legacy exact backfill accepts the explicitly chosen partial classification, but the rows still need review.
+  const partial = store.editRule(ref, { ...expense("Household", ""), token: store.rulePreview(ref).token, past: "all" });
+  assert.equal(partial.updated, 5);
+  assert.deepEqual([find("old").kind, find("old").subcategory, find("old").needsReview], ["expense", null, 1]);
+  assert.equal(find("human").merchant, "Human exception");
 });
 
 test("Accounts reports use statement dates and integer currency totals; kinds and group pairs stay distinct", async t => {

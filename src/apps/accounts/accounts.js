@@ -392,7 +392,7 @@ function editEffect() {
     if (!canTeach || applyExisting.checked) input.checked = false;
   }
   const past = pastSelection();
-  const incomplete = !Array.isArray(past) && !editCategory.disabled && (!editCategory.value || !editSubcategory.value);
+  const incomplete = past === "unassigned" && !editCategory.disabled && (!editCategory.value || !editSubcategory.value);
   saveEdit.disabled = !token || incomplete || !!target && (!canTeach || !!conflict);
   applyExisting.disabled = saveRule.disabled = backfillAll.disabled = !canTeach || !token;
   if (!token) { $("edit-effect").textContent = "Preview these match settings before saving."; return; }

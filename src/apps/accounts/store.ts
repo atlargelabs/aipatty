@@ -429,7 +429,6 @@ export function openAccountsStore(dir: string) {
     if (input.token !== token) throw new AccountsError("This edit preview has changed. Preview matches again, or close and reopen the editor to get a fresh preview.");
     const fields = classification(input, row.amountIn);
     const selection = input.past ?? [];
-    const bulk = selection === "unassigned" || selection === "all";
     // The broader legacy exact option is only available in the separate Rules editor.
     if (selection === "all") {
       if (!target) throw new AccountsError("Reopen transaction review and choose Apply this to all existing transactions or select individual rows.");
@@ -446,7 +445,7 @@ export function openAccountsStore(dir: string) {
     if (fields.kind === "unassigned" && (saveRule || selection.length)) {
       throw new AccountsError("Choose a transaction kind before teaching a rule or updating past matches.");
     }
-    if (bulk && missingCategory(fields)) {
+    if (selection === "unassigned" && missingCategory(fields)) {
       throw new AccountsError("Choose both a category and a subcategory before applying to all matches.");
     }
     if (target && rule && (target.matchMode !== rule.matchMode || target.id !== rule.id)) {
