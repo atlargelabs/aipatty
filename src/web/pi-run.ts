@@ -14,6 +14,8 @@ type Section = "timeline" | "files";
 type LogMode = "chronological" | "latest";
 type Tool = Extract<PiRecordedEvent, { name: string }>;
 const pollMs = 1500;
+// Count projected records (even copies) so both rows and tool pairing state are bounded per Latest stream.
+const latestWindowRecords = 600;
 // Each API window reads at most 256 KiB of log bytes. A click can scan about 6 MiB or five seconds.
 const eventScanWindows = 24;
 const eventScanMs = 5000;
@@ -175,6 +177,7 @@ const unmatched = {
   pending: ["Pending result", "The run is active and no result has been recorded for this call yet."],
   unknown: ["No result yet", "No result has been seen. The parent is active; this attempt’s status is not recorded."],
   more: ["Result not loaded", "More records are available. Load the next event page to continue."],
+  window: ["Result not loaded", "The Latest window stopped before a result was seen. Browse from start to check."],
   missing: ["Result not recorded", "No matching complete result was recorded in this log."],
   changed: ["Log unavailable", "This log was replaced or removed. Reopen the inspector to read the current archive."],
 } as const;
@@ -188,6 +191,8 @@ class Timeline {
   private readonly delegateRows = new Set<ToolRow>();
   private group?: { rows: HTMLElement; count: HTMLElement; size: number };
   private unmatched: Unmatched = "missing";
+  private latestRecords = 0;
+  get full() { return this.latestRecords >= latestWindowRecords; }
   cursor?: string;
   more = false;
   partial = false;
@@ -244,18 +249,16 @@ class Timeline {
   }
 
   apply(page: PiEventPage | undefined, state: Unmatched, jobs: ReadonlyMap<string, PiDelegateRecord>) {
-    if (state !== this.unmatched) {
-      this.unmatched = state;
-      for (const row of this.pending) this.status(row);
-    }
     if (page || state === "changed") {
       this.more = page?.more ?? false;
       this.partial = page?.partial ?? false;
     }
     if (page?.earlier) this.earlier = true;
-    if (page && page.cursor !== this.cursor) {
+    if (page && !this.full && page.cursor !== this.cursor) {
       this.cursor = page.cursor;
       for (const event of page.events) {
+        if (this.full) break;
+        if (this.mode === "latest") this.latestRecords++;
         if (event.kind === "text" || event.kind === "diagnostic") {
           this.group = undefined;
           if (event.kind === "text") add(this.log, "p", shown(event.output), "run-prose");
@@ -288,6 +291,15 @@ class Timeline {
         }
         this.status(row);
       }
+    }
+    if (this.full) {
+      // This cursor is no longer followed, even if the last page straddled the limit. An explicit Jump reseeds.
+      this.more = this.partial = false;
+      if (state !== "changed") state = "window";
+    }
+    if (state !== this.unmatched) {
+      this.unmatched = state;
+      for (const row of this.pending) this.status(row);
     }
     for (const row of this.delegateRows) {
       for (const job of row.end?.jobs ?? []) {
@@ -409,7 +421,7 @@ export function createRunInspector(options: Options) {
       || view.contains(focused) && focused !== view && focused !== current?.scope.logSelect
       || (!!selection && !selection.isCollapsed && (visibleSelection(selection.anchorNode) || visibleSelection(selection.focusNode)));
   };
-  const canFollow = (scope: Scope) => scope.section === "timeline" && !scope.followPaused && atBottom() && !reading();
+  const canFollow = (scope: Scope) => scope.section === "timeline" && !scope.followPaused && !scope.stream?.full && atBottom() && !reading();
   const syncPane = () => {
     for (const el of document.querySelectorAll<HTMLElement>("header, #branches, main")) el.inert = !!current && narrow.matches;
   };
@@ -417,12 +429,13 @@ export function createRunInspector(options: Options) {
     if (!current) return;
     const { clientWidth: width, clientHeight: height } = pane;
     const resized = current.width !== width || current.height !== height;
-    if (resize && resized && current.scope.section === "timeline" && !current.scope.followPaused && !reading()
+    const scope = current.scope;
+    if (resize && resized && scope.section === "timeline" && !scope.followPaused && !scope.stream?.full && !reading()
       && view.scrollTop + bottomTolerance >= current.bottom) view.scrollTop = view.scrollHeight;
     current.width = width;
     current.height = height;
     current.bottom = bottom();
-    const hidden = current.scope.section !== "timeline" || (atBottom() && !current.scope.stream?.more && !nextChild(current.scope));
+    const hidden = scope.section !== "timeline" || (atBottom() && !scope.stream?.more && !scope.stream?.full && !nextChild(scope));
     if (hidden && document.activeElement === jump) view.focus({ preventScroll: true });
     hide(jump, hidden);
   }
@@ -466,7 +479,7 @@ export function createRunInspector(options: Options) {
     logSelect.setAttribute("aria-label", "Child log");
     logSelect.hidden = true;
     const browseStart = button(timeline, "Browse from start", () => { if (current) chooseMode(current, "chronological"); }, "run-browse");
-    browseStart.title = "Earlier records are not included in this tail view";
+    browseStart.title = "Read recorded events from the start of this log";
     browseStart.hidden = true;
     const logBody = add(timeline, "div");
     const logMessage = add(timeline, "p", "", "run-muted");
@@ -538,9 +551,9 @@ export function createRunInspector(options: Options) {
     return true;
   }
 
-  function chooseMode(o: Open, mode: LogMode) {
+  function chooseMode(o: Open, mode: LogMode, file = o.scope.stream?.file) {
     stopRequest(o);
-    const scope = o.scope, file = scope.stream?.file;
+    const scope = o.scope;
     scope.followPaused = false;
     if (mode === "latest" && file) {
       const key = streamKey(file, mode);
@@ -649,18 +662,19 @@ export function createRunInspector(options: Options) {
     const currentFile = scope.stream?.file;
     const currentChildIsFinished = scope.job && snapshot.delegate?.finishedAt !== undefined && currentFile
       && snapshot.delegate.finishedAt >= Number(currentFile.slice(6, -4));
-    const hasMore = overview ? scope.stream?.more : page?.more;
-    const state = snapshot.changed ? "changed" : hasMore ? "more" : !o.active ? "missing" : !scope.job ? "pending"
-      : currentFile === latest && !currentChildIsFinished ? "unknown" : "missing";
-    scope.stream?.apply(page, state, o.jobs);
-    if (!hasMore && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
-    hide(scope.loadMore, !hasMore);
-    hide(scope.browseStart, !scope.stream?.earlier);
+    const stream = scope.stream;
+    const state = snapshot.changed ? "changed" : (overview ? stream?.more : page?.more) ? "more" : !o.active ? "missing"
+      : !scope.job ? "pending" : currentFile === latest && !currentChildIsFinished ? "unknown" : "missing";
+    stream?.apply(page, state, o.jobs);
+    if (!stream?.more && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
+    hide(scope.loadMore, !stream?.more);
+    hide(scope.browseStart, !stream?.earlier && !stream?.full);
     if (!overview) scope.scanMessage = scanMessage;
     text(scope.logMessage, snapshot.changed ? "This log was replaced or removed. Reopen the inspector to read the current archive."
+      : stream?.full ? "Latest window is full. Jump to latest for a fresh tail, or use Browse from start or Files & raw."
       : !page && !overview ? scope.job ? "No child log recorded or available yet." : "No activity log available."
-      : hasMore ? scope.scanMessage ?? moreEvents
-      : scope.stream?.partial ? "The last record is incomplete. Files & raw includes its recorded bytes."
+      : stream?.more ? scope.scanMessage ?? moreEvents
+      : stream?.partial ? "The last record is incomplete. Files & raw includes its recorded bytes."
       : scope.job && latest && latest !== currentFile ? `Viewing ${currentFile}. Choose ${latest} for the newest log.` : "");
     scope.loaded = true;
   }
@@ -689,7 +703,7 @@ export function createRunInspector(options: Options) {
     const valid = () => current === o && o.request === controller;
     let switched = false, catchUp = false;
     try {
-      const overview = !advance && (scope.section === "files" || scope.stream?.more === true
+      const overview = !advance && (scope.section === "files" || scope.stream?.full || scope.stream?.more === true
         && (scope.mode === "chronological" || !canFollow(scope)));
       const previous = scope.stream, previousCursor = previous?.cursor;
       if (scope.section === "files") scope.refreshTimeline = true;
@@ -747,9 +761,9 @@ export function createRunInspector(options: Options) {
       const place = advance ? "preserve" : scope.topOnDraw && scope.section === "timeline" && view.scrollTop === 0 ? "top" : "follow";
       keepPlace(() => draw(o, scope, snapshot, overview, scanMessage), place);
       scope.topOnDraw = false;
-      switched = follow && selectNewest(o);
+      switched = follow && !scope.stream?.full && selectNewest(o);
       // A cached tail can have a backlog, even after settlement. Advance only while making progress.
-      catchUp = follow && scope.mode === "latest" && snapshot.page?.more === true
+      catchUp = follow && scope.mode === "latest" && scope.stream?.more === true && snapshot.page?.more === true
         && (scope.stream !== previous || snapshot.page.cursor !== previousCursor);
     } catch (error) {
       if (!valid()) return;
@@ -876,7 +890,8 @@ export function createRunInspector(options: Options) {
   jump.addEventListener("click", () => {
     const o = current;
     if (o) o.scope.followPaused = false;
-    if (o && selectNewest(o)) {
+    if (o?.scope.stream?.full) chooseMode(o, "latest", nextChild(o.scope));
+    else if (o && selectNewest(o)) {
       stopRequest(o);
       void poll(o);
     } else if (o?.scope.stream?.more) chooseMode(o, "latest");

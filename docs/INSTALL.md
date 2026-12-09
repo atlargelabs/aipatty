@@ -423,6 +423,9 @@ in a tool result or job manifest is opened. A missing delegate manifest does not
 older releases can be absent or incomplete; ordinary text and unfamiliar event formats are still available as raw
 bytes when the log exists. If a browser can't initiate the native attachment download, the in-pane preview can page
 through the bytes. Treat downloads as private; they can contain the original task, tool inputs, and returned data.
+A fresh tail can omit an oversized record whose start is outside its byte window. **Browse from start** can scan for
+it chronologically. When the Latest window fills, status still refreshes; **Jump to latest** starts a fresh tail
+without changing the archive.
 
 To regenerate the inspector screenshots with synthetic archives and headless Chrome from a checkout:
 

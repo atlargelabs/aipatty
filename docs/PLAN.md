@@ -197,7 +197,9 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   icon, model picker, cost, and a read-only pane for the exact
   Pi run behind a tool call. The inspector folds recorded arguments and results into a paged timeline, opens the
   same run's delegate logs in place, and provides raw files without trying to recover unarchived output. It follows
-  completed records while the selected run/log is active and you're at the bottom. It is not an interactive terminal.
+  completed records while the selected run/log is active and you're at the bottom. Latest stops at a bounded
+  in-memory window without discarding what you are reading; explicit paging and raw files remain available.
+  It is not an interactive terminal.
   Add a Gmail switch when Gmail ships. The
   transcript is drawn by [the card pipeline](WEB-CARDS.md), an ordered list of pure steps that later features add to.
   A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math.

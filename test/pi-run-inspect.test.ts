@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
 import { openHost } from "../src/host.ts";
 import { piRunApiPath, piRunInspectionHeader, type PiRunInspection } from "../src/protocol.ts";
-import { endTool, jsonLine, jsonLines, proseEvent, startTool, viewChild, viewJob, viewRun } from "./fixtures/pi-run-view.ts";
+import { endTool, jsonLine, jsonLines, proseEvent, startTool, toolResultEvent, viewChild, viewJob, viewRun } from "./fixtures/pi-run-view.ts";
 import { archivedPiRun, fauxConfig, fixture } from "./helpers.ts";
 
 const marker = { [piRunInspectionHeader]: "1" };
@@ -135,6 +135,55 @@ test("inspection pages old activity and complete oversized records without advan
   assert.equal(changed.changed, true);
   assert.equal(changed.page, undefined);
   assert.equal((await artifact(url, "preview", spans)).status, 409);
+});
+
+test("oversized Pi tool-result messages keep bounded identity and byte spans in chronological pages", async t => {
+  const { dir, url } = await server(t);
+  const id = 'wrapper-"quoted"-\\-☃', name = "wrapper_tool";
+  const before = jsonLines(startTool("duplicate", "read", {}), endTool("duplicate", "read", { output: "Finished" }), startTool(id, name, {}));
+  const log = join(await archivedPiRun(dir, viewRun, {}, before), "events.jsonl");
+  const tailBefore = (await inspection(url, { tail: "1" })).page!;
+  assert.equal(tailBefore.earlier, false);
+  const payload = "synthetic output\n".repeat(17_000);
+  const duplicate = toolResultEvent("duplicate", "read", payload);
+  const lone = toolResultEvent(id, name, payload, true);
+  const impostor = jsonLine({ type: "message_end", message: { role: "assistant", quoted: JSON.stringify(lone.message) } });
+  const overlong = jsonLine(toolResultEvent("x".repeat(1025), name, payload));
+  const copies = jsonLines({ ...duplicate, type: "message_start" }, duplicate);
+  const omittedInTail = jsonLine(lone);
+  await appendFile(log, copies + impostor + overlong + omittedInTail.slice(0, -1));
+  const torn = (await inspection(url, { tail: "1" })).page!;
+  assert.equal(torn.partial, true);
+  assert.equal(torn.cursor, "", "a tail inside an unfinished line is not a usable cursor");
+  await appendFile(log, "\n");
+  const tailAfter = (await inspection(url, { tail: "1" })).page!;
+  assert.deepEqual(tailAfter.events, []);
+  assert.equal(tailAfter.earlier, true, "the completed record began outside the tail window; Browse from start can recover it");
+  assert.equal(tailAfter.partial, false);
+  assert.equal(tailAfter.more, false);
+
+  async function pages(query: Record<string, string>) {
+    let page = (await inspection(url, query)).page!;
+    const items = [...page.events];
+    for (let windows = 1; page.more; windows++) {
+      assert.ok(windows < 20);
+      page = (await inspection(url, { cursor: page.cursor })).page!;
+      items.push(...page.events);
+    }
+    return items;
+  }
+  const appended = await pages({ cursor: tailBefore.cursor });
+  const start = Buffer.byteLength(before + copies + impostor + overlong);
+  const end = start + Buffer.byteLength(omittedInTail);
+  assert.deepEqual(appended.map(event => event.kind), ["tool-result", "diagnostic", "diagnostic", "tool-result"]);
+  assert.deepEqual(appended[0], { kind: "tool-result", id: "duplicate", name: "read",
+    start: Buffer.byteLength(before + jsonLine({ ...duplicate, type: "message_start" })), end: Buffer.byteLength(before + copies) });
+  assert.deepEqual(appended.at(-1), { kind: "tool-result", id, name, start, end }, "don't infer success or failure after the bounded header");
+  assert.deepEqual(await pages({}), [...tailBefore.events, ...appended]);
+  assert.deepEqual(await pages({ cursor: tailAfter.cursor }), [], "following the tail doesn't go backwards");
+  const span = await artifact(url, "download", { file: "events.jsonl", offset: String(start), end: String(end), version: tailAfter.version });
+  assert.equal(await span.text(), omittedInTail);
+  assert.equal(await (await artifact(url, "download", { file: "events.jsonl" })).text(), before + copies + impostor + overlong + omittedInTail);
 });
 
 test("inspection distinguishes invalid delegate metadata from an unrecorded manifest", async t => {

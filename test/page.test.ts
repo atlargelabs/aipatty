@@ -19,7 +19,7 @@ import { brandStylePath } from "../src/web/brand.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fauxPages, pagesBrowserFixture } from "./fixtures/pages.ts";
-import { endTool, jsonLine, jsonLines, proseEvent, startTool, viewChild, viewJob, viewRun } from "./fixtures/pi-run-view.ts";
+import { endTool, jsonLine, jsonLines, proseEvent, startTool, toolResultEvent, viewChild, viewJob, viewRun } from "./fixtures/pi-run-view.ts";
 import { archivedPiRun, checkout, fauxConfig, fixture, realConfig, until } from "./helpers.ts";
 
 const health = { ok: true as const, commit: "test", startedAt: "now", version: "0" };
@@ -1422,6 +1422,92 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
   await until(banner, text => text.includes("did not start a Pi run"));
   assert.doesNotMatch((await pane()).text, /Loading/);
   assert.equal((await requests()).length, count);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("Latest pairs oversized tool results, then stops at its window limit until explicitly refreshed", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const config = fauxConfig(dir);
+  const host = await openHost(config);
+  let active = true;
+  const startedAt = Date.now();
+  const inspect = runInspector(dir, config.pi.repo, id => active && id === viewRun ? startedAt : undefined);
+  const requests: string[] = [];
+  const api = await startApi({ ...host, runs: { ...host.runs, inspect(id, action, query) {
+    if (action === "inspect") requests.push(query.toString());
+    return inspect(id, action, query);
+  } } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  await root.commit(async tx => {
+    (await tx.doc(LiveDoc, root.id)).tools = [{ name: "pi", callId: "long-live", status: "running", details: { runId: viewRun } }];
+  }, ctx);
+  const rows = (label: string, count: number) => jsonLines(...Array.from({ length: count }, (_, i) => proseEvent(`${label} ${i + 1}.`)));
+  const log = join(await archivedPiRun(dir, viewRun, { summary: "Synthetic long run finished." }, jsonLines(
+    proseEvent("First recorded activity"), startTool("both", "read", {}), endTool("both", "read", { output: "Done" }),
+    startTool("wrapper", "bash", {}), startTool("later", "edit", { path: "synthetic-cap.md" }),
+  ) + rows("Initial activity", 56)), "events.jsonl");
+  const browser = await openBrowser(t);
+  await browser.viewport(1100, 580);
+  await browser.navigate(`http://127.0.0.1:${api.port}/`);
+  const opener = '#live .liveTool button[data-action="openPane"]';
+  await until(() => browser.evaluate(`!!document.querySelector(${JSON.stringify(opener)})`));
+  const stream = ".run-stream:not([hidden])";
+  const click = (selector: string) => browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const shows = (label: string) => until(() => browser.evaluate<string>("document.querySelector('#pi-run').innerText"), value => value.includes(label));
+  const statuses = () => browser.evaluate<string[]>(`Array.from(document.querySelectorAll('${stream} .run-tool-status'), el => el.textContent)`);
+  const prose = () => browser.evaluate<number>(`document.querySelectorAll('${stream} .run-prose').length`);
+  await click(opener);
+  await shows("Initial activity 56.");
+  assert.equal(requests[0], "tail=1");
+  assert.deepEqual(await statuses(), ["Finished", "Pending result", "Pending result"]);
+  const output = "Synthetic large output\n".repeat(12_000);
+  const duplicate = toolResultEvent("both", "read", output), wrapper = toolResultEvent("wrapper", "bash", output, true);
+  await appendFile(log, jsonLines({ ...duplicate, type: "message_start" }, duplicate, { ...wrapper, type: "message_start" }, wrapper));
+  await until(statuses, labels => labels[1] === "Result recorded");
+  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Pending result"], "the wrapper pairs once and doesn't guess the status");
+  assert.equal(await browser.evaluate(`document.querySelectorAll('${stream} .run-log > .run-row').length`), 0, "no duplicate diagnostics");
+
+  await appendFile(log, rows("Catch-up activity", 528)); // 590 projected records including the two wrappers.
+  await shows("Catch-up activity 528.");
+  const editRow = `${stream} .run-row:last-child`;
+  await click(`${stream} .run-group > summary`);
+  await click(`${editRow} > summary`);
+  await shows("synthetic-cap.md");
+  const top = await browser.evaluate<number>(`{
+    const view = document.querySelector('#pi-run-view');
+    window.readRow = view.querySelector('${editRow}'); window.readArgs = window.readRow.querySelector('pre');
+    window.readRow.querySelector('summary').focus({ preventScroll: true });
+    getSelection().setBaseAndExtent(window.readArgs.firstChild, 4, window.readArgs.firstChild, 14);
+    view.scrollTop = 100; view.scrollTop;
+  }`);
+  await appendFile(log, rows("Last retained activity", 10) + jsonLine(endTool("later", "edit", { output: "After the window" }))
+    + rows("Unrendered activity", 20));
+  await shows("Latest window is full");
+  assert.equal(await prose(), 594);
+  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Result not loaded"]);
+  assert.equal(await browser.evaluate(`window.readRow.open && window.readArgs.isConnected
+    && document.activeElement === window.readRow.querySelector('summary') && getSelection().anchorNode === window.readArgs.firstChild
+    && document.querySelector('#pi-run-view').scrollTop === ${top}`), true, "reaching the limit preserves reading and selection");
+
+  const stopped = requests.length;
+  await appendFile(log, rows("More recorded activity", 65));
+  await until(() => requests.length, n => n > stopped);
+  active = false;
+  await shows("Synthetic long run finished.");
+  assert.ok(requests.slice(stopped).every(query => query === "overview=1"));
+  assert.equal(await prose(), 594, "overview polling and settlement do not accumulate timeline rows");
+  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Result not loaded"]);
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
+  assert.equal(await browser.evaluate("document.querySelector('#pi-run-jump').hidden"), false, "Jump is available even at the bottom of a full window");
+  await click("#pi-run-jump");
+  await shows("More recorded activity 65.");
+  assert.equal(requests.at(-1), "tail=1");
+  assert.equal(await prose(), 60);
+  assert.equal(await browser.evaluate("window.readRow.isConnected"), false, "only the explicit jump replaces the live window");
+  await click(".run-browse");
+  await shows("First recorded activity");
+  assert.equal(requests.at(-1), "", "Browse fetches the start of the same log");
   assert.deepEqual(browser.errors, []);
 });
 

@@ -171,10 +171,14 @@ continuations; switching logs does not pair records across files. **Parent run**
 and control. While the run is active, the pane checks the displayed log about every 1.5 seconds and follows at the
 bottom without closing open rows or dragging you down while you read. Returning from **Files & raw** keeps your log
 and reading position if you scrolled back, were focused inside a record, or pinned a specific attempt.
-**Jump to latest** goes to the bottom or opens a bounded tail.
+**Jump to latest** goes to the bottom or opens a bounded tail. The tail can omit a large record that starts
+outside its byte window; chronological paging can recover it. A recognized oversized tool event can be paired and
+opened, but its success or failure is shown only if the inspector can read that status.
 Choosing **Follow newest child log** catches up on an already open tail page by page, even after the run ends, as
-long as you stay at the bottom. Use **Browse from start** from a tail or **Load next event page** in the chronological
-view to read earlier or more records. The pane is read-only, not a terminal.
+long as you stay at the bottom. Each Latest stream stops adding activity after 600 projected records (including
+copies). Status and file availability still refresh. **Jump to latest** then replaces that window with a fresh tail;
+it does not happen automatically while you're reading. Use **Browse from start** or **Files & raw** for older or
+omitted records, and **Load next event page** to continue chronological browsing. The pane is read-only, not a terminal.
 
 Refused requests have no run. Finished runs remain readable after their workspaces are deleted if their archives
 are retained. Missing and removed files are marked unavailable. Archives can contain sensitive information: anyone

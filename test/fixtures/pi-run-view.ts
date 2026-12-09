@@ -9,6 +9,10 @@ export const startTool = (toolCallId: string, toolName: string, args: unknown) =
 export const endTool = (toolCallId: string, toolName: string, result: unknown, isError = false) => ({
   type: "tool_execution_end", toolCallId, toolName, result, isError,
 });
+// Match pi-agent-core's serialized field order in JSON print mode, with status after content.
+export const toolResultEvent = (toolCallId: string, toolName: string, text: string, isError = false) => ({
+  type: "message_end", message: { role: "toolResult", toolCallId, toolName, content: [{ type: "text", text }], details: {}, isError, timestamp: 0 },
+});
 export const proseEvent = (text: string) => ({
   type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] },
 });

@@ -15,7 +15,14 @@ const windowBytes = 256 * 1024;
 const maxRows = 60;
 const previewBytes = 32 * 1024;
 const jobBytes = 256 * 1024;
-const repeatedEventPrefix = new RegExp(`^\\s*\\{\\s*"type"\\s*:\\s*"(?:${repeatedEventTypes.join("|")})"\\s*,`);
+const ignoredLargeEvent = new RegExp(`^\\s*\\{\\s*"type"\\s*:\\s*"(?:message_start|${repeatedEventTypes.join("|")})"\\s*,`);
+const largeHeaderBytes = 4096;
+const maxToolName = 160;
+const maxToolId = 1024;
+const jsonString = String.raw`"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"`;
+const identityFields = String.raw`"toolCallId"\s*:\s*(${jsonString})\s*,\s*"toolName"\s*:\s*(${jsonString})\s*,`;
+// Pi's JSON mode preserves the field order from pi-agent-core, including the nested ToolResultMessage.
+const largeToolHeader = new RegExp(String.raw`^\s*\{\s*"type"\s*:\s*(?:"tool_execution_(start|end)"\s*,|"message_end"\s*,\s*"message"\s*:\s*\{\s*"role"\s*:\s*"toolResult"\s*,)\s*${identityFields}`);
 const fileVersion = (stat: Stats) => [stat.dev, stat.ino, Math.floor(stat.birthtimeMs)].map(n => n.toString(16)).join("-");
 const versionPattern = /^[a-f0-9-]{1,112}$/;
 // Event spans and .log previews must survive appends. Other artifacts can be rewritten in place.
@@ -143,28 +150,27 @@ function projection(bytes: Buffer, span: PiRecordedSpan): PiRecordedEvent | unde
   if (!kind) return undefined; // updates, duplicates of whole turns, and unknown types remain in the raw log
   const tool = kind === "tool-result" ? message! : event;
   const fullName = typeof tool.toolName === "string" ? tool.toolName : undefined;
-  const name = fullName?.slice(0, 160) ?? "Unknown tool";
-  const id = fullName === name && typeof tool.toolCallId === "string" && tool.toolCallId.length <= 1024 ? tool.toolCallId : undefined;
+  const name = fullName?.slice(0, maxToolName) ?? "Unknown tool";
+  const id = fullName === name && typeof tool.toolCallId === "string" && tool.toolCallId.length <= maxToolId ? tool.toolCallId : undefined;
   const error = typeof tool.isError === "boolean" ? tool.isError : undefined;
   const jobs = linkedJobs(name, object((kind === "tool-result" ? tool : object(event.result))?.details));
   return { ...span, kind, name, id, error, jobs: jobs.length ? jobs : undefined };
 }
 
-// Pi emits these three header fields before the arguments/result. Only use identity when we see that
-// exact JSON prefix; other large records still get a byte-exact link, not a guessed type or association.
+// Only read identity from the bounded, structured prefix. Status and delegate links can follow the payload.
 function largeProjection(bytes: Buffer, span: PiRecordedSpan): PiRecordedEvent | undefined {
   const prefix = bytes.toString("utf8");
-  // Delegates may record full streaming updates. Leave them in the raw log, just like small updates.
-  if (repeatedEventPrefix.test(prefix)) return undefined;
-  const string = '"(?:[^"\\\\\x00-\x1f]|\\\\.)*"';
-  const header = new RegExp(`^\\s*\\{\\s*"type"\\s*:\\s*"tool_execution_(start|end)"\\s*,\\s*"toolCallId"\\s*:\\s*(${string})\\s*,\\s*"toolName"\\s*:\\s*(${string})\\s*,`);
-  const match = header.exec(prefix);
+  // Like small message starts and updates, these copies stay in the log, not the Timeline.
+  if (ignoredLargeEvent.test(prefix)) return undefined;
+  const match = largeToolHeader.exec(prefix);
   if (match) {
-    try {
-      const id = JSON.parse(match[2]) as string;
-      const name = JSON.parse(match[3]) as string;
-      return { ...span, kind: match[1] === "start" ? "start" : "end", id: id.length <= 1024 && name.length <= 160 ? id : undefined, name: name.slice(0, 160) };
-    } catch { /* a malformed header isn't identity */ }
+    const [, execution, rawId, rawName] = match;
+    const id = JSON.parse(rawId) as string;
+    const name = JSON.parse(rawName) as string;
+    if (id.length <= maxToolId && name.length <= maxToolName) {
+      const kind = execution === "start" ? "start" : execution === "end" ? "end" : "tool-result";
+      return { ...span, kind, id, name };
+    }
   }
   return { ...span, kind: "diagnostic", label: "Large recorded event" };
 }
@@ -178,6 +184,7 @@ async function eventTail(file: FileHandle, name: string, scope: string, version:
     const lf = bytes.indexOf(10);
     // No boundary in the tail window yet. Don't commit a cursor inside an unfinished large record.
     if (lf < 0) return { file: name, version, events: [], cursor: "", more: false, partial: true, earlier };
+    // This record began outside the bounded tail. Chronological paging can scan it from its start.
     from = lf + 1;
   }
   const events: PiRecordedEvent[] = [];
@@ -218,7 +225,7 @@ async function eventPage(dir: string, name: string, scope: string, query: Return
       if (lf < 0) break;
       const span = { start: position, end: scan + lf + 1 };
       const event = position < scan
-        ? largeProjection(await readAt(file, position, 4096), span)
+        ? largeProjection(await readAt(file, position, largeHeaderBytes), span)
         : projection(bytes.subarray(from, lf), span);
       if (event) events.push(event);
       from = lf + 1;
