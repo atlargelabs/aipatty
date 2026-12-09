@@ -20,8 +20,18 @@ function commit(store: AccountsStore, args: ReturnType<typeof input>) {
   assert.deepEqual(plan.errors, []);
   return store.commitImport({ ...args, token: plan.token });
 }
+function allRows(store: AccountsStore) {
+  const rows = [];
+  let offset = 0;
+  for (;;) {
+    const page = store.ledger({ offset: String(offset) });
+    rows.push(...page.rows.map(row => ({ ...row })));
+    if (page.next === null) return rows;
+    offset = page.next;
+  }
+}
 function row(store: AccountsStore, sourceId: string) {
-  const found = store.ledger({}).rows.find(row => row.sourceId === sourceId);
+  const found = allRows(store).find(row => row.sourceId === sourceId);
   assert.ok(found, `missing synthetic row ${sourceId}`);
   return found;
 }
@@ -101,7 +111,7 @@ test("Accounts regex past previews bind the pattern and rows, and only explicit 
   assert.ok(!preview.matches.some(row => row.id === hidden));
   const change = { ...anchored, ...fields("Regex backfill"), token: preview.token };
   assert.throws(() => store.edit(seed, { ...change, ...broader, past: [selected] }), /preview has changed/);
-  assert.throws(() => store.edit(seed, { ...change, past: "all" }), /Select specific regex matches/);
+  assert.throws(() => store.edit(seed, { ...change, past: "all" }), /Reopen transaction review/);
   for (const id of [human, hidden, row(store, "inflow").id, row(store, "outside-account").id, row(store, "not-original-match").id]) {
     assert.throws(() => store.edit(seed, { ...change, past: [id], saveRule: true }), /eligible transactions/);
   }
@@ -121,6 +131,102 @@ test("Accounts regex past previews bind the pattern and rows, and only explicit 
   assert.equal(row(store, "protected").merchant, "Operator exception");
   assert.equal(row(store, "past-0").merchant, "Another operator exception");
   assert.equal(store.previewImport(input(tx(example("999"), "future"))).automatic, 0, "backfilling alone did not teach a rule");
+});
+
+for (const mode of ["exact", "regex"] as const) {
+  test(`Accounts ${mode} bulk assignment uses only the draft on all matching non-approved Unassigned rows`, async t => {
+    const store = await open(t);
+    const details = example("123");
+    commit(store, input(tx(details, "seed") + tx(details, "teacher") + tx(details, "approved-unassigned") +
+      tx(details, "inflow", 1) + tx("Another shop", "other-teacher") + tx("Another shop", "other-match") +
+      Array.from({ length: 44 }, (_, i) => tx(i % 2 ? details : mode === "regex" ? example("456") : " amazon  mktplace example123 ", `past-${i}`)).join("")));
+    commit(store, input(tx(details, "other-account"), "Example savings"));
+    const seed = row(store, "seed").id;
+    const teacher = row(store, "teacher").id;
+    const approved = row(store, "approved-unassigned").id;
+    store.edit(approved, { kind: "unassigned", token: store.editPreview(approved).token });
+    teach(store, teacher, "Oldest regex", anchored);
+    teach(store, teacher, "Newer regex", broader);
+    teach(store, row(store, "other-teacher").id, "Unrelated rule");
+    teach(store, teacher, "Exact winner");
+    commit(store, input(tx(details, "automatic")));
+    const exact = { matchMode: "exact", id: store.editPreview(teacher).rule!.id } as const;
+    store.editRule(exact, { ...fields("Partial automatic"), subcategory: "", token: store.rulePreview(exact).token });
+    commit(store, input(tx(details, "partial")));
+    teach(store, teacher, "Exact winner");
+
+    const matcher = mode === "regex" ? draft("^AMAZON MKTPLACE EXAMPLE[1-4][0-9]+$") : {};
+    const before = allRows(store);
+    const savedRules = store.rules(undefined).rows;
+    const preview = store.editPreview(seed, matcher);
+    assert.deepEqual([preview.unassignedMatches, preview.automatic, preview.protected, preview.matches.length], [44, 2, 2, matchLimit]);
+    assert.deepEqual(allRows(store), before, "even the full-scope preview is read-only");
+    const change = { ...matcher, ...fields("One-time draft"), token: preview.token, past: "unassigned" };
+    const legacy = { ...change, past: "all", saveRule: true };
+    assert.throws(() => store.edit(seed, legacy), /Reopen transaction review/, "the transaction endpoint cannot run the broader legacy backfill");
+    assert.throws(() => store.edit(seed, { ...change, past: ["unassigned", approved] }), /Select only eligible/);
+    assert.throws(() => store.edit(seed, { ...change, kind: "refund" }), /must be money in/);
+    assert.throws(() => store.edit(seed, { ...change, subcategory: "Flights" }), /belonging to the category/);
+    assert.throws(() => store.edit(seed, { ...change, kind: "unassigned", category: null, subcategory: null }), /Choose a transaction kind/);
+    assert.throws(() => store.edit(seed, { ...change, subcategory: "", saveRule: true }), /Choose both a category and a subcategory/);
+    assert.deepEqual(allRows(store), before);
+    assert.deepEqual(store.rules(undefined).rows, savedRules);
+
+    assert.deepEqual(store.edit(seed, change), { updated: 44, savedRule: false });
+    assert.deepEqual(allRows(store), before.map(previous => {
+      const isSeed = previous.id === seed;
+      return isSeed || previous.sourceId?.startsWith("past-") ? {
+        ...previous, ...fields("One-time draft"), provenance: isSeed ? "approved" : "automatic", revision: previous.revision + 1, needsReview: 0,
+      } : previous;
+    }));
+    assert.deepEqual(store.rules(undefined).rows, savedRules, "applying to existing matches neither enables nor reprioritizes rules");
+    const future = store.previewImport(input(tx(details, "future-exact") + tx(example("456"), "future-regex")));
+    assert.deepEqual(future.sample.map(row => row.classification?.merchant), ["Exact winner", "Oldest regex"]);
+    assert.equal(store.editPreview(seed, matcher).unassignedMatches, 0, "the same draft no longer finds rows to backfill");
+  });
+}
+
+test("Accounts rolls back approval, bulk assignment, and rule creation together if a write fails", async t => {
+  const dir = await fixture(t);
+  const store = openAccountsStore(dir);
+  t.after(store.close);
+  const details = example("123");
+  commit(store, input(tx(details, "oldest") + tx(details, "newer") + tx(details, "seed")));
+  const seed = row(store, "seed").id;
+  const before = allRows(store);
+  const preview = store.editPreview(seed);
+  assert.equal(preview.unassignedMatches, 2);
+  // Abort on the last match, after approval, rule creation, and at least one bulk update.
+  const db = new DatabaseSync(join(dir, "accounts.sqlite"));
+  try {
+    db.exec(`CREATE TRIGGER reject_bulk_update BEFORE UPDATE ON transactions
+      WHEN OLD.source_id = 'oldest' BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;`);
+  } finally { db.close(); }
+  assert.throws(() => store.edit(seed, { ...fields("Changes roll back"), token: preview.token, past: "unassigned", saveRule: true }), /fixture write failure/);
+  assert.deepEqual(allRows(store), before);
+  assert.deepEqual(store.rules(undefined).rows, []);
+});
+
+test("Accounts bulk previews protect matches outside the sample, even across a reset with reused IDs", async t => {
+  const store = await open(t);
+  const rows = tx(example("456"), "outside-sample") + Array.from({ length: matchLimit }, (_, i) => tx(example("456"), `past-${i}`)).join("") +
+    tx(example("123"), "seed");
+  commit(store, input(rows));
+  const seed = row(store, "seed").id;
+  const preview = store.editPreview(seed, anchored);
+  assert.equal(preview.unassignedMatches, matchLimit + 1);
+  const change = { ...anchored, kind: "transfer", token: preview.token, past: "unassigned", saveRule: true };
+  store.reset();
+  commit(store, input(rows.replace(",-1,outside-sample", ",-2,outside-sample")));
+  const fresh = store.editPreview(seed, anchored);
+  assert.deepEqual(fresh.matches, preview.matches);
+  assert.equal(fresh.unassignedMatches, preview.unassignedMatches);
+  assert.throws(() => store.edit(seed, change), /preview has changed/);
+  assert.equal(row(store, "seed").provenance, "review");
+  assert.deepEqual(store.rules(undefined).rows, []);
+  assert.deepEqual(store.edit(seed, { ...change, token: fresh.token }), { updated: matchLimit + 1, savedRule: true });
+  assert.equal(row(store, "outside-sample").kind, "transfer", "transfers do not require a category");
+  assert.equal(row(store, "outside-sample").needsReview, 0);
 });
 
 test("Accounts rejects a backfill if reset and re-import replace a previewed row under the same ID", async t => {
@@ -196,14 +302,20 @@ test("Accounts validates shared regex work and rule-count limits without partial
   const seed = row(store, "seed").id;
   const heavy = draft("a*".repeat(75) + "b$");
   teach(store, seed, "Broad", heavy);
-  const many = input(Array.from({ length: 90 }, (_, i) => tx("a".repeat(1_000), `heavy-${i}`)).join(""));
+  const many = input(Array.from({ length: 89 }, (_, i) => tx("a".repeat(1_000), `heavy-${i}`)).join("") + tx("AB", "bulk-match"));
   assert.throws(() => store.previewImport(many), /work limit/);
   assert.throws(() => store.commitImport({ ...many, token: "not-a-current-preview" }), /work limit/);
   assert.equal(store.ledger({}).rows.length, 1);
   const first = store.rules(undefined).rows[0];
   const ref = { matchMode: "regex", id: Number(first.id) } as const;
   store.pauseRule(ref.id, { paused: true }, "regex");
+  const oldBulkPreview = store.editPreview(seed, heavy);
   assert.equal(commit(store, many).added, 90);
+  const before = allRows(store);
+  assert.throws(() => store.editPreview(seed, heavy), /work limit/);
+  assert.throws(() => store.edit(seed, { ...heavy, ...fields("Do not save"), token: oldBulkPreview.token, past: "unassigned", saveRule: true }), /work limit/);
+  assert.deepEqual(allRows(store), before, "a matching row scanned before the budget was exhausted is not partially saved");
+  assert.equal(store.rules(undefined).rows[0].paused, 1);
   assert.throws(() => store.rulePreview(ref, heavy), /work limit/);
   assert.equal(store.rulePreview(ref).token, null, "the editor can still open so the offending pattern can be changed");
   for (let i = 0; i < regexRuleLimit; i++) teach(store, seed, "Bounded example", draft(`^AB${"x?".repeat(i)}$`));

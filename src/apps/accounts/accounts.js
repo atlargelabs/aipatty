@@ -361,7 +361,8 @@ confirm.addEventListener("click", async () => {
 });
 
 const dialog = $("edit-dialog"), editFields = $("edit-fields"), editKind = $("edit-kind"), editCategory = $("edit-category"),
-  editSubcategory = $("edit-subcategory"), editMerchant = $("edit-merchant"), saveRule = $("save-rule"), backfillAll = $("backfill-all");
+  editSubcategory = $("edit-subcategory"), editMerchant = $("edit-merchant"), saveRule = $("save-rule"),
+  applyExisting = $("apply-existing"), backfillAll = $("backfill-all");
 const matchMode = $("match-mode"), rulePattern = $("rule-pattern"), previewMatches = $("preview-matches"), saveEdit = $("save-edit");
 let editPath, editContext, editSequence = 0;
 const rulePath = rule => `${rule.matchMode === "regex" ? "regex-rules" : "rules"}/${rule.id}`;
@@ -375,25 +376,33 @@ function renderEditOriginal(row) {
     node("p", `Current: ${outcome(row)} · ${provenance[row.provenance]}`, "muted"));
 }
 function matchChecks() { return [...$("match-rows").querySelectorAll("input")]; }
-function pastSelection() { return backfillAll.checked ? "all" : matchChecks().filter(input => input.checked).map(input => Number(input.value)); }
+function pastSelection() {
+  if (applyExisting.checked) return "unassigned";
+  if (backfillAll.checked) return "all";
+  return matchChecks().filter(input => input.checked).map(input => Number(input.value));
+}
 function editEffect() {
   if (!editContext) return;
   const { target, rule, token } = editContext;
   const canTeach = editKind.value !== "unassigned";
   const conflict = target && rule && (target.id !== rule.id || target.matchMode !== rule.matchMode);
-  if (!canTeach) {
-    saveRule.checked = backfillAll.checked = false;
-    for (const input of matchChecks()) input.checked = false;
+  if (!canTeach) saveRule.checked = applyExisting.checked = backfillAll.checked = false;
+  for (const input of matchChecks()) {
+    input.disabled = !canTeach || applyExisting.checked || backfillAll.checked;
+    if (!canTeach || applyExisting.checked) input.checked = false;
   }
-  saveEdit.disabled = !token || !!target && (!canTeach || !!conflict);
-  saveRule.disabled = backfillAll.disabled = !canTeach || !token;
-  for (const input of matchChecks()) input.disabled = !canTeach || backfillAll.checked;
-  if (!token) { $("edit-effect").textContent = "Preview these match settings before saving."; return; }
   const past = pastSelection();
-  const count = past === "all" ? editContext.eligible : past.length;
+  const incomplete = past === "unassigned" && !editCategory.disabled && (!editCategory.value || !editSubcategory.value);
+  saveEdit.disabled = !token || incomplete || !!target && (!canTeach || !!conflict);
+  applyExisting.disabled = saveRule.disabled = backfillAll.disabled = !canTeach || !token;
+  if (!token) { $("edit-effect").textContent = "Preview these match settings before saving."; return; }
+  if (incomplete) { $("edit-effect").textContent = "Choose both a category and a subcategory before applying to all matches."; return; }
+  const count = past === "unassigned" ? editContext.unassignedMatches : past === "all" ? editContext.eligible : past.length;
+  const backfill = past === "unassigned"
+    ? `${count} other matching Unassigned transactions will get this classification, marked Automatic. Only this draft is applied. `
+    : count ? `${count} other selected rows will get the same values, marked Automatic, even if another rule would win on import. ` : "No other rows will change. ";
   const now = outcome({ kind: editKind.value, category: editCategory.value, subcategory: editSubcategory.value, merchant: editMerchant.value.trim() });
-  $("edit-effect").textContent = (target ? "The example transaction will not change. " : `Approve this row as ${now}. `) +
-    (count ? `${count} other selected rows will get the same values, marked Automatic, even if another rule would win on import. ` : "No other rows will change. ") +
+  $("edit-effect").textContent = (target ? "The example transaction will not change. " : `Approve this row as ${now}. `) + backfill +
     (conflict ? "Another rule already uses this match. Choose another pattern or edit that rule from the list." : target
       ? `Save the rule as ${now}. It will stay ${target.paused ? "paused" : "active"}.`
       : saveRule.checked ? "Save and enable this rule for future imports." : rule ? "The existing rule will not change." : "No rule will be saved.");
@@ -406,22 +415,23 @@ function categoryOptions(category = editCategory.value, subcategory = editSubcat
   pairControls(setup.taxonomy, editCategory, editSubcategory, subcategory);
 }
 function renderMatches() {
-  const { row, rule, target, token, matches = [], eligible = 0, automatic } = editContext;
+  const { row, rule, target, token, matches = [], eligible = 0, automatic, unassignedMatches } = editContext;
   const regex = matchMode.value === "regex";
   $("pattern-fields").hidden = !regex;
-  $("backfill-all-label").hidden = regex;
-  backfillAll.checked = false;
+  $("backfill-all-label").hidden = !target || regex;
+  applyExisting.checked = backfillAll.checked = false;
   $("edit-rule").textContent = `Only ${row.amountIn ? "money in" : "money out"} in this account can match. ` +
     (regex ? "Regex uses original details without normalizing whitespace." : "Exact ignores case and normalizes whitespace.") +
     (target ? ` Editing the ${target.paused ? "paused" : "active"} rule: ${outcome(target)}.` : rule
       ? ` Current ${rule.paused ? "paused" : "active"} rule: ${outcome(rule)}. Saving and enabling replaces it.` : "");
   $("match-summary").textContent = token
-    ? `${eligible} eligible past matches (${automatic} already automatic). ${editContext.protected} operator-approved matches are protected.`
-      + (regex && eligible ? " Only listed rows can be selected." : "")
+    ? (target ? "" : `${unassignedMatches} other matching Unassigned transactions are eligible for Apply this to all existing transactions. `)
+      + `${eligible} eligible past matches (${automatic} already Automatic); ${matches.length} can be selected individually. `
+      + `${editContext.protected} operator-approved matches are protected.`
     : "Run Preview matches to see eligible past transactions.";
   $("match-details").hidden = !eligible;
   $("match-details").open = regex && !!eligible;
-  $("match-heading").textContent = `Choose past matches · showing ${matches.length} of ${eligible}`;
+  $("match-heading").textContent = `Choose individual past matches · showing ${matches.length} of ${eligible}`;
   $("match-rows").replaceChildren(...matches.map(match => {
     const label = node("label", undefined, "check match-row");
     const input = node("input"); input.type = "checkbox"; input.value = match.id;
@@ -446,7 +456,7 @@ function renderEditor(data) {
   matchMode.value = data.matchMode;
   rulePattern.value = data.pattern ?? "";
   saveRule.checked = false;
-  $("save-rule-label").hidden = !!target;
+  for (const id of ["apply-existing-help", "apply-existing-label", "save-rule-label", "future-rule-help"]) $(id).hidden = !!target;
   $("edit-heading").textContent = target ? "Edit rule · example transaction" : "Review transaction";
   saveEdit.textContent = target ? "Save rule" : "Approve and save";
   previewMatches.disabled = false;

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
-import { AccountsError, categoryPair, classification, currency, key, maxLedger, name, needsReviewSQL, unassigned,
+import { AccountsError, categoryPair, classification, currency, key, maxLedger, missingCategory, name, needsReviewSQL, unassigned,
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
 import { compileRulePattern, regexBudget } from "./rule-pattern.ts";
 
@@ -52,7 +52,8 @@ const ledgerColumns = `t.id, t.account_id AS accountId, a.name AS account, a.cur
   t.provenance, t.revision, ${needsReviewSQL} AS needsReview`;
 const accountsJoin = `FROM transactions t JOIN accounts a ON a.id = t.account_id`;
 const recentFirst = `ORDER BY t.day DESC, t.statement_time DESC, t.id DESC`;
-const matchScope = `account_id = ? AND (amount_in > 0) = ?`;
+const matchScope = `t.account_id = ? AND (t.amount_in > 0) = ?`;
+const unassignedBackfill = "kind = 'unassigned' AND provenance <> 'approved'";
 export const ledgerPageSize = 40;
 export const matchLimit = 25;
 const rulePageSize = 30;
@@ -377,22 +378,25 @@ export function openAccountsStore(dir: string) {
     const rule = (test ? findRegex.get(...scope, pattern) : findExact.get(...scope, descriptor)) as Rule | undefined;
     const clause = `${matchScope} AND t.id <> ?${test ? "" : " AND descriptor_key = ?"}`;
     const args = test ? [...scope, row.id] : [...scope, row.id, descriptor];
-    const candidates = db.prepare(`SELECT t.id, t.provenance, t.revision${test ? ", t.details" : ""}
-      FROM transactions t WHERE ${clause} ${recentFirst}`).iterate(...args) as Iterable<Pick<LedgerRow, "id" | "provenance" | "revision" | "details">>;
+    const candidates = db.prepare(`SELECT ${ledgerColumns}, (${unassignedBackfill}) AS bulkEligible
+      ${accountsJoin} WHERE ${clause} ${recentFirst}`).iterate(...args) as Iterable<LedgerRow & { bulkEligible: number }>;
     const matches: LedgerRow[] = [];
-    const snapshot = [];
+    const unassignedIds: number[] = [];
+    const snapshot = createHash("sha256");
     let eligible = 0, protectedCount = 0, automatic = 0;
-    for (const candidate of candidates) {
+    for (const { bulkEligible, ...candidate } of candidates) {
       if (test && !test(candidate.details, spend)) continue;
-      snapshot.push([candidate.id, candidate.revision, candidate.provenance]);
+      // Include original values even beyond the sample: reset/re-import can reuse an ID and revision.
+      snapshot.update(JSON.stringify(candidate));
       if (candidate.provenance === "approved") { protectedCount++; continue; }
+      if (bulkEligible) unassignedIds.push(candidate.id);
       eligible++;
       if (candidate.provenance === "automatic") automatic++;
-      if (matches.length < matchLimit) matches.push(getRow(candidate.id));
+      if (matches.length < matchLimit) matches.push(candidate);
     }
     const preview = { row, rule, target, ...spec, matches, eligible, protected: protectedCount, automatic,
-      token: hash([row, target, rule, spec, snapshot, matches]) };
-    return { preview, scope, descriptor, clause, args };
+      unassignedMatches: unassignedIds.length, token: hash([row, target, rule, spec, snapshot.digest("hex")]) };
+    return { preview, scope, descriptor, clause, args, unassignedIds };
   }
 
   function editPreview(id: number, input: Record<string, unknown> = {}) {
@@ -420,19 +424,29 @@ export function openAccountsStore(dir: string) {
     });
   }
 
-  function applyEdit({ preview, scope, descriptor, clause, args }: ReturnType<typeof editor>, input: Record<string, unknown>) {
+  function applyEdit({ preview, scope, descriptor, clause, args, unassignedIds }: ReturnType<typeof editor>, input: Record<string, unknown>) {
     const { row, rule, target, matchMode, pattern, matches, token } = preview;
     if (input.token !== token) throw new AccountsError("This edit preview has changed. Preview matches again, or close and reopen the editor to get a fresh preview.");
     const fields = classification(input, row.amountIn);
     const selection = input.past ?? [];
-    const allowed = new Set(matches.map(row => row.id));
-    if (matchMode === "regex" && selection === "all") throw new AccountsError(`Select specific regex matches from the preview (up to ${matchLimit}).`);
-    if (selection !== "all" && (!Array.isArray(selection) || selection.length > matchLimit || selection.some(id => !allowed.has(id)))) {
-      throw new AccountsError("Select only eligible transactions from the preview.");
+    // The broader legacy exact option is only available in the separate Rules editor.
+    if (selection === "all") {
+      if (!target) throw new AccountsError("Reopen transaction review and choose Apply this to all existing transactions or select individual rows.");
+      if (matchMode === "regex") throw new AccountsError(`Select specific regex matches from the preview (up to ${matchLimit}).`);
+    } else if (selection === "unassigned") {
+      if (target) throw new AccountsError("Apply to all existing transactions from transaction review, not Rules.");
+    } else {
+      const allowed = new Set(matches.map(row => row.id));
+      if (!Array.isArray(selection) || selection.length > matchLimit || selection.some(id => !allowed.has(id))) {
+        throw new AccountsError("Select only eligible transactions from the preview.");
+      }
     }
     const saveRule = !!target || input.saveRule === true;
     if (fields.kind === "unassigned" && (saveRule || selection.length)) {
       throw new AccountsError("Choose a transaction kind before teaching a rule or updating past matches.");
+    }
+    if (selection === "unassigned" && missingCategory(fields)) {
+      throw new AccountsError("Choose both a category and a subcategory before applying to all matches.");
     }
     if (target && rule && (target.matchMode !== rule.matchMode || target.id !== rule.id)) {
       throw new AccountsError("Another rule already uses this match. Edit that rule in the Rules list or choose a different pattern.");
@@ -462,9 +476,11 @@ export function openAccountsStore(dir: string) {
     if (selection === "all") {
       updated = Number(db.prepare(`UPDATE transactions AS t ${set}, provenance = 'automatic'
         WHERE ${clause} AND provenance <> 'approved'`).run(...values, ...args).changes);
-    } else if (selection.length) {
-      const update = db.prepare(`UPDATE transactions ${set}, provenance = 'automatic' WHERE id = ? AND provenance <> 'approved'`);
-      for (const past of new Set<number>(selection)) updated += Number(update.run(...values, past).changes);
+    } else {
+      const ids = selection === "unassigned" ? unassignedIds : new Set<number>(selection);
+      const guard = selection === "unassigned" ? unassignedBackfill : "provenance <> 'approved'";
+      const update = db.prepare(`UPDATE transactions ${set}, provenance = 'automatic' WHERE id = ? AND ${guard}`);
+      for (const id of ids) updated += Number(update.run(...values, id).changes);
     }
     return { updated, savedRule: saveRule };
   }

@@ -275,8 +275,11 @@ test("Accounts rules are exact, direction- and account-scoped; backfill and paus
   assert.deepEqual([preview.eligible, preview.automatic, preview.rule?.paused], [4, 2, 1]);
   store.pauseRule(ruleId, { paused: false });
   assert.throws(() => store.edit(seed, { ...expense(), token: preview.token, saveRule: true }), /preview has changed/);
-  const result = store.edit(seed, { ...expense("Household", "Other", "Market corrected"), token: store.editPreview(seed).token, past: "all", saveRule: true });
+  // The separate Rules editor retains the legacy exact backfill, even for Automatic rows.
+  const ref = { matchMode: "exact", id: ruleId } as const;
+  const result = store.editRule(ref, { ...expense("Household", "Other", "Market corrected"), token: store.rulePreview(ref).token, past: "all" });
   assert.equal(result.updated, 4);
+  assert.equal(store.editPreview(seed).row.merchant, "Example Market");
   assert.equal(store.editPreview(seed).rule?.id, ruleId, "the same rule is corrected, not duplicated");
   commit(store, input("2026-04-08,Example Market,Card,-2.35,future\n"));
   for (const id of ["old", "held", "new", "paused", "future"]) {
@@ -287,6 +290,12 @@ test("Accounts rules are exact, direction- and account-scoped; backfill and paus
   assert.equal(find("human").merchant, "Human exception");
   assert.equal(find("human").details, "Example   Market");
   assert.equal(find("new").details, "  eXaMpLe market  ");
+
+  // Legacy exact backfill accepts the explicitly chosen partial classification, but the rows still need review.
+  const partial = store.editRule(ref, { ...expense("Household", ""), token: store.rulePreview(ref).token, past: "all" });
+  assert.equal(partial.updated, 5);
+  assert.deepEqual([find("old").kind, find("old").subcategory, find("old").needsReview], ["expense", null, 1]);
+  assert.equal(find("human").merchant, "Human exception");
 });
 
 test("Accounts reports use statement dates and integer currency totals; kinds and group pairs stay distinct", async t => {

@@ -122,16 +122,23 @@ a per-file hash for exact retries, not the uploaded files.
   Choose it deliberately; ambiguity stays **Needs review**. A blank category or subcategory on income, expenses or
   refunds remains in review, even after saving other fields. A transfer or savings movement doesn't need a category.
 - The transaction you explicitly save from the ledger becomes **Operator-approved**. To teach future imports, also check
-  **Save and enable this rule**. Both match modes are scoped to the example's **account and money direction**. **Exact details**
+  **Save and enable this rule for future imports**. Both match modes are scoped to the example's **account and money direction**. **Exact details**
   is the default: NFC-normalize the original details, trim surrounding whitespace, collapse runs of whitespace to one
   space and ignore case. Exact does not remove suffixes. **Regex on original details** can match variable suffixes.
-- Changing mode or pattern clears the selection and unchecks **Save and enable this rule**. Click **Preview matches**
-  to validate the draft and see the most recent
-  eligible rows and the number of protected matches. Select individual rows (up to 25); exact mode also offers an explicit
-  **Apply to all eligible past matches** option. Regex backfill applies only to the rows you can see and select;
-  narrow the pattern to surface older matches if the preview is full. Read the projected effect before saving. This is an explicit decision about older rows, not an import: it can reclassify a selected
-  **Automatic** row even if another rule would win on import. Previously **Operator-approved** rows are never changed in
-  bulk. Previewing alone never changes any transactions or rules.
+- Check **Apply this to all existing transactions** in transaction review for a one-time update with the current exact or
+  regex draft. It reaches every matching **Unassigned** row in the example's account and money direction, regardless of
+  ledger filters, pages or the 25-row preview sample. It skips all other kinds, including partly categorized and
+  **Automatic** classifications, and skips **Operator-approved** rows even if they're Unassigned. The open transaction
+  is still edited and approved explicitly. To use this checkbox with income, expense or refund, choose both the category
+  and subcategory; transfers and savings don't need either.
+- The two checkboxes are independent: applying to existing rows uses **only this draft**, even where another rule would
+  win on import. It does not run other rules or change any saved rule unless you also choose to save and enable this one.
+  Opening the editor, previewing and checking boxes never write. Check the count before **Approve and save**. If the
+  preview goes stale, use **Preview matches** again and make your selections again. Changing the mode or pattern also
+  clears selections and requires a fresh preview.
+- Alternatively, expand **Choose individual past matches** and explicitly select rows from the sample (up to 25). This
+  can reclassify a selected **Automatic** row but not an **Operator-approved** row. The one-time all-existing checkbox
+  clears and disables individual selections while checked.
 - For new imports, an **active exact rule wins**. Otherwise the **oldest matching active regex rule** wins (the lowest regex
   priority number in **Rules**). Paused rules are skipped, so pausing a rule may reveal a fallback. Pattern edits and
   pause/resume do not move a regex rule in priority; switching into regex creates a new priority. The same resolver is
@@ -139,9 +146,11 @@ a per-file hash for exact retries, not the uploaded files.
   Future hits are **Automatic**, not approved, and can still be edited individually. No model is trained or called.
 - **Rules** can pause/resume future application without changing earlier rows. **Edit rule** loads the rule's saved fields,
   not the classification currently on its example transaction. Saving from **Rules** keeps the example and the rule's
-  paused/active state unchanged; any backfill must be selected separately. In the ledger, teaching the same exact key or
-  identical regex text again updates and enables that rule rather than creating a duplicate. If the preview changes before
-  saving, preview matches again and reselect the rows. There is no undo history.
+  paused/active state unchanged; any backfill must be selected separately. The Rules editor still offers **Apply to all
+  eligible past matches** for exact rules, including matches already marked Automatic, but not operator-approved rows.
+  That option can still apply a partial category from the saved rule; those rows remain in **Needs review**. In the ledger,
+  teaching the same exact key or identical regex text again updates and enables that rule rather than creating a duplicate.
+  There is no undo history.
 
 ### Regex syntax and limits
 

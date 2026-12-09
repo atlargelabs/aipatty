@@ -3067,6 +3067,18 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   assert.deepEqual(browser.errors, []);
 });
 
+function accountsEditorControls({ evaluate }: Awaited<ReturnType<typeof openBrowser>>) {
+  const wait = (source: string) => until(() => evaluate<boolean>(source));
+  const tap = (selector: string) => evaluate(click(selector));
+  const hasText = (id: string, text: string) => wait(`document.getElementById(${JSON.stringify(id)}).textContent.includes(${JSON.stringify(text)})`);
+  const set = (id: string, value: string) => evaluate(`{
+    const input = document.getElementById(${JSON.stringify(id)});
+    input.value = ${JSON.stringify(value)};
+    for (const kind of ['input', 'change']) input.dispatchEvent(new Event(kind, { bubbles: true }));
+  }`);
+  return { evaluate, wait, tap, hasText, set };
+}
+
 test("Accounts regex editor validates and previews explicitly, then edits a paused rule without changing its example", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(fauxConfig(await fixture(t)));
   const api = await startApi(host, health, 0);
@@ -3083,15 +3095,7 @@ test("Accounts regex editor validates and previews explicitly, then edits a paus
   await post("import/commit", { ...input, token });
   const browser = await openBrowser(t);
   await browser.viewport(375, 780);
-  const { evaluate } = browser;
-  const wait = (source: string) => until(() => evaluate<boolean>(source));
-  const tap = (selector: string) => evaluate(click(selector));
-  const hasText = (id: string, text: string) => wait(`document.getElementById(${JSON.stringify(id)}).textContent.includes(${JSON.stringify(text)})`);
-  const set = (id: string, value: string) => evaluate(`{
-    const input = document.getElementById(${JSON.stringify(id)});
-    input.value = ${JSON.stringify(value)};
-    for (const kind of ['input', 'change']) input.dispatchEvent(new Event(kind, { bubbles: true }));
-  }`);
+  const { evaluate, wait, tap, hasText, set } = accountsEditorControls(browser);
   await browser.navigate(base + "#ledger");
   await wait("document.querySelectorAll('.ledger-card').length === 2");
   await tap(".ledger-card:first-child button");
@@ -3148,6 +3152,110 @@ test("Accounts regex editor validates and previews explicitly, then edits a paus
   await hasText("edit-status", "Close and reopen the editor");
   assert.equal(await evaluate("document.getElementById('save-edit').disabled"), true, "refreshing past matches cannot overwrite a newer rule state");
   assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("Accounts review applies all exact or regex Unassigned matches beyond the filtered ledger and sample", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}/apps/accounts/`;
+  async function request(path: string, body?: object, method = body ? "POST" : "GET") {
+    const response = await fetch(base + "api/" + path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, path);
+    return response.json();
+  }
+  const header = "date,details,amount,transaction_id\n";
+  const fixtures = [
+    { account: "Example exact", details: "Fixture Market", pattern: null },
+    { account: "Example regex", details: "Fixture Gym 123", pattern: "^Fixture Gym [0-9]+$" },
+  ];
+  for (const { account, details, pattern } of fixtures) {
+    const csv = header + `2026-02-02,${details},-1,seed\n` + Array.from({ length: 44 }, (_, i) =>
+      `2026-02-01,${pattern ? `Fixture Gym ${i}` : details},-1,past-${i}\n`).join("");
+    const input = { account, currency: "GBP", csv };
+    const { token } = await request("import/preview", input);
+    await request("import/commit", { ...input, token });
+  }
+  const browser = await openBrowser(t);
+  await browser.viewport(375, 780);
+  const { evaluate, wait, tap, hasText, set } = accountsEditorControls(browser);
+  const rows = async (account: string) => {
+    const query = "ledger?account=" + encodeURIComponent(account);
+    const page = await request(query);
+    return [...page.rows, ...(await request(query + "&offset=" + page.next)).rows];
+  };
+  await browser.navigate(base + "#ledger");
+  await wait("document.getElementById('startup').hidden");
+  for (const { account, details, pattern } of fixtures) {
+    const before = await rows(account);
+    assert.equal(before.length, 45);
+    await set("ledger-account", account);
+    await set("ledger-from", "2026-02-02");
+    await tap("#ledger-form button");
+    await wait(`document.querySelectorAll('.ledger-card').length === 1 && document.getElementById('ledger-rows').textContent.includes(${JSON.stringify(details)})`);
+    await tap(".ledger-card button");
+    await wait("!document.getElementById('edit-fields').hidden");
+    assert.deepEqual(await evaluate(`[
+      document.getElementById('apply-existing-label').innerText.trim(),
+      document.getElementById('apply-existing-label').nextElementSibling.id,
+      document.getElementById('backfill-all-label').getClientRects().length,
+      document.getElementById('apply-existing').checked,
+      document.getElementById('save-rule').checked
+    ]`), ["Apply this to all existing transactions", "save-rule-label", 0, false, false]);
+    await hasText("apply-existing-help", "this account and money direction, across all dates, filters and pages");
+    await set("edit-kind", "expense");
+    await set("edit-category", "Household");
+    if (pattern) {
+      await set("match-mode", "regex");
+      await set("rule-pattern", pattern);
+      assert.equal(await evaluate("document.getElementById('apply-existing').disabled"), true);
+      await tap("#preview-matches");
+      await hasText("edit-status", "Nothing has been saved");
+    } else {
+      await tap("#match-heading");
+    }
+    await hasText("match-summary", "44 other matching Unassigned transactions");
+    await hasText("match-summary", "25 can be selected individually");
+    assert.equal(await evaluate("document.querySelectorAll('#match-rows input').length"), 25);
+    await tap("#match-rows input");
+    await tap("#apply-existing-label");
+    assert.deepEqual(await evaluate(`[
+      document.querySelectorAll('#match-rows input:checked').length,
+      document.querySelectorAll('#match-rows input:enabled').length,
+      document.getElementById('save-rule').checked,
+      document.getElementById('save-edit').disabled
+    ]`), [0, 0, false, true], "bulk clears individual selections and requires a complete classification");
+    await hasText("edit-effect", "Choose both a category and a subcategory");
+    await set("edit-subcategory", "Other");
+    await hasText("edit-effect", "44 other matching Unassigned transactions will get this classification");
+    assert.deepEqual(await rows(account), before, "opening, previewing, and selecting bulk leave both ledger pages unchanged");
+    assert.deepEqual((await request("rules?matchModes=all")).rows, []);
+
+    if (pattern) {
+      await tap("#save-rule");
+      assert.equal(await evaluate("document.getElementById('apply-existing').checked"), true);
+    } else {
+      // An approval outside both the ledger filter and the 25-row sample invalidates the preview.
+      const oldest = `transactions/${before.find(row => row.sourceId === "past-0").id}`;
+      await request(oldest, { token: (await request(oldest)).token, kind: "unassigned" }, "PUT");
+      const afterApproval = await rows(account);
+      await tap("#save-edit");
+      await hasText("edit-status", "This edit preview has changed");
+      assert.deepEqual(await rows(account), afterApproval);
+      await tap("#preview-matches");
+      await hasText("match-summary", "43 other matching Unassigned transactions");
+      await tap("#apply-existing");
+      await hasText("edit-effect", "43 other matching Unassigned transactions will get this classification");
+    }
+    await tap("#save-edit");
+    await hasText("notice", pattern ? "44 other rows updated. Rule saved and enabled." : "43 other rows updated.");
+    const after = await rows(account);
+    assert.equal(after.filter(row => row.provenance === "automatic" && row.category === "Household").length, pattern ? 44 : 43);
+    if (!pattern) assert.equal(after.find(row => row.sourceId === "past-0").kind, "unassigned");
+    assert.equal((await request("import/preview", { account, currency: "GBP", csv: header + `2026-03-01,${details},-1,future\n` })).automatic,
+      pattern ? 1 : 0, "the checkbox only affects imports if the separate future option was selected");
+  }
   assert.deepEqual(browser.errors, []);
 });
 

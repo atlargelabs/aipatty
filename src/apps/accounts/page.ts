@@ -171,10 +171,13 @@ export const page = `<!doctype html>
             </div>
             <button id="preview-matches" type="button">Preview matches</button>
             <p id="edit-rule"></p>
-            <label id="save-rule-label" class="check"><input id="save-rule" type="checkbox"> Save and enable this rule for future imports</label>
+            <p id="apply-existing-help" class="muted">Applies only this draft to matching Unassigned transactions in this account and money direction, across all dates, filters and pages, not just the sample below. It skips already classified transactions and operator-approved transactions (even if Unassigned). Checking it clears any individual selections.</p>
+            <label id="apply-existing-label" class="check"><input id="apply-existing" type="checkbox" aria-describedby="apply-existing-help"> Apply this to all existing transactions</label>
+            <label id="save-rule-label" class="check"><input id="save-rule" type="checkbox" aria-describedby="future-rule-help"> Save and enable this rule for future imports</label>
+            <p id="future-rule-help" class="muted">These options are independent. For future imports, an active exact rule wins; otherwise the oldest matching active regex wins. Paused rules are ignored.</p>
             <p id="match-summary" role="status"></p>
             <details id="match-details" hidden>
-              <summary id="match-heading">Choose past matches</summary>
+              <summary id="match-heading">Choose individual past matches</summary>
               <label id="backfill-all-label" class="check"><input id="backfill-all" type="checkbox"> Apply to all eligible past matches</label>
               <div id="match-rows"></div>
             </details>
