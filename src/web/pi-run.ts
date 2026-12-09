@@ -14,8 +14,8 @@ type Section = "timeline" | "files";
 type LogMode = "chronological" | "latest";
 type Tool = Extract<PiRecordedEvent, { name: string }>;
 const pollMs = 1500;
-// Count projected records (even copies) so both rows and tool pairing state are bounded per Latest stream.
-const latestWindowRecords = 600;
+// Count projected records (even copies) to bound automatic growth in each stream.
+const automaticWindowRecords = 600;
 // Each API window reads at most 256 KiB of log bytes. A click can scan about 6 MiB or five seconds.
 const eventScanWindows = 24;
 const eventScanMs = 5000;
@@ -178,6 +178,7 @@ const unmatched = {
   unknown: ["No result yet", "No result has been seen. The parent is active; this attempt’s status is not recorded."],
   more: ["Result not loaded", "More records are available. Load the next event page to continue."],
   window: ["Result not loaded", "The Latest window stopped before a result was seen. Browse from start to check."],
+  paused: ["Result not loaded", "Automatic updates are paused. Load the next event page to check for a result."],
   missing: ["Result not recorded", "No matching complete result was recorded in this log."],
   changed: ["Log unavailable", "This log was replaced or removed. Reopen the inspector to read the current archive."],
 } as const;
@@ -191,8 +192,10 @@ class Timeline {
   private readonly delegateRows = new Set<ToolRow>();
   private group?: { rows: HTMLElement; count: HTMLElement; size: number };
   private unmatched: Unmatched = "missing";
-  private latestRecords = 0;
-  get full() { return this.latestRecords >= latestWindowRecords; }
+  private automaticRecords = 0;
+  get full() { return this.automaticRecords >= automaticWindowRecords; }
+  get unavailable() { return this.unmatched === "changed"; }
+  get canAdvance() { return this.more || (this.full && this.mode === "chronological" && !this.unavailable); }
   cursor?: string;
   more = false;
   partial = false;
@@ -248,17 +251,19 @@ class Timeline {
     if (row.node.open) load();
   }
 
-  apply(page: PiEventPage | undefined, state: Unmatched, jobs: ReadonlyMap<string, PiDelegateRecord>) {
+  apply(page: PiEventPage | undefined, state: Unmatched, jobs: ReadonlyMap<string, PiDelegateRecord>, advance: boolean) {
+    if (!page && this.unavailable) state = "changed"; // An overview can't revalidate this cursor.
     if (page || state === "changed") {
       this.more = page?.more ?? false;
       this.partial = page?.partial ?? false;
     }
     if (page?.earlier) this.earlier = true;
-    if (page && !this.full && page.cursor !== this.cursor) {
+    if (page && page.cursor !== this.cursor && (!this.full || (advance && this.mode === "chronological"))) {
       this.cursor = page.cursor;
       for (const event of page.events) {
-        if (this.full) break;
-        if (this.mode === "latest") this.latestRecords++;
+        // History finishes the current page so the next explicit seek has an exact cursor.
+        if (this.mode === "latest" && this.full) break;
+        if (this.mode === "latest" || !advance) this.automaticRecords++;
         if (event.kind === "text" || event.kind === "diagnostic") {
           this.group = undefined;
           if (event.kind === "text") add(this.log, "p", shown(event.output), "run-prose");
@@ -279,8 +284,9 @@ class Timeline {
           this.pending.add(row);
           this.bind(row, event, page.version, true);
         } else if (row?.end && event.kind === "tool-result") {
-          // Pi follows a tool execution end with a copy in message_end. The raw log keeps both.
-          continue;
+          // Keep the execution end's preview and fill only metadata it couldn't project.
+          row.end = { ...row.end, error: row.end.error ?? event.error, jobs: row.end.jobs ?? event.jobs };
+          if (row.end.jobs) this.delegateRows.add(row);
         } else {
           if (!row || row.end) row = this.tool(event.name);
           row.end = event;
@@ -293,9 +299,9 @@ class Timeline {
       }
     }
     if (this.full) {
-      // This cursor is no longer followed, even if the last page straddled the limit. An explicit Jump reseeds.
-      this.more = this.partial = false;
-      if (state !== "changed") state = "window";
+      // A full Latest window can't resume its cursor: its last page may have straddled the limit.
+      if (this.mode === "latest") this.more = this.partial = false;
+      if (state !== "changed") state = this.mode === "latest" ? "window" : "paused";
     }
     if (state !== this.unmatched) {
       this.unmatched = state;
@@ -486,7 +492,7 @@ export function createRunInspector(options: Options) {
     logMessage.setAttribute("role", "status");
     const loadMore = button(timeline, "Load next event page", () => {
       const o = current;
-      if (!o || o.scope !== scope || scope.section !== "timeline" || !scope.stream?.more) return;
+      if (!o || o.scope !== scope || scope.section !== "timeline" || !scope.stream?.canAdvance) return;
       if (o.scanning) o.request?.abort();
       else { stopRequest(o); void poll(o, true); }
     });
@@ -643,7 +649,7 @@ export function createRunInspector(options: Options) {
     }
   }
 
-  function draw(o: Open, scope: Scope, snapshot: PiRunInspection, overview: boolean, scanMessage?: string) {
+  function draw(o: Open, scope: Scope, snapshot: PiRunInspection, overview: boolean, advance: boolean, scanMessage?: string) {
     const { page } = snapshot;
     drawJobs(o, scope, snapshot.delegates ?? []);
     drawResult(scope, snapshot);
@@ -665,13 +671,14 @@ export function createRunInspector(options: Options) {
     const stream = scope.stream;
     const state = snapshot.changed ? "changed" : (overview ? stream?.more : page?.more) ? "more" : !o.active ? "missing"
       : !scope.job ? "pending" : currentFile === latest && !currentChildIsFinished ? "unknown" : "missing";
-    stream?.apply(page, state, o.jobs);
-    if (!stream?.more && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
-    hide(scope.loadMore, !stream?.more);
-    hide(scope.browseStart, !stream?.earlier && !stream?.full);
+    stream?.apply(page, state, o.jobs, advance);
+    if (!stream?.canAdvance && document.activeElement === scope.loadMore) view.focus({ preventScroll: true });
+    hide(scope.loadMore, !stream?.canAdvance);
+    hide(scope.browseStart, !stream?.earlier && !(stream?.full && stream.mode === "latest"));
     if (!overview) scope.scanMessage = scanMessage;
-    text(scope.logMessage, snapshot.changed ? "This log was replaced or removed. Reopen the inspector to read the current archive."
-      : stream?.full ? "Latest window is full. Jump to latest for a fresh tail, or use Browse from start or Files & raw."
+    text(scope.logMessage, snapshot.changed || stream?.unavailable ? "This log was replaced or removed. Reopen the inspector to read the current archive."
+      : stream?.full ? stream.mode === "latest" ? "Latest window is full. Jump to latest for a fresh tail, or use Browse from start or Files & raw."
+        : scope.scanMessage ?? "Automatic updates paused at the window limit. Load the next event page to check for more."
       : !page && !overview ? scope.job ? "No child log recorded or available yet." : "No activity log available."
       : stream?.more ? scope.scanMessage ?? moreEvents
       : stream?.partial ? "The last record is incomplete. Files & raw includes its recorded bytes."
@@ -759,7 +766,7 @@ export function createRunInspector(options: Options) {
         ms === undefined ? "" : " · " + Math.floor(ms / 60_000) + "m " + Math.floor(ms / 1000) % 60 + "s");
       const follow = !advance && canFollow(scope);
       const place = advance ? "preserve" : scope.topOnDraw && scope.section === "timeline" && view.scrollTop === 0 ? "top" : "follow";
-      keepPlace(() => draw(o, scope, snapshot, overview, scanMessage), place);
+      keepPlace(() => draw(o, scope, snapshot, overview, advance, scanMessage), place);
       scope.topOnDraw = false;
       switched = follow && !scope.stream?.full && selectNewest(o);
       // A cached tail can have a backlog, even after settlement. Advance only while making progress.

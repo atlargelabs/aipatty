@@ -1425,7 +1425,7 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
   assert.deepEqual(browser.errors, []);
 });
 
-test("Latest pairs oversized tool results, then stops at its window limit until explicitly refreshed", { skip: !chrome, timeout: 60_000 }, async t => {
+test("Pi pairs oversized results and bounds automatic growth without stopping explicit history paging", { skip: !chrome, timeout: 60_000 }, async t => {
   const dir = await fixture(t);
   const config = fauxConfig(dir);
   const host = await openHost(config);
@@ -1445,8 +1445,8 @@ test("Latest pairs oversized tool results, then stops at its window limit until 
   const rows = (label: string, count: number) => jsonLines(...Array.from({ length: count }, (_, i) => proseEvent(`${label} ${i + 1}.`)));
   const log = join(await archivedPiRun(dir, viewRun, { summary: "Synthetic long run finished." }, jsonLines(
     proseEvent("First recorded activity"), startTool("both", "read", {}), endTool("both", "read", { output: "Done" }),
-    startTool("wrapper", "bash", {}), startTool("later", "edit", { path: "synthetic-cap.md" }),
-  ) + rows("Initial activity", 56)), "events.jsonl");
+    startTool("wrapper", "bash", {}), startTool("missing-status", "write", {}), startTool("later", "edit", { path: "synthetic-cap.md" }),
+  ) + rows("Initial activity", 55)), "events.jsonl");
   const browser = await openBrowser(t);
   await browser.viewport(1100, 580);
   await browser.navigate(`http://127.0.0.1:${api.port}/`);
@@ -1458,20 +1458,33 @@ test("Latest pairs oversized tool results, then stops at its window limit until 
   const statuses = () => browser.evaluate<string[]>(`Array.from(document.querySelectorAll('${stream} .run-tool-status'), el => el.textContent)`);
   const prose = () => browser.evaluate<number>(`document.querySelectorAll('${stream} .run-prose').length`);
   await click(opener);
-  await shows("Initial activity 56.");
+  await shows("Initial activity 55.");
   assert.equal(requests[0], "tail=1");
-  assert.deepEqual(await statuses(), ["Finished", "Pending result", "Pending result"]);
+  assert.deepEqual(await statuses(), ["Finished", "Pending result", "Pending result", "Pending result"]);
   const output = "Synthetic large output\n".repeat(12_000);
   const duplicate = toolResultEvent("both", "read", output), wrapper = toolResultEvent("wrapper", "bash", output, true);
-  await appendFile(log, jsonLines({ ...duplicate, type: "message_start" }, duplicate, { ...wrapper, type: "message_start" }, wrapper));
-  await until(statuses, labels => labels[1] === "Result recorded");
-  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Pending result"], "the wrapper pairs once and doesn't guess the status");
+  // Pi includes structuredContent only in the execution end, so its wrapper can carry readable status.
+  const failure = toolResultEvent("missing-status", "write", "Write failed", true);
+  const failedEnd = jsonLine(endTool("missing-status", "write", { content: failure.message.content, structuredContent: { output } }, true));
+  await appendFile(log, jsonLines({ ...duplicate, type: "message_start" }, duplicate, { ...wrapper, type: "message_start" }, wrapper)
+    + failedEnd + jsonLine(failure));
+  await until(statuses, labels => labels[2] === "Error");
+  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Error", "Pending result"], "use available status from the matching wrapper without guessing");
   assert.equal(await browser.evaluate(`document.querySelectorAll('${stream} .run-log > .run-row').length`), 0, "no duplicate diagnostics");
 
-  await appendFile(log, rows("Catch-up activity", 528)); // 590 projected records including the two wrappers.
-  await shows("Catch-up activity 528.");
-  const editRow = `${stream} .run-row:last-child`;
+  await appendFile(log, rows("Catch-up activity", 526)); // 590 projected records including duplicate wrappers.
+  await shows("Catch-up activity 526.");
+  const failedRow = `${stream} .run-row:nth-child(3)`;
   await click(`${stream} .run-group > summary`);
+  await click(`${failedRow} > summary`);
+  const recordedLength = await until(() => browser.evaluate<number>(`{
+    const links = document.querySelectorAll('${failedRow} .run-download');
+    const span = links.length === 2 ? new URL(links[1].href).searchParams : null;
+    span ? Number(span.get('end')) - Number(span.get('offset')) : 0;
+  }`));
+  assert.equal(recordedLength, Buffer.byteLength(failedEnd), "filling in status preserves the original execution result span");
+  await click(`${failedRow} > summary`);
+  const editRow = `${stream} .run-row:last-child`;
   await click(`${editRow} > summary`);
   await shows("synthetic-cap.md");
   const top = await browser.evaluate<number>(`{
@@ -1484,8 +1497,8 @@ test("Latest pairs oversized tool results, then stops at its window limit until 
   await appendFile(log, rows("Last retained activity", 10) + jsonLine(endTool("later", "edit", { output: "After the window" }))
     + rows("Unrendered activity", 20));
   await shows("Latest window is full");
-  assert.equal(await prose(), 594);
-  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Result not loaded"]);
+  assert.equal(await prose(), 591);
+  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Error", "Result not loaded"]);
   assert.equal(await browser.evaluate(`window.readRow.open && window.readArgs.isConnected
     && document.activeElement === window.readRow.querySelector('summary') && getSelection().anchorNode === window.readArgs.firstChild
     && document.querySelector('#pi-run-view').scrollTop === ${top}`), true, "reaching the limit preserves reading and selection");
@@ -1493,11 +1506,8 @@ test("Latest pairs oversized tool results, then stops at its window limit until 
   const stopped = requests.length;
   await appendFile(log, rows("More recorded activity", 65));
   await until(() => requests.length, n => n > stopped);
-  active = false;
-  await shows("Synthetic long run finished.");
   assert.ok(requests.slice(stopped).every(query => query === "overview=1"));
-  assert.equal(await prose(), 594, "overview polling and settlement do not accumulate timeline rows");
-  assert.deepEqual(await statuses(), ["Finished", "Result recorded", "Result not loaded"]);
+  assert.equal(await prose(), 591, "overview polling does not accumulate timeline rows");
   await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
   assert.equal(await browser.evaluate("document.querySelector('#pi-run-jump').hidden"), false, "Jump is available even at the bottom of a full window");
   await click("#pi-run-jump");
@@ -1508,6 +1518,31 @@ test("Latest pairs oversized tool results, then stops at its window limit until 
   await click(".run-browse");
   await shows("First recorded activity");
   assert.equal(requests.at(-1), "", "Browse fetches the start of the same log");
+
+  const nextPage = ".run-timeline > button:last-child";
+  for (let i = 0; !await browser.evaluate(`document.querySelector('${nextPage}').hidden`); i++) {
+    assert.ok(i < 25, "history paging makes progress");
+    await click(nextPage);
+    await until(() => browser.evaluate(`document.querySelector('${nextPage}').textContent !== 'Cancel scan'`));
+  }
+  await shows("More recorded activity 65.");
+  const historical = await prose();
+  // Arrive at EOF each time, so the historical stream would keep growing forever without the cap.
+  for (let i = 1; i <= 10; i++) {
+    await appendFile(log, rows(`Live page ${i}, row`, 57));
+    await shows(`Live page ${i}, row 57.`);
+  }
+  await shows("Automatic updates paused at the window limit");
+  assert.equal(await prose(), historical + 570, "history finishes the page containing the limit");
+  const paused = requests.length;
+  await appendFile(log, jsonLine(proseEvent("Recorded while history is paused")));
+  active = false;
+  await shows("Synthetic long run finished.");
+  assert.ok(requests.length > paused && requests.slice(paused).every(query => query === "overview=1"));
+  assert.equal(await prose(), historical + 570, "history also stops growing automatically, even on settlement");
+  await click(nextPage);
+  await shows("Recorded while history is paused");
+  assert.equal(await prose(), historical + 571, "manual paging resumes from exactly the last rendered page");
   assert.deepEqual(browser.errors, []);
 });
 
