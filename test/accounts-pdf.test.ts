@@ -228,7 +228,7 @@ test("Accounts refuses uncertain grouped layouts locally and only calls the cons
     "preamble orphan from previous page", "info row", "info continuation", "no heading", "currency code", "currency name",
     "amount currency", "amount label", "plural currency", "detached currency", "detached currency name", "detached currency label",
     "detached currency amount", "currency beside identifier", "unrecognized denomination", "unrecognized currency prefix",
-    "standalone currency alias", "pence scale", "parenthesized unit", "info currency", "account number", "sort code", "date",
+    "standalone currency alias", "pence scale", "pence prose", "parenthesized unit", "info currency", "account number", "sort code", "date",
     "summary", "page number", "slash page label", "split page label", "truncated footer",
     "truncated carry", "missing start"];
   for (const [i, damage] of damages.entries()) {

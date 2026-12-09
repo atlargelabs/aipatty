@@ -26,7 +26,7 @@ export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "a
   "preamble orphan" | "preamble orphan from previous page" | "info row" | "info continuation" | "no heading" |
   "currency code" | "currency name" | "amount currency" | "amount label" | "plural currency" | "detached currency" |
   "detached currency name" | "detached currency label" | "detached currency amount" | "currency beside identifier" |
-  "unrecognized denomination" | "unrecognized currency prefix" | "standalone currency alias" | "pence scale" | "parenthesized unit" |
+  "unrecognized denomination" | "unrecognized currency prefix" | "standalone currency alias" | "pence scale" | "pence prose" | "parenthesized unit" |
   "info currency" |
   "account number" | "sort code" |
   "date" | "summary" | "page number" | "slash page label" | "split page label" | "truncated footer" | "truncated carry" |
@@ -58,7 +58,8 @@ export function groupedPdf(damage?: Damage) {
           `UK sort code: ${damage === "sort code" ? "00-00-24" : "00-00-00"}`] : []),
       ...(page === 0 && !truncated ? [damage === "amount label" ? "Transaction amounts: usd" :
         damage === "amount currency" ? "All amounts are in usd" : damage === "plural currency" ? "All amounts are in Danish kroner" :
-          damage === "parenthesized unit" ? "Amounts (pence)" : `ALL AMOUNTS ARE IN ${damage === "pence scale" ? "GBp" : "GBP"}`,
+          damage === "parenthesized unit" ? "Amounts (pence)" : damage === "pence prose" ? "All transactions are shown in pence" :
+            `ALL AMOUNTS ARE IN ${damage === "pence scale" ? "GBp" : "GBP"}`,
         "25 Jan to 11 Feb 2027",
         damage === "currency beside identifier" ? "BIC: ZZZZGB2L    Currency USD" : "BIC: ZZZZGB2L",
         `Opening Balance    ${pounds(groupedOpening)}`, `Payments In    ${pounds(totalIn)}`,

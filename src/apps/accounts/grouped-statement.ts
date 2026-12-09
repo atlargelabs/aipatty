@@ -92,14 +92,13 @@ const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
 }));
 const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
 const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
-const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b/iu;
+const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|pence|penn(?:y|ies)|cents?|hundredths?|thousand(?:th)?s?|millions?|(?:minor +|sub)units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b|\b(?:in|as) +p\b/iu;
 const amountLabels = "amounts?|balances?|figures?|values?|totals?|units?";
 const amountLabel = new RegExp(`\\b(?:${amountLabels})\\b`, "iu");
 function currencyCue(text: string) {
   if (denominationCue.test(text)) return true;
   const field = amountLabel.exec(text);
-  return !!field && /^(?: *[:=–—-]| +(?:is|are|p)\b)|\b(?:in|as|pence|pennies|cents?|(?:minor +|sub)units?)\b/iu
-    .test(text.slice(field.index + field[0].length));
+  return !!field && /^(?: *[:=–—-]| +(?:is|are|p)\b)|\b(?:in|as)\b/iu.test(text.slice(field.index + field[0].length));
 }
 const sterling = "(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)";
 const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)${sterling}$`, "iu");
