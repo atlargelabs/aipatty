@@ -168,9 +168,10 @@ Chat processing is separate from importing a statement. Before looking up or rea
 must have your direct, explicit permission for the specific file and task. This can cover an older attachment visible in
 that branch, but not a bare upload, a vague request or standing permission. The original upload remains with the chat
 message, and statement contents and tool output may go to the selected model provider and be retained in chat or tool
-history. If you haven't acknowledged this, the agent should disclose it and ask you to confirm the file and task first.
-Processing uses the local attachment tools and does not authorize a ledger import, a separate copy or sharing the data
-elsewhere.
+history. The local attachment lookup lists names, sizes and paths for the whole message, so it needs your permission to
+list all metadata if there may be other attachments. If you haven't acknowledged the disclosure or given the required
+permission, the agent should explain and ask you to confirm before looking anything up. Processing does not authorize
+reading other files, a ledger import, a separate copy or sharing the data elsewhere.
 
 These are instructions for Accounts-connected branches, not a technical consent gate. Connecting Accounts selects tools
 and instructions; it is not an access-control boundary and does not change instructions in unconnected branches.

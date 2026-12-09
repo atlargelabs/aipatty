@@ -423,6 +423,7 @@ test("Accounts uses private host routes and attaches only bounded, read-only sum
   assert.match(system, /only when Steve asks to query Accounts and wants the result in chat \(the selected model provider may receive it\)/);
   assert.match(system, /you may process a bank statement only with the user's direct, explicit permission for specific chat attachments and a stated task/);
   assert.match(system, /Before locating, opening or extracting a statement, require that permission.*selected model provider and retained in chat\/tool history/);
+  assert.match(system, /If there are or may be other attachments, require explicit permission for that full metadata lookup too/);
   assert.match(system, /ask them to confirm the specific attachments and task/);
   assert.match(system, /use message_attachments.*existing local tools to read or extract only the authorized files/);
   assert.match(system, /Never publish finance data, including in Pages/);
