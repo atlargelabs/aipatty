@@ -71,6 +71,8 @@ export interface PiEventPage {
 export interface PiRunArtifact { name: string; present: boolean }
 export interface PiDelegateRecord {
   id: string;
+  /** A recorded manifest could not be parsed or did not identify this job. */
+  invalidManifest?: true;
   name?: string;
   profile?: string;
   task?: PiRunText;

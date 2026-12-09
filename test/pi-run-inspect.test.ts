@@ -137,6 +137,25 @@ test("inspection pages old activity and complete oversized records without advan
   assert.equal((await artifact(url, "preview", spans)).status, 409);
 });
 
+test("inspection distinguishes invalid delegate metadata from an unrecorded manifest", async t => {
+  const { dir, url } = await server(t);
+  const archive = await archivedPiRun(dir, viewRun, {});
+  const job = join(archive, "delegates", viewJob);
+  await mkdir(job, { recursive: true });
+  await writeFile(join(job, viewChild), jsonLine(proseEvent("The child log is still readable.")));
+  const inspect = () => inspection(url, { job: viewJob });
+  assert.deepEqual((await inspect()).delegate, { id: viewJob });
+  for (const invalid of ["{torn", JSON.stringify({ id: "different" }), " ".repeat(256 * 1024 + 1)]) {
+    await writeFile(join(job, "job.json"), invalid);
+    const view = await inspect();
+    assert.deepEqual(view.delegate, { id: viewJob, invalidManifest: true });
+    assert.deepEqual(view.delegates, [view.delegate]);
+    assert.equal(view.page?.file, viewChild);
+    assert.equal(view.page?.events.length, 1);
+    assert.ok(view.files.some(item => item.name === "job.json" && item.present));
+  }
+});
+
 test("inspection is confined to same-origin, independently linked, allowlisted artifacts in a validated run", async t => {
   const { dir, origin, url } = await server(t);
   const elsewhere = join(dir, "fixture-outside");

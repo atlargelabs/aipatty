@@ -65,7 +65,12 @@ async function request(url: string, signal: AbortSignal) {
   return response;
 }
 
-interface ArtifactContext { runId: string; job?: string; signal: AbortSignal }
+interface ArtifactContext {
+  runId: string;
+  job?: string;
+  signal: AbortSignal;
+  keepPlace(change: () => void): void;
+}
 type RecordPreview = PiRecordedSpan & { version: string; pick?: "args" | "result" | "message" };
 
 /** A preview holds one page, not a Blob of the log. A separate link streams the bytes to disk. */
@@ -115,18 +120,23 @@ function artifactPreview(parent: HTMLElement, ctx: ArtifactContext, file: string
             : "No " + (record.pick === "args" ? "arguments" : "result") + " field was recorded.";
         } catch { /* the original bytes remain available even for unrecognized records */ }
       }
-      text(hint, offset > start || more ? `Recorded bytes ${offset - start + 1}–${after - start} of ${end - start}` : "");
-      text(pre, output || (bytes.byteLength ? "" : "Empty file."));
-      pre.hidden = false;
-      restart.hidden = !!record && offset === start && !more;
-      next.hidden = !more;
-      if (!more && document.activeElement === next) pre.focus({ preventScroll: true });
+      const hintText = offset > start || more ? `Recorded bytes ${offset - start + 1}–${after - start} of ${end - start}` : "";
+      ctx.keepPlace(() => {
+        text(hint, hintText);
+        text(pre, output || (bytes.byteLength ? "" : "Empty file."));
+        pre.hidden = false;
+        restart.hidden = !!record && offset === start && !more;
+        next.hidden = !more;
+        if (!more && document.activeElement === next) pre.focus({ preventScroll: true });
+      });
       offset = after;
       loaded = true;
     } catch (error) {
       if (!ctx.signal.aborted) {
-        text(hint, (error as Error).message);
-        restart.hidden = false;
+        ctx.keepPlace(() => {
+          text(hint, (error as Error).message);
+          restart.hidden = false;
+        });
       }
     } finally {
       loading = false;
@@ -473,7 +483,10 @@ export function createRunInspector(options: Options) {
   }
 
   function ctx(o: Open, scope: Scope): ArtifactContext {
-    return { runId: o.run!.id!, job: scope.job, signal: o.lifetime.signal };
+    return {
+      runId: o.run!.id!, job: scope.job, signal: o.lifetime.signal,
+      keepPlace: change => { if (current === o && o.scope === scope) keepPlace(change); else change(); },
+    };
   }
 
   const streamKey = (file: string, mode: LogMode) => mode + ":" + file;
@@ -570,7 +583,8 @@ export function createRunInspector(options: Options) {
         scope.jobRows.set(job.id, row);
       }
       text(row.button, "Open delegate log · " + (job.name ?? job.id));
-      text(row.meta, [job.name ? job.id : undefined, job.profile, job.execution ? "last recorded: " + job.execution : "no job status recorded",
+      const label = job.invalidManifest ? "job metadata unreadable" : job.execution ? "last recorded: " + job.execution : "no job status recorded";
+      text(row.meta, [job.name ? job.id : undefined, job.profile, label,
         job.parentId ? "parent job: " + job.parentId : undefined].filter(Boolean).join(" · "));
     }
   }
@@ -580,7 +594,8 @@ export function createRunInspector(options: Options) {
     if (delegate && scope.delegateSummary) {
       const fields = scope.delegateSummary;
       text(fields.name, delegate.name ?? "Delegate job");
-      text(fields.status, [delegate.profile, delegate.execution ? "Last recorded: " + delegate.execution : "No job status recorded"].filter(Boolean).join(" · "));
+      const label = delegate.invalidManifest ? "Job metadata unreadable" : delegate.execution ? "Last recorded: " + delegate.execution : "No job status recorded";
+      text(fields.status, [delegate.profile, label].filter(Boolean).join(" · "));
       text(fields.task, delegate.task ? shown(delegate.task) : "");
       text(fields.summary, delegate.summary ? shown(delegate.summary) : "");
       text($("pi-run-context"), delegate.name ?? "Delegate job");

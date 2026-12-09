@@ -1631,7 +1631,9 @@ test("child continuations preserve reading and pinning across tabs, and resume a
   await mkdir(job, { recursive: true });
   const first = "child-1.log", second = "child-2.log", third = "child-3.log", fourth = "child-4.log";
   const rows = (label: string, count: number) => jsonLines(...Array.from({ length: count }, (_, i) => proseEvent(`${label} row ${i + 1}.`)));
-  await writeFile(join(job, first), rows("First attempt", 45) + jsonLines(startTool("notes", "read", { path: "synthetic-notes.md" })));
+  const firstPage = rows("First attempt", 45) + jsonLines(startTool("notes", "read", { path: "synthetic-notes.md" }));
+  await writeFile(join(job, first), firstPage);
+  await writeFile(join(job, "job.json"), "{partial metadata");
 
   const browser = await openBrowser(t);
   await browser.viewport(1100, 580);
@@ -1657,8 +1659,33 @@ test("child continuations preserve reading and pinning across tabs, and resume a
   const atLatest = (label: string) => until(read, state => state.text.includes(label) && state.atBottom && !state.jump);
   await click('.toolResult button[data-action="openPane"]');
   await shows("Open delegate log · " + viewJob);
+  await shows("job metadata unreadable");
   await click(`${scope} .run-delegate button`);
   await atLatest("First attempt row 45.");
+  await shows("Job metadata unreadable");
+  await click(`${stream} .run-group > summary`);
+  await click(`${stream} .run-row > summary`);
+  await shows("synthetic-notes.md");
+  await browser.evaluate(`{
+    const view = document.querySelector('#pi-run-view');
+    view.focus({ preventScroll: true }); view.scrollTop = view.scrollHeight;
+    const fetch = window.fetch;
+    window.fetch = (url, init) => {
+      const request = new URL(url, location.origin);
+      return request.pathname.endsWith('/preview') && request.searchParams.get('offset') === '${Buffer.byteLength(firstPage)}'
+        ? new Promise(resolve => { window.releaseFirstResult = () => { window.fetch = fetch; resolve(fetch(url, init)); }; })
+        : fetch(url, init);
+    };
+  }`);
+  await appendFile(join(job, first), jsonLine(endTool("notes", "read", { entries: Array(25).fill("Synthetic result line") })));
+  await until(() => browser.evaluate(`typeof window.releaseFirstResult === 'function'`));
+  await until(read, state => state.atBottom);
+  await browser.evaluate(`window.releaseFirstResult()`);
+  await shows("Synthetic result line");
+  const afterPreview = await read();
+  assert.equal(afterPreview.atBottom, true, "a delayed result preview keeps an unfocused follower at the bottom");
+  assert.equal(afterPreview.jump, false);
+
   const visibleRecord = () => browser.evaluate<{ text: string; offset: number }>(`{
     const top = document.querySelector('#pi-run-view').getBoundingClientRect().top;
     const row = [...document.querySelectorAll('${stream} .run-prose')].find(row => row.getBoundingClientRect().bottom > top);
@@ -1683,9 +1710,6 @@ test("child continuations preserve reading and pinning across tabs, and resume a
   assert.ok(Math.abs(returned.offset - record.offset) <= 1, "restore the same position in that record, to the nearest pixel");
   assert.equal(await chosen(), "");
 
-  await click(`${stream} .run-group > summary`);
-  await click(`${stream} .run-row > summary`);
-  await shows("synthetic-notes.md");
   const filesButton = await browser.evaluate<{ x: number; y: number }>(`{
     const view = document.querySelector('#pi-run-view');
     view.querySelector('${stream} pre').focus();

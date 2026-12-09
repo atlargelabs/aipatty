@@ -2,7 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Stats } from "node:fs";
 import { readdir, type FileHandle } from "node:fs/promises";
 import { HttpError } from "./http.ts";
-import { absent, childDirectory, clip, object, openRunLog, parse, readAt, readLog, readRunArchive } from "./pi-run-view.ts";
+import { absent, childDirectory, clip, object, openRunLog, parse, readAt, readRunArchive } from "./pi-run-view.ts";
 import { eventText } from "./pi-trace.ts";
 import type { PiDelegateRecord, PiEventPage, PiRecordedEvent, PiRecordedSpan, PiRunInspection } from "./protocol.ts";
 
@@ -71,8 +71,17 @@ function parameters(action: InspectionAction, params: URLSearchParams) {
 }
 
 async function delegateRecord(dir: string, id: string): Promise<PiDelegateRecord> {
-  const raw = parse((await readLog(dir, "job.json", jobBytes))?.text);
-  if (!raw || raw.id !== id) return { id };
+  const manifest = await openRunLog(dir, "job.json");
+  if (!manifest) return { id };
+  const { file, stat } = manifest;
+  let raw: ReturnType<typeof parse>;
+  try {
+    if (stat.size <= jobBytes) {
+      const bytes = await readAt(file, 0, stat.size);
+      if (bytes.length === stat.size) raw = parse(bytes.toString("utf8"));
+    }
+  } finally { await file.close(); }
+  if (!raw || raw.id !== id) return { id, invalidManifest: true };
   const invocation = object(raw.invocation);
   const finished = typeof raw.finishedAt === "string" ? Date.parse(raw.finishedAt) : NaN;
   return {
