@@ -211,7 +211,9 @@ function informational(lines: string[], isPageLabel: (text: string) => boolean) 
 /** Reads Poppler `pdftotext -layout -enc UTF-8` text. Returns all reconciled GBP rows, or undefined
  * for an unrecognized or ambiguous document. No I/O. Callers apply the PDF and CSV import limits. */
 export function parseGroupedStatement(text: string, currency: Currency): Statement | undefined {
-  if (currency !== "GBP" || /(?!£)\p{Sc}|[^\S \n\f]|[\u0000-\u0008\u000e-\u001f\u007f\uFFFD]|[\u{10000}-\u{10FFFF}]/u.test(text)) return;
+  // GBp is a scale marker for pence, not a case variant of the pound code GBP.
+  if (currency !== "GBP" || /\bGBp\b/u.test(text) ||
+      /(?!£)\p{Sc}|[^\S \n\f]|[\u0000-\u0008\u000e-\u001f\u007f\uFFFD]|[\u{10000}-\u{10FFFF}]/u.test(text)) return;
   const pages = text.split("\f");
   if (pages.pop() !== "" || !pages.length) return;
   const rows: GroupedRow[] = [];
