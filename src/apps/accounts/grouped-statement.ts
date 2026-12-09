@@ -62,8 +62,8 @@ function readLine(line: string, grid: Layout) {
     if (first.start < grid.date - wiggle || !match || !(day = dayOf(match[1], match[2]))) return;
     parts.shift();
   }
-  // A detached date or amount in the wrong column is not a fragment of the narrative.
-  if (parts.some(part => printedDate.test(part.text) || money(part.text))) return;
+  // A detached date, amount or foreign denomination is not a fragment of the narrative.
+  if (parts.some(part => printedDate.test(part.text) || money(part.text) || hasForeignCode(part.text, standaloneCurrencyCode))) return;
   const [out, incoming, balance] = values;
   return { parts, day, out, incoming, balance, body: parts.length ? line.slice(parts[0].start, parts.at(-1)!.end) : "" };
 }
@@ -76,12 +76,15 @@ const summaryLine = /^(Opening Balance|Closing Balance|Payments In|Payments Out)
 const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
 const otherMetadata = /^(?:(?:Sort *code|Account number|Contact tel|Text phone):? +[+\d][\d -]*|(?:IBAN|BIC):? +[A-Z]{2}[A-Z0-9 ]+)$/iu;
 const currencyCodes = new Set(Intl.supportedValuesOf("currency").filter(code => code !== "GBP"));
-const currencyNames = new Intl.DisplayNames("en-GB", { type: "currency" });
-const nonSterlingNames = [...currencyCodes].map(code => currencyNames.of(code)!.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
-const namedCurrency = new RegExp(`\\b(?:${nonSterlingNames.join("|")}|dollar|euro|yen|yuan|franc|rupee)s?\\b`, "iu");
-const currencyCue = /\b(?:currenc(?:y|ies)|denominat(?:ed|ion)|ccy)\b|\b(?:amounts?|balances?|figures?|values?) *[:=]/iu;
-const sterlingNote = /^(?:Currency:? *|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)$/iu;
-const markedCurrencyCode = /(?:[\[(] *|\b(?:in|as) +|[:=] *)([A-Z]{3})\b/giu;
+const nonSterlingNames = new Set([...currencyCodes].flatMap(code => {
+  const format = new Intl.NumberFormat("en-GB", { style: "currency", currency: code, currencyDisplay: "name" });
+  return [1, 2].map(n => format.formatToParts(n).find(part => part.type === "currency")!.value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
+}));
+const namedCurrency = new RegExp(`\\b(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)\\b`, "iu");
+const currencyCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|amounts?|balances?|figures?|values?|totals?|units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b/iu;
+const sterlingNote = /^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)$/iu;
+const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
+const titleCurrencyCode = /\b([A-Z]{3}) +(?:(?:current|savings) +)?account\b/giu;
 const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
 // Outside the table, don't treat lines with date, amount or heading cues as metadata or prose.
 const tableCue = /(?:\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b|^(?:\d{1,2} +[A-Za-z]{3,}\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b|Statement +(period|date)\b|Currency\b)|(?:^|\s)[-+£]?\d[\d,]*[.,]\d{1,3}(?![\d%]))/iu;
@@ -91,7 +94,8 @@ const hasForeignCode = (text: string, pattern: RegExp) =>
 // Look for either case in explicit currency contexts, and decline unknown denomination labels.
 const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
   !pageLabel.test(text) && !currencyCue.test(text) && !namedCurrency.test(text) &&
-  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) && !hasForeignCode(text, standaloneCurrencyCode);
+  !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
+  !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, titleCurrencyCode);
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string] };
 type TextColumns = { date: number; type: number; details: number };

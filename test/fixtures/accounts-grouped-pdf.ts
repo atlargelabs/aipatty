@@ -24,7 +24,8 @@ const pounds = (minor: number) => (minor / 100).toLocaleString("en-GB", { minimu
 
 export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "amountless type" | "orphan" |
   "preamble orphan" | "preamble orphan from previous page" | "info row" | "info continuation" | "no heading" |
-  "currency code" | "currency name" | "amount currency" | "amount label" | "info currency" | "date" | "summary" |
+  "currency code" | "currency name" | "amount currency" | "amount label" | "plural currency" | "detached currency" |
+  "info currency" | "date" | "summary" |
   "page number" | "split page label" | "truncated footer" | "truncated carry" | "csv details";
 
 export function groupedPdf(damage?: Damage) {
@@ -47,7 +48,8 @@ export function groupedPdf(damage?: Damage) {
       ...(!truncated ? [page < 2 ? `Page ${page === 0 && damage === "split page label" ? 2 : page + 1} of ${damage === "page number" ? 6 : 5}    Statement date: 11 Feb 2027` :
         `Page ${page + 1} of ${damage === "page number" ? 6 : 5}`] : []),
       ...(page === 0 && !truncated ? [damage === "amount label" ? "Transaction amounts: usd" :
-        damage === "amount currency" ? "All amounts are in usd" : "ALL AMOUNTS ARE IN GBP", "25 Jan to 11 Feb 2027",
+        damage === "amount currency" ? "All amounts are in usd" : damage === "plural currency" ? "All amounts are in Danish kroner" :
+          "ALL AMOUNTS ARE IN GBP", "25 Jan to 11 Feb 2027",
         `Opening Balance    ${pounds(groupedOpening)}`, `Payments In    ${pounds(totalIn)}`,
         `Payments Out    ${pounds(totalOut)}`, `Closing Balance    ${pounds(groupedClosing + (damage === "summary" ? 1 : 0))}`] : []),
       ...(page === 1 && damage === "preamble orphan" ? [left("", "", "Unbound detail before the repeated heading")] : []),
@@ -78,7 +80,8 @@ export function groupedPdf(damage?: Damage) {
       } else if (index === 56) {
         lines.push(amounts(left(date, row.paymentType, first), debit, credit, "", shift), amounts("", "", "", pounds(running)));
       } else {
-        lines.push(amounts(left(date, row.paymentType, first), debit, credit,
+        const body = left(date, row.paymentType, first);
+        lines.push(amounts(index === 1 && damage === "detached currency" ? body.padEnd(out - 15) + "USD" : body, debit, credit,
           index === 18 && damage === "checkpoint" ? pounds(running - 1) : check, index === 83 && damage === "amount column" ? 4 : shift));
         for (const detail of wrapped) lines.push(left("", "", detail));
       }
@@ -99,7 +102,7 @@ export function groupedPdf(damage?: Damage) {
     return gridPage([...preamble, ...lines.map(line => page === 0 ? " ".repeat(8) + line : line), ...footer],
       damage === "csv details" && page === 2 ? 9 : 12);
   });
-  if (!truncated) pages.push(textPage("Page 5 of 5", "Important information", "Contact us", "Contact us for all enquiries.",
+  if (!truncated) pages.push(textPage("Page 5 of 5", "Important information", "Contact us", "Use the contact form in all cases.",
     "Interest rates", "You can find the current rates in your welcome pack.",
     ...(damage === "info currency" ? ["The currency used for all figures is usd."] : []),
     ...(damage === "info row" ? ["TFR        Hidden payment                  6.35"] : []),
