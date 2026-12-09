@@ -66,6 +66,12 @@ export const accountsApp: ConnectedApp = {
               sendJson(res, 200, store.pauseRule(Number(rule[1]), await jsonBody(req)));
               return;
             }
+            if (path === "/api/reset") {
+              requireMethod(req, res, "POST");
+              if ((await jsonBody(req)).confirm !== true) throw new HttpError(400, "Confirm that you want to delete all Accounts data.");
+              sendJson(res, 200, store.reset());
+              return;
+            }
             requireMethod(req, res, "GET");
             switch (path) {
               case "/api/setup":

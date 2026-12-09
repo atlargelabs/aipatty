@@ -471,6 +471,30 @@ async function rules(offset = ruleOffset) {
   }
 }
 
+const resetDialog = $("reset-dialog");
+$("reset-ledger").addEventListener("click", () => { setStatus("reset-status", ""); resetDialog.showModal(); });
+$("cancel-reset").addEventListener("click", () => resetDialog.close());
+$("reset-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const buttons = [$("confirm-reset"), $("cancel-reset")];
+  for (const button of buttons) button.disabled = true;
+  setStatus("reset-status", "Deleting…");
+  try {
+    const { deleted } = await api("reset", null, "POST", { confirm: true });
+    resetDialog.close();
+    resetImportPreview();
+    ledgerOffset = ruleOffset = 0;
+    setStatus("notice", `Deleted ${deleted} transaction${deleted === 1 ? "" : "s"} and all accounts and rules.`);
+    setup = await api("setup");
+    accountOptions();
+    openPanel();
+  } catch (error) {
+    setStatus(resetDialog.open ? "reset-status" : "notice", error.message, true);
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
+});
+
 try {
   setup = await api("setup");
   charts = setupCharts(setup, reviewInLedger);

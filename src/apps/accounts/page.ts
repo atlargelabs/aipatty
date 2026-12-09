@@ -60,6 +60,11 @@ export const page = `<!doctype html>
           <div id="series-controls"></div>
           <div id="trend-chart"></div>
         </section>
+        <section class="panel" aria-labelledby="reset-heading">
+          <h3 id="reset-heading">Reset</h3>
+          <p class="muted">Delete every transaction, account and rule in this ledger. There is no undo.</p>
+          <div class="actions"><button id="reset-ledger" type="button" class="danger">Reset</button></div>
+        </section>
       </div>
     </section>
     <section id="ledger" aria-labelledby="ledger-heading" hidden>
@@ -127,6 +132,17 @@ export const page = `<!doctype html>
       <div id="rules-rows" class="ledger-rows"></div>
       <div id="rules-pages" class="actions pages"></div>
     </section>
+    <dialog id="reset-dialog" aria-labelledby="reset-dialog-heading">
+      <form id="reset-form" method="dialog">
+        <div class="dialog-heading"><h2 id="reset-dialog-heading">Delete all Accounts data?</h2></div>
+        <p>This deletes every transaction in every account, along with the accounts and rules. It cannot be undone.</p>
+        <p id="reset-status" class="notice" role="status"></p>
+        <div class="actions">
+          <button id="cancel-reset" type="button">Cancel</button>
+          <button id="confirm-reset" type="submit" class="danger">Delete everything</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="edit-dialog" aria-labelledby="edit-heading">
       <form id="edit-form">
         <div class="dialog-heading"><h2 id="edit-heading">Review transaction</h2><button id="cancel-edit" type="button">Close</button></div>

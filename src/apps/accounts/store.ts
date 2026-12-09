@@ -363,8 +363,18 @@ export function openAccountsStore(dir: string) {
     return { paused: input.paused };
   }
 
+  /** Empties the ledger. Rules point at an example transaction and import digests would make a re-import look like a retry, so they go too. */
+  function reset() {
+    return atomic(() => {
+      db.exec("DELETE FROM rules; DELETE FROM batches;");
+      const { changes } = db.prepare("DELETE FROM transactions").run();
+      db.exec("DELETE FROM accounts");
+      return { deleted: Number(changes) };
+    });
+  }
+
   return { accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
-    ledger, reportRows, transactionSummaries, editPreview, edit, rules, pauseRule,
+    ledger, reportRows, transactionSummaries, editPreview, edit, rules, pauseRule, reset,
     close: () => db.close() };
 }
 

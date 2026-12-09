@@ -3046,6 +3046,24 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   assert.equal(await evaluate("document.querySelector('#import-status a') === null"), true, "a failed refresh does not offer an incorrectly scoped review link");
   assert.ok(requests.filter(url => /^https?:/.test(url)).every(url => url.startsWith(base + "/")), "Accounts needs only the existing private listener");
   assert.ok(requests.every(url => !url.includes("/api/import/pdf")), "CSV-only previews do not touch PDF disclosure or extraction");
+
+  // Reset asks once, then empties the ledger and returns the overview to its first-run state.
+  await browser.navigate(`${base}/apps/accounts/#dashboard`);
+  await wait("document.getElementById('reports')?.hidden === false");
+  await tap("#reset-ledger");
+  await wait("document.getElementById('reset-dialog').open");
+  await noScroll();
+  await tap("#cancel-reset");
+  await wait("!document.getElementById('reset-dialog').open");
+  assert.notDeepEqual((await (await fetch(base + "/apps/accounts/api/ledger")).json()).rows, [], "cancelling deletes nothing");
+  await tap("#reset-ledger");
+  await tap("#confirm-reset");
+  await wait("!document.getElementById('reset-dialog').open");
+  assert.match(await evaluate<string>("document.getElementById('notice').textContent + ' | ' + document.getElementById('reset-status').textContent"),
+    /^Deleted \d+ transactions and all accounts and rules\. \| /);
+  await wait("document.getElementById('no-accounts').hidden === false && document.getElementById('reports').hidden");
+  assert.deepEqual((await (await fetch(base + "/apps/accounts/api/ledger")).json()).rows, []);
+  assert.deepEqual((await (await fetch(base + "/apps/accounts/api/setup")).json()).accounts, []);
   assert.deepEqual(browser.errors, []);
 });
 
