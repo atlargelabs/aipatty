@@ -104,22 +104,21 @@ const accountTitle = "(?:(?:current|savings|checking) +)?(?:account|statement)";
 // A known denomination can precede product wording without relying on the product's name.
 const namedForeignTitle = new RegExp(`\\b(${unitName}|${[...currencyCodes].join("|")}) +` +
   `(?:[\\p{L}][\\p{L}'’&-]* +){0,5}?(?:account|statement)\\b`, "giu");
-const ordinaryAccountReference = (text: string, prefix: string, end: number) =>
-  /^all account$/iu.test(prefix) && /^ +(?:holders?|owners?|users?)\b/iu.test(text.slice(end));
+const ordinaryAccountReference = (text: string, unit: string, end: number) =>
+  /^all$/iu.test(unit) && /^ +account +(?:holders?|owners?|users?)\b/iu.test(text.slice(end));
+const headingPrefix = (text: string, start: number) => start === 0 || /^(?:[\p{Lu}][\p{L}'’&-]* +){1,4}$/u.test(text.slice(0, start));
 function hasForeignTitle(text: string) {
   return [...text.matchAll(namedForeignTitle)].some(match => {
     // Restrict loose word sequences to heading context, not a mention in mid-sentence.
-    const prefix = text.slice(0, match.index);
-    if (prefix && !/^(?:[\p{Lu}][\p{L}'’&-]* +){1,4}$/u.test(prefix)) return false;
-    return !ordinaryAccountReference(text, match[0], match.index + match[0].length);
+    return headingPrefix(text, match.index) && !ordinaryAccountReference(text, match[1], match.index + match[1].length);
   });
 }
-const titlePrefixCode = new RegExp(`\\b(${codeToken}) +${accountTitle}\\b(?: +details)?`, "giu");
+const titlePrefixCode = new RegExp(`\\b(${codeToken})(?= +(?:[\\p{L}][\\p{L}'’&-]* +){0,5}?(?:account|statement)\\b)`, "giu");
 const titleSuffixUnit = new RegExp(`\\b${accountTitle}(?: +details)? *[:=–—−-] *(${sterling}|${unitName}|${codeToken})(?![\\p{L}\\p{N}_])`, "giu");
-function validTitleCode(code: string, endsTitle: boolean) {
+function validTitleCode(code: string) {
   const upper = code.toUpperCase();
-  // A stand-alone capitalized code in a title isn't harmless just because ISO doesn't list it.
-  const codeLike = currencyCodes.has(upper) || endsTitle && code === upper;
+  // An uppercase code in a title isn't harmless just because ISO doesn't list it.
+  const codeLike = currencyCodes.has(upper) || code === upper && !proseUnitWord(code);
   return !codeLike || sterlingUnit.test(code);
 }
 const bareCurrencyCode = new RegExp(`\\b${codeToken}\\b`, "giu");
@@ -142,7 +141,7 @@ const safeDenomination = (text: string) => !currencyCue(text) && !namedCurrency.
   !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, statedUnitCode) && !unverifiedTransactionUnit(text) &&
   [...text.matchAll(titlePrefixCode)].every(match => {
     const end = match.index + match[0].length;
-    return validTitleCode(match[1], end === text.length) || ordinaryAccountReference(text, match[0], end);
+    return !headingPrefix(text, match.index) || validTitleCode(match[1]) || ordinaryAccountReference(text, match[1], end);
   }) &&
   [...text.matchAll(titleSuffixUnit)].every(([, unit]) => sterlingUnit.test(unit)) &&
   [...text.matchAll(unitQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") &&
@@ -166,6 +165,7 @@ const aligned = (a: Cell, b: Cell) => near(a.start, b.start) || near(a.end, b.en
 
 function ambiguousRegions(rows: Cell[][]) {
   let previous: Cell[] = [];
+  const columnTails = new Map<number, string>();
   for (const fields of rows) {
     if (!fields.length) continue;
     // No envelope slot needs more cells than a split pair of labels and values plus an
@@ -176,12 +176,26 @@ function ambiguousRegions(rows: Cell[][]) {
     const openFields = fields.filter((field, i) => !fields[i + 1] || !summaryLabel.test(field.text) ||
       !summaryLine.test(`${field.text} ${fields[i + 1].text}`));
     if (openFields.some(field => unfinishedUnit.test(field.text))) return true;
+    // Within a column, a claim can wrap around an empty region on the next physical
+    // row. Keep short tails, without mixing independently aligned cells on one row.
+    const tails: [number, string][] = [];
+    for (const field of openFields) {
+      let tail = "";
+      for (const shift of [0, -1, 1, -2, 2]) {
+        const earlier = columnTails.get(field.start + shift);
+        if (earlier !== undefined) { tail = earlier; break; }
+      }
+      const joined = tail ? `${tail} ${field.text}` : field.text;
+      if (unverifiedTransactionUnit(joined)) return true;
+      tails.push([field.start, joined.slice(-160)]);
+    }
+    for (const [start, tail] of tails) columnTails.set(start, tail);
     // An adjacent fragment can complete a denomination claim, even with a hanging indent.
     if (fields.some((field, i) => {
       const unit = leadingUnitCode.exec(field.text);
       return unit && couldBeAlternativeUnit(unit[2]) && [...previous, ...fields.slice(0, i)].some(other => {
         const slot = unit[1] ? `${other.text} ${unit[1]}` : other.text;
-        return unverifiedTransactionUnit(`${other.text} ${unit[0]}`) ||
+        return unverifiedTransactionUnit(`${other.text} ${field.text}`) ||
           /(?:\b(?:in|as)|[:=])$/iu.test(slot) && currencyCue(slot);
       });
     })) return true;
