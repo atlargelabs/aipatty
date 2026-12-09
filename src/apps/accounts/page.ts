@@ -87,7 +87,7 @@ export const page = `<!doctype html>
           <div id="pdf-disclosure" class="pdf-disclosure" hidden>
             <p id="pdf-model-status" role="status"></p>
             <label id="pdf-consent-label" class="check" hidden><input id="pdf-consent" type="checkbox" aria-describedby="pdf-privacy"> <span id="pdf-consent-text"></span></label>
-            <p id="pdf-privacy" class="muted">The PDF file itself is processed on the Accounts host, not sent to the provider. Extracted text may include private information. If local checks fail, extracted text may be sent to the disclosed provider, which handles it under its own policies. Choose CSV if you do not want to send statement text.</p>
+            <p id="pdf-privacy" class="muted">The PDF file itself is processed on the Accounts host, not sent to the provider. Extracted text may include private information. If Accounts cannot recognize or reconcile the statement locally, extracted text may be sent to the disclosed provider, which handles it under its own policies. Choose CSV if you do not want to send statement text.</p>
           </div>
           <button id="preview-import" type="submit" class="primary">Preview import</button>
         </fieldset>

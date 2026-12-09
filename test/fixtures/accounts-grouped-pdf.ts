@@ -23,7 +23,8 @@ const pdfDate = (iso: string, long: boolean) => `${Number(iso.slice(-2))} ${mont
 const pounds = (minor: number) => (minor / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "amountless type" | "orphan" |
-  "info row" | "info continuation" | "no heading" | "currency" | "date" | "summary" | "page number" | "csv details";
+  "preamble orphan" | "info row" | "info continuation" | "no heading" | "currency code" | "currency name" |
+  "date" | "summary" | "page number" | "csv details";
 
 export function groupedPdf(damage?: Damage) {
   let running = groupedOpening;
@@ -35,14 +36,16 @@ export function groupedPdf(damage?: Damage) {
     const column = (line: string, end: number, value: string) => value ? line.padEnd(end - value.length) + value : line;
     const amounts = (line: string, debit: string, credit: string, check: string, shift = 0) =>
       column(column(column(line, out + shift, debit), incoming + shift, credit), balance - shift, check);
-    const left = (date: string, type: string, details: string) => date.padEnd(14) + type.padEnd(9) + details;
+    const left = (date: string, type: string, details: string) => date.padEnd(page === 1 ? 17 : 14) + type.padEnd(9) + details;
     const header = column(column(column("Date".padEnd(28) + "Payment type and details", out, "Paid out"), incoming,
       page === 2 && damage === "no heading" ? "Receipts" : "Paid in"), balance, "Balance");
     const lines = [
-      `Synthetic Aster Current Account (${damage === "currency" ? "HKD" : "GBP"})`,
+      damage === "currency name" ? "Synthetic Aster US Dollar Account" :
+        `Synthetic Aster Current Account (${damage === "currency code" ? "hkd" : "GBP"})`,
       `Page ${page + 1} of ${damage === "page number" ? 6 : 5}`,
       ...(page === 0 ? ["25 Jan to 11 Feb 2027", `Opening Balance    ${pounds(groupedOpening)}`, `Payments In    ${pounds(totalIn)}`,
         `Payments Out    ${pounds(totalOut)}`, `Closing Balance    ${pounds(groupedClosing + (damage === "summary" ? 1 : 0))}`] : []),
+      ...(page === 1 && damage === "preamble orphan" ? [left("", "", "Unbound detail before the repeated heading")] : []),
       "", header,
       amounts(left(page ? "16 Jan 27" : "24 Jan 2027", "", "BALANCE BROUGHT FORWARD"), "", "",
         pounds(running + (page === 1 && damage === "opening" ? 1 : 0))),

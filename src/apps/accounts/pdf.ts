@@ -30,9 +30,12 @@ const lookup = "PDF model lookup";
 const waiting = "Waiting for PDF model response";
 const validation = "PDF result validation";
 const unreadable = () => new HttpError(422, `${conversion} — could not read this PDF. Choose a complete PDF that opens without a password and permits text extraction. ${useCsv}`);
-const invalid = () => new HttpError(422, `${validation} — the model returned invalid transaction data. Check the dates, currency and amounts. ${useCsv}`);
+type RowSource = "local" | "model";
+const invalid = (source: RowSource = "model") => new HttpError(422, source === "model"
+  ? `${validation} — the model returned invalid transaction data. Check the dates, currency and amounts. ${useCsv}`
+  : `${validation} — the locally extracted transactions did not meet the CSV import rules. Check the details and amounts. ${useCsv}`);
 const incomplete = () => new HttpError(422, `${validation} — the model did not return a complete set of transactions. ${useCsv}`);
-const tooLarge = (limit: string) => new HttpError(422, `${validation} — the model result exceeded ${limit}. Try a shorter statement. ${useCsv}`);
+const tooLarge = (limit: string, source: RowSource = "model") => new HttpError(422, `${validation} — the ${source} result exceeded ${limit}. Try a shorter statement. ${useCsv}`);
 
 async function untilAbort<T>(signal: AbortSignal, run: () => Promise<T>, failure: () => HttpError) {
   if (signal.aborted) throw failure();
@@ -134,19 +137,19 @@ function validateReply(reply: AssistantMessage, code: Currency) {
   return validateRows(result.rows, code);
 }
 
-function validateRows(rows: unknown[], code: Currency) {
-  if (rows.length > maxRows) throw tooLarge(`${maxRows} transactions`);
+function validateRows(rows: unknown[], code: Currency, source: RowSource = "model") {
+  if (rows.length > maxRows) throw tooLarge(`${maxRows} transactions`, source);
   const lines = ["date,payment_type,details,amount_in,amount_out"];
   for (const row of rows) {
     if (!Array.isArray(row) || row.length !== 5 || !row.every(value => typeof value === "string") || !validDay(row[0]) ||
-        !row.slice(3).every(value => /^\d+(?:\.\d+)?$/u.test(value))) throw invalid();
+        !row.slice(3).every(value => /^\d+(?:\.\d+)?$/u.test(value))) throw invalid(source);
     lines.push(row.map(value => '"' + value.replaceAll('"', '""') + '"').join(","));
   }
   const csv = lines.join("\n");
   let parsed;
   try { parsed = parseCsv(csv, code); }
-  catch { throw invalid(); }
-  if (parsed.invalid || parsed.rows.length !== rows.length) throw invalid();
+  catch { throw invalid(source); }
+  if (parsed.invalid || parsed.rows.length !== rows.length) throw invalid(source);
   return { csv, rows: parsed.rows };
 }
 
@@ -271,9 +274,8 @@ export function pdfImport(
       if (accepted[0] !== consent) throw new HttpError(409, `${lookup} — the selected PDF model changed. Accept the newly disclosed model and try again.`);
       const local = await phase(validation, async () => {
         const statement = parseGroupedStatement(text, code);
-        if (!statement) return;
-        try { return validateRows(statement.rows, code); }
-        catch (error) { if (!(error instanceof HttpError)) throw error; }
+        // Once we've reconciled the table, don't let a model override the CSV rules or row cap.
+        if (statement) return validateRows(statement.rows, code, "local");
       });
       if (local) {
         sendJson(res, 200, local);

@@ -224,19 +224,29 @@ test("Accounts refuses uncertain grouped layouts locally and only calls the cons
   const { faux, disclose, extract, ledger } = await open(t);
   const { consent } = await disclose();
   const fallback = [splitRows[0]];
-  const damages: Damage[] = ["opening", "closing", "checkpoint", "amount column", "amountless type", "orphan", "info row",
-    "info continuation", "no heading", "currency", "date", "summary", "page number", "csv details"];
+  const damages: Damage[] = ["opening", "closing", "checkpoint", "amount column", "amountless type", "orphan", "preamble orphan",
+    "info row", "info continuation", "no heading", "currency code", "currency name", "date", "summary", "page number"];
   for (const [i, damage] of damages.entries()) {
     const pdf = groupedPdf(damage);
-    const local = parseGroupedStatement(groupedText(pdf), "GBP");
-    if (damage === "csv details") assert.ok(local && local.rows[92][2].length > 1_000, "reconciliation does not bypass CSV validation");
-    else assert.equal(local, undefined, damage);
+    assert.equal(parseGroupedStatement(groupedText(pdf), "GBP"), undefined, damage);
     faux.setResponses([() => fauxAssistantMessage(complete("GBP", fallback))]);
     const response = await responseStatus(await extract(pdf, { consent }), 200);
     assert.equal(response.rows.length, 1, damage);
     assert.equal(response.rows[0].details, fallback[0][2], damage);
     assert.equal(faux.state.callCount, i + 1, damage);
   }
+  assert.deepEqual(await ledger(), []);
+});
+
+test("Accounts rejects a reconciled PDF that fails CSV validation without asking a model to override the rules", integration, async t => {
+  const { faux, disclose, extract, ledger } = await open(t);
+  const { consent } = await disclose();
+  const pdf = groupedPdf("csv details");
+  const local = parseGroupedStatement(groupedText(pdf), "GBP");
+  assert.equal(local?.rows.length, 160);
+  assert.ok(local.rows[92][2].length > 1_000);
+  await responseStatus(await extract(pdf, { consent }), 422, /PDF result validation .*CSV import rules/);
+  assert.equal(faux.state.callCount, 0);
   assert.deepEqual(await ledger(), []);
 });
 

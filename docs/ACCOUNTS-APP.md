@@ -42,9 +42,10 @@ sending its text: it reads each page's headings, follows grouped transaction dat
 keeps wrapped details on their own transaction, and checks all printed balances in pennies. This is deliberately narrow:
 it expects separate paid-out, paid-in and balance columns, distinct payment types, and opening/closing or carry balance
 rows on each table page. Dates must print a year when starting a group (`d MMM yy` assumes 2000–2099, or use `d MMM yyyy`).
-The local result must pass the normal CSV validator. No rows from an uncertain local parse are used.
+A reconciled local result must pass the normal CSV validator and transaction limit; if not, the import stops. No rows
+from an uncertain local parse are used.
 
-For other layouts or failed local checks, the disclosed model gets one standalone request for that PDF: only the
+For unrecognized or unreconciled tables, the disclosed model gets one standalone request for that PDF: only the
 extracted text (which can include private information), selected currency and extraction instructions, not the file.
 It receives no tools or chat history. Accounts does not save the PDF or raw text or put them in uploads, chat history
 or logs. Accounts requests no prompt caching where supported, but the provider handles the text under its own policies;
