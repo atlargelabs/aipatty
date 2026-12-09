@@ -24,7 +24,8 @@ const pounds = (minor: number) => (minor / 100).toLocaleString("en-GB", { minimu
 
 export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "amountless type" | "orphan" |
   "preamble orphan" | "preamble orphan from previous page" | "info row" | "info continuation" | "no heading" |
-  "currency code" | "currency name" | "amount currency" | "amount label" | "date" | "summary" | "page number" | "truncated footer" | "csv details";
+  "currency code" | "currency name" | "amount currency" | "amount label" | "info currency" | "date" | "summary" |
+  "page number" | "truncated footer" | "csv details";
 
 export function groupedPdf(damage?: Damage) {
   let running = groupedOpening;
@@ -86,12 +87,13 @@ export function groupedPdf(damage?: Damage) {
     }
     lines.push(amounts(left("19 Jan 27", "", "BALANCE CARRIED FORWARD"), "", "",
       pounds(running + (page === 3 && damage === "closing" ? 1 : 0))));
-    const footer = truncated ? ["Important information", "(continued on next page)"] : page < 3 ? ["(continued on next page)"] : [];
+    const footer = truncated ? ["Important information", "Continued on next page"] : page < 3 ? ["(continued on next page)"] : [];
     return gridPage([...preamble, ...lines.map(line => page === 0 ? " ".repeat(8) + line : line), ...footer],
       damage === "csv details" && page === 2 ? 9 : 12);
   });
   if (!truncated) pages.push(textPage("Page 5 of 5", "Important information", "Contact us", "Call the number on the back of your card for help.",
     "Interest rates", "You can find the current rates in your welcome pack.",
+    ...(damage === "info currency" ? ["The currency used for all figures is USD."] : []),
     ...(damage === "info row" ? ["TFR        Hidden payment                  6.35"] : []),
     ...(damage === "info continuation" ? ["                       Unbound continuation after the last page"] : [])));
   return syntheticPdf(pages);

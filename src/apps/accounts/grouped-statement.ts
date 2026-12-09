@@ -69,7 +69,8 @@ function readLine(line: string, grid: Layout) {
 }
 
 const pageLabel = /^Page(?: +Number)? *:? +(\d+)(?: +of +(\d+))?$/iu;
-const nextPage = /^\(continued on (?:the )?next page\)$/iu;
+const nextPage = /^\(?(?:continued|continues) +on +(?:the +)?next +page\)?\.?$/iu;
+const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +page)\b/iu;
 const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
 const summaryLine = /^(Opening Balance|Closing Balance|Payments In|Payments Out):? +£?([-\d,.]+)$/iu;
 const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
@@ -83,12 +84,12 @@ const sterlingNote = /^(?:Currency:? *|(?:All +)?(?:(?:Statement|Transaction) +)
 const markedCurrencyCode = /(?:[\[(] *|\b(?:in|as) +|[:=] *)([A-Z]{3})\b/giu;
 // Outside the table, don't treat lines with date, amount or heading cues as metadata or prose.
 const tableCue = /(?:\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b|^(?:\d{1,2} +[A-Za-z]{3,}\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b|Statement +(period|date)\b|Currency\b)|(?:^|\s)[-+£]?\d[\d,]*[.,]\d{1,3}(?![\d%]))/iu;
-const plain = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !nextPage.test(text);
 const hasForeignCode = (text: string, pattern: RegExp) =>
   [...text.matchAll(pattern)].some(match => currencyCodes.has((match[1] ?? match[0]).toUpperCase()));
 // A cover note is either recognized GBP metadata or text with no currency cue. Don't try to
 // enumerate how every bank might phrase an explicit currency declaration.
-const currencyCue = (text: string) => currencyLabel.test(text) || namedCurrency.test(text) || hasForeignCode(text, /\b[A-Z]{3}\b/giu);
+const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
+  !currencyLabel.test(text) && !namedCurrency.test(text) && !hasForeignCode(text, /\b[A-Z]{3}\b/giu);
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string] };
 type TextColumns = { date: number; type: number; details: number };
@@ -137,7 +138,7 @@ function preamble(lines: string[], summary: Summary, isPageLabel: (text: string)
     if (continuation && first.start >= continuation[0] && first.start <= continuation[1]) return false;
     // The statement summary can run beside a mailing address, with a visible gap between them.
     const rest = line.slice(first.end).trim();
-    if (!plain(first.text) || currencyCue(first.text) || pageLabel.test(text) || rest && !note(rest)) return false;
+    if (!plainProse(first.text) || pageLabel.test(text) || rest && !note(rest)) return false;
   }
   return true;
 }
@@ -146,9 +147,11 @@ function informational(lines: string[], isPageLabel: (text: string) => boolean) 
   const content = lines.map(line => line.trimEnd()).filter(line => line && !isPageLabel(line.trimStart()));
   if (!content.length || !infoHeading.test(content[0].trimStart())) return false;
   const margin = content[0].search(/\S/u);
-  return content.every(line => Math.abs(line.search(/\S/u) - margin) <= 1 && !pageLabel.test(line.trimStart()) &&
-    !currencyLabel.test(line) && !namedCurrency.test(line) && !hasForeignCode(line, markedCurrencyCode) &&
-    plain(line.trimStart()) && cells(line).length === 1);
+  return content.every(line => {
+    const trimmed = line.trimStart();
+    return Math.abs(line.search(/\S/u) - margin) <= 1 && !pageLabel.test(trimmed) && cells(line).length === 1 &&
+      (sterlingNote.test(trimmed) || plainProse(trimmed));
+  });
 }
 
 /** Reads Poppler `pdftotext -layout -enc UTF-8` text. Returns all reconciled GBP rows, or undefined
