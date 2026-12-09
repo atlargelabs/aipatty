@@ -316,8 +316,9 @@ Check `/connect` or `aipatty health` (`appProblems`) if Accounts is unavailable.
 keeps the current conversation database, `/disconnect accounts` from each connected branch if the older release
 omits Accounts. This does not delete the ledger.
 
-Keep aipatty behind its existing private access. Only the optional PDF extraction step needs a model; requesting
-Accounts summaries in chat can also send the results to the branch's provider and retain them in chat.
+Keep aipatty behind its existing private access. On the Accounts page, only the optional PDF extraction step needs a model.
+See [Accounts-connected chat privacy](ACCOUNTS-APP.md#in-accounts-connected-chat) for ledger summaries and the separate
+statement attachment rules.
 
 ## Pages
 

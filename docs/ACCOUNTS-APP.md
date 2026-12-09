@@ -154,12 +154,28 @@ The data lives outside a release and survives restarts and release switches. Bef
 conversation database but removes Accounts support, `/disconnect accounts` on connected branches first.
 
 Use only the existing private SSH forward or tailnet access. Accounts uses aipatty's same Host, Origin and content
-security policy; there is no extra login, port, external analytics or public link. CSV, classification and charts
-stay local without a model. Only PDF extraction sends statement text, after consent. Don't upload a statement to
-chat, a published Page, or a repository. If you ask a connected branch about Accounts, the selected model provider
-may receive the requested totals or up to 10 transaction summaries, and chat can retain them. Tools don't return
-original statement descriptions, payment types, bank IDs or merchant fields (which may contain copied statement details).
-App attachment is tool selection, not an access-control boundary.
+security policy; there is no extra login, port, external analytics or public link. In the Accounts page, CSV,
+classification and charts stay local without a model; only the optional PDF import sends statement text after its own
+opt-in. Don't put statements or other finance data in Pages, repositories or PRs.
 
-Out of scope: bank connections, OCR, automatic imports or schedules, spreadsheet export, multi-currency totals,
-formal accounting, predictions, financial advice and automatic transfer reconciliation.
+### In Accounts-connected chat
+
+Use `/apps/accounts/` by default. If you ask to query the ledger in a connected branch, the selected model provider may
+receive the requested totals or up to 10 transaction summaries, and chat can retain them. These tools don't return
+original statement descriptions, payment types, bank IDs or merchant fields (which may contain copied statement details).
+
+Chat processing is separate from importing a statement. Before looking up or reading a statement attachment, the agent
+must have your direct, explicit permission for the specific file and task. This can cover an older attachment visible in
+that branch, but not a bare upload, a vague request or standing permission. The original upload remains with the chat
+message, and statement contents and tool output may go to the selected model provider and be retained in chat or tool
+history. If you haven't acknowledged this, the agent should disclose it and ask you to confirm the file and task first.
+Processing uses the local attachment tools and does not authorize a ledger import, a separate copy or sharing the data
+elsewhere.
+
+These are instructions for Accounts-connected branches, not a technical consent gate. Connecting Accounts selects tools
+and instructions; it is not an access-control boundary and does not change instructions in unconnected branches.
+
+## Out of scope
+
+Bank connections, OCR, automatic imports or schedules, spreadsheet export, multi-currency totals, formal accounting,
+predictions, financial advice and automatic transfer reconciliation.
