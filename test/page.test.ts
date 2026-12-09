@@ -1352,8 +1352,34 @@ test("the Pi run pane follows appended events, keeps its reading position, and s
     ["Open Pi run", "Open Pi run · Current task"]);
   assert.equal(await browser.evaluate(`document.querySelector('#pi-run').hidden`), false);
   await next();
-  await reply(snapshot("finished", 3, { status: "completed" }));
-  await atLatest("finished 39");
+  const settled = (label: string, cursor: number) => {
+    const page = snapshot(label, cursor, { status: "completed" });
+    page.page!.more = true;
+    return page;
+  };
+  await reply(settled("finished", 3));
+  await until(pane, state => state.text.includes("finished 39") && state.jump);
+  await click("#pi-run-jump");
+  await next();
+  assert.match((await requests()).at(-1)!, /\?tail=1$/);
+  await reply(settled("first catch-up page", 4));
+  await next();
+  const interrupted = await pause();
+  await reply(settled("second catch-up page", 5));
+  await until(pane, state => state.text.includes("second catch-up page 39"));
+  await sleep(350);
+  assert.equal((await pane()).top, interrupted.top);
+  assert.equal((await requests()).length, count, "scrolling back interrupts settled catch-up");
+
+  await click("#pi-run-jump");
+  await next();
+  const stalled = settled("same cursor", 5);
+  await reply(stalled);
+  await next();
+  await reply(stalled);
+  await sleep(350);
+  assert.equal((await requests()).length, count, "a repeated cursor stops automatic paging");
+  assert.equal((await pane()).jump, true, "the reader can still retry manually");
   await click("#pi-run-close");
   await sleep(1800);
   assert.equal((await requests()).length, count);
@@ -1582,6 +1608,97 @@ test("Pi inspection keeps live payloads in place and drills into the actual dele
   await browser.key("Enter");
   await until(() => browser.tabs(), tabs => tabs.includes(failedDownload));
   assert.equal(await browser.evaluate(`location.pathname === '/' && !document.querySelector('#pi-run').hidden`), true);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("child continuations preserve reading and pinning across tabs, and resume a settled backlog", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const config = fauxConfig(dir);
+  const host = await openHost(config);
+  const startedAt = Date.now();
+  let active = true;
+  const api = await startApi({ ...host, runs: { ...host.runs,
+    inspect: runInspector(dir, config.pi.repo, id => active && id === viewRun ? startedAt : undefined),
+  } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  await root.commit(tx => tx.appendEntry(root.id, { kind: "test", model: [{
+    role: "toolResult", toolName: "pi", toolCallId: "continuations", timestamp: 0, isError: false,
+    details: { runId: viewRun }, content: [{ type: "text", text: "Synthetic continuation fixture" }],
+  }] }), ctx);
+  const runDir = join(dir, "logs", "runs", viewRun);
+  const job = join(runDir, "delegates", viewJob);
+  await mkdir(job, { recursive: true });
+  const first = "child-1.log", second = "child-2.log", third = "child-3.log";
+  const rows = (label: string, count: number) => jsonLines(...Array.from({ length: count }, (_, i) => proseEvent(`${label} row ${i + 1}.`)));
+  await writeFile(join(job, first), rows("First attempt", 45));
+
+  const browser = await openBrowser(t);
+  await browser.viewport(1100, 580);
+  await browser.navigate(`http://127.0.0.1:${api.port}/`);
+  await waitFor(browser, "the synthetic tool result", state => state.messages.some(text => text.includes("Synthetic continuation fixture")));
+  const scope = ".run-current:not([hidden])", stream = `${scope} .run-stream:not([hidden])`;
+  const click = (selector: string) => browser.evaluate(`{
+    const control = document.querySelector(${JSON.stringify(selector)}); control.focus({ preventScroll: true }); control.click();
+  }`);
+  const visible = () => browser.evaluate<string>(`document.querySelector('#pi-run').innerText`);
+  const shows = (phrase: string) => until(visible, value => value.includes(phrase));
+  const select = `${scope} select`;
+  const choose = (file: string) => browser.evaluate(`{
+    const control = document.querySelector('${select}'); control.focus({ preventScroll: true });
+    control.value = ${JSON.stringify(file)}; control.dispatchEvent(new Event('change'));
+  }`);
+  const chosen = () => browser.evaluate<string>(`document.querySelector('${select}').value`);
+  const read = () => browser.evaluate<{ top: number; atBottom: boolean; text: string; jump: boolean }>(`{
+    const view = document.querySelector('#pi-run-view');
+    ({ top: view.scrollTop, atBottom: view.scrollHeight - view.clientHeight - view.scrollTop <= 4,
+      text: document.querySelector('${stream}')?.innerText ?? '', jump: !document.querySelector('#pi-run-jump').hidden });
+  }`);
+  const atLatest = (label: string) => until(read, state => state.text.includes(label) && state.atBottom && !state.jump);
+  await click('.toolResult button[data-action="openPane"]');
+  await shows("Open delegate log · " + viewJob);
+  await click(`${scope} .run-delegate button`);
+  await atLatest("First attempt row 45.");
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = 90`);
+  const position = await until(read, state => state.top === 90 && state.jump);
+  await click("#pi-run-files");
+  await writeFile(join(job, second), rows("Second attempt", 70));
+  await shows(second);
+  await click("#pi-run-timeline");
+  await shows(`Viewing ${first}. Choose ${second}`);
+  assert.deepEqual(await read(), position, "return to the same concrete stream and scroll position without pinning it");
+  assert.equal(await chosen(), "");
+  await click("#pi-run-jump");
+  await atLatest("Second attempt row 70.");
+
+  await click(`${scope} .run-browse`);
+  await shows("Second attempt row 1.");
+  await browser.evaluate(`document.querySelector('#pi-run-view').scrollTop = document.querySelector('#pi-run-view').scrollHeight`);
+  await until(read, state => state.atBottom);
+  await writeFile(join(job, third), rows("Third attempt", 3));
+  await until(() => browser.evaluate(`!!document.querySelector('${select} option[value="${third}"]')`));
+  assert.equal(await chosen(), second);
+  const pinned = await read();
+  assert.match(pinned.text, /Second attempt row 1\./);
+  assert.doesNotMatch(pinned.text, /Third attempt/);
+  await click("#pi-run-files");
+  await shows(third);
+  await click("#pi-run-timeline");
+  assert.deepEqual(await read(), pinned, "a pinned log stays visible even while at the bottom and a newer continuation exists");
+
+  await choose("");
+  await atLatest("Third attempt row 3.");
+  await browser.evaluate(`window.cachedChild = document.querySelector('${stream} .run-prose')`);
+  await choose(second);
+  await shows("Second attempt row 1.");
+  await appendFile(join(job, third), "x".repeat(600_000) + "\n" + rows("Settled backlog", 183));
+  await archivedPiRun(dir, viewRun, { summary: "Synthetic fixture completed." });
+  active = false;
+  await shows("completed");
+  await choose("");
+  const latest = await atLatest("Settled backlog row 183.");
+  assert.equal((latest.text.match(/Settled backlog row \d+\./g) ?? []).length, 183);
+  assert.equal(await browser.evaluate(`window.cachedChild === document.querySelector('${stream} .run-prose')`), true);
   assert.deepEqual(browser.errors, []);
 });
 

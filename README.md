@@ -169,9 +169,11 @@ Use a matching call's **Open delegate log** link or the **Delegates** list to in
 its final metadata is archived and for older jobs without a link to a specific call. The child-log selector includes
 continuations; switching logs does not pair records across files. **Parent run** returns to the original scroll position
 and control. While the run is active, the pane checks the displayed log about every 1.5 seconds and follows at the
-bottom without closing open rows or dragging you down while you read. **Jump to latest** goes to the bottom; if there
-are more event pages, it reads a bounded tail. Use **Browse from start** from a tail or **Load next event page** in the
-chronological view to read earlier or more records. The pane is read-only, not a terminal.
+bottom without closing open rows or dragging you down while you read. Returning from **Files & raw** keeps your log
+if you scrolled back or pinned a specific attempt. **Jump to latest** goes to the bottom or opens a bounded tail.
+Choosing **Follow newest child log** catches up on an already open tail page by page, even after the run ends, as
+long as you stay at the bottom. Use **Browse from start** from a tail or **Load next event page** in the chronological
+view to read earlier or more records. The pane is read-only, not a terminal.
 
 Refused requests have no run. Finished runs remain readable after their workspaces are deleted if their archives
 are retained. Missing and removed files are marked unavailable. Archives can contain sensitive information: anyone

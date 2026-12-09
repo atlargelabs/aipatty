@@ -302,6 +302,8 @@ interface Scope {
   mode: LogMode;
   logNamesKey?: string;
   followNewest: boolean;
+  followPaused?: boolean;
+  refreshTimeline?: boolean;
   newestChild?: string;
   logBody: HTMLElement;
   logMessage: HTMLElement;
@@ -322,7 +324,6 @@ interface Open {
   jobs: Map<string, PiDelegateRecord>;
   back: { scope: Scope; from: HTMLElement }[];
   active: boolean;
-  draining?: boolean;
   bottom: number;
   width?: number;
   height?: number;
@@ -380,6 +381,7 @@ export function createRunInspector(options: Options) {
     return view.contains(focused) && focused !== view && focused !== current?.scope.logSelect
       || (!!selection && !selection.isCollapsed && (visibleSelection(selection.anchorNode) || visibleSelection(selection.focusNode)));
   };
+  const canFollow = (scope: Scope) => scope.section === "timeline" && !scope.followPaused && atBottom() && !reading();
   const syncPane = () => {
     for (const el of document.querySelectorAll<HTMLElement>("header, #branches, main")) el.inert = !!current && narrow.matches;
   };
@@ -387,7 +389,7 @@ export function createRunInspector(options: Options) {
     if (!current) return;
     const { clientWidth: width, clientHeight: height } = pane;
     const resized = current.width !== width || current.height !== height;
-    if (resize && resized && current.scope.section === "timeline" && !reading()
+    if (resize && resized && current.scope.section === "timeline" && !current.scope.followPaused && !reading()
       && view.scrollTop + bottomTolerance >= current.bottom) view.scrollTop = view.scrollHeight;
     current.width = width;
     current.height = height;
@@ -398,7 +400,7 @@ export function createRunInspector(options: Options) {
   }
 
   function keepPlace(change: () => void, goToTop = false) {
-    const follow = current?.scope.section === "timeline" && atBottom() && !reading();
+    const follow = current && canFollow(current.scope);
     // Let scroll anchoring keep a reader's position through insertions above the viewport. Don't replace old rows.
     change();
     if (goToTop) view.scrollTop = 0;
@@ -451,6 +453,7 @@ export function createRunInspector(options: Options) {
     logSelect.addEventListener("change", () => {
       const o = current;
       if (!o || o.scope !== scope) return;
+      scope.followPaused = false;
       scope.followNewest = !logSelect.value;
       scope.mode = scope.followNewest ? "latest" : "chronological";
       const latest = logSelect.options[logSelect.options.length - 1]?.value;
@@ -502,6 +505,7 @@ export function createRunInspector(options: Options) {
   function chooseMode(o: Open, mode: LogMode) {
     stopRequest(o);
     const scope = o.scope, file = scope.stream?.file;
+    scope.followPaused = false;
     if (mode === "latest" && file) {
       const key = streamKey(file, mode);
       scope.streams.get(key)?.node.remove();
@@ -635,11 +639,14 @@ export function createRunInspector(options: Options) {
     const controller = new AbortController();
     o.request = controller;
     const valid = () => current === o && o.request === controller;
-    const follow = o.active;
-    let delay = pollMs, drain = false;
+    let switched = false, catchUp = false;
     try {
-      const overview = !advance && scope.stream?.more === true && (scope.mode === "chronological" || scope.section !== "timeline");
-      const cursor = (overview ? undefined : scope.stream?.cursor) || undefined;
+      const overview = !advance && (scope.section === "files" || scope.stream?.more === true
+        && (scope.mode === "chronological" || !canFollow(scope)));
+      const previous = scope.stream, previousCursor = previous?.cursor;
+      if (scope.section === "files") scope.refreshTimeline = true;
+      else if (!overview) scope.refreshTimeline = false;
+      const cursor = (overview ? undefined : previousCursor) || undefined;
       const url = path(o.run.id, "inspect", { job: scope.job, log: scope.job ? scope.stream?.file : undefined,
         cursor, overview: overview ? 1 : undefined, tail: !overview && !cursor && scope.mode === "latest" ? 1 : undefined });
       const snapshot = await (await request(url, controller.signal)).json() as PiRunInspection;
@@ -648,17 +655,13 @@ export function createRunInspector(options: Options) {
       const ms = snapshot.durationMs ?? o.run.durationMs;
       status(snapshot.runId + " · " + snapshot.status.replaceAll("_", " "),
         ms === undefined ? "" : " · " + Math.floor(ms / 60_000) + "m " + Math.floor(ms / 1000) % 60 + "s");
-      const liveFollow = scope.mode === "latest" && scope.section === "timeline" && atBottom() && !reading();
+      const follow = canFollow(scope);
       keepPlace(() => draw(o, scope, snapshot, overview), scope.topOnDraw === true && scope.section === "timeline" && view.scrollTop === 0);
       scope.topOnDraw = false;
-      if (scope.section === "timeline" && atBottom() && !reading() && selectNewest(o)) {
-        drain = true;
-      } else {
-        // A final write can span another page. A live reader should reach it without clicking after settlement.
-        o.draining = liveFollow && (follow || o.draining === true) && !o.active && snapshot.page?.more === true;
-        drain = o.draining;
-        if (o.active && liveFollow && snapshot.page?.more) delay = 100;
-      }
+      switched = follow && selectNewest(o);
+      // A cached tail can have a backlog, even after settlement. Advance only while making progress.
+      catchUp = follow && scope.mode === "latest" && snapshot.page?.more === true
+        && (scope.stream !== previous || snapshot.page.cursor !== previousCursor);
     } catch (error) {
       if (!valid()) return;
       const failure = error as Error & { status?: number };
@@ -671,17 +674,20 @@ export function createRunInspector(options: Options) {
     } finally {
       if (valid()) {
         o.request = undefined;
-        if (o.active || drain) o.timer = setTimeout(() => void poll(o), drain ? 0 : delay);
+        if (switched || o.active || catchUp) o.timer = setTimeout(() => {
+          if (switched || o.active || canFollow(scope)) void poll(o);
+        }, switched ? 0 : catchUp ? 100 : pollMs);
       }
     }
   }
 
-  function section(scope: Scope) {
+  function section(scope: Scope, restoreBottom = false) {
     scope.timeline.hidden = scope.section !== "timeline";
     scope.files.hidden = scope.section !== "files";
     $("pi-run-timeline").setAttribute("aria-pressed", String(scope.section === "timeline"));
     $("pi-run-files").setAttribute("aria-pressed", String(scope.section === "files"));
-    view.scrollTop = scope.scroll[scope.section];
+    view.scrollTop = restoreBottom ? view.scrollHeight : scope.scroll[scope.section];
+    if (scope.section === "timeline" && !atBottom()) scope.followPaused = false;
     syncJump();
   }
 
@@ -742,10 +748,15 @@ export function createRunInspector(options: Options) {
   }
 
   narrow.addEventListener("change", syncPane);
-  view.addEventListener("scroll", () => syncJump(true));
+  view.addEventListener("scroll", () => {
+    const scope = current?.scope;
+    if (scope?.section === "timeline" && !atBottom()) scope.followPaused = false;
+    syncJump(true);
+  });
   new ResizeObserver(() => syncJump(true)).observe(pane);
   jump.addEventListener("click", () => {
     const o = current;
+    if (o) o.scope.followPaused = false;
     if (o && selectNewest(o)) {
       stopRequest(o);
       void poll(o);
@@ -767,11 +778,17 @@ export function createRunInspector(options: Options) {
     if (!o || o.scope.section === name) return;
     const scope = o.scope;
     scope.scroll[scope.section] = view.scrollTop;
+    // Restoring a reading position can clamp it to the new bottom. Don't mistake that for opting in.
+    if (name === "files") scope.followPaused = !canFollow(scope);
     scope.section = name;
-    section(scope);
-    if (name === "timeline" && selectNewest(o)) {
-      stopRequest(o);
-      void poll(o);
+    section(scope, name === "timeline" && !scope.followPaused);
+    if (name === "timeline") {
+      const more = scope.stream?.more;
+      const resume = canFollow(scope) && (selectNewest(o) || scope.mode === "latest" && more);
+      if (resume || scope.refreshTimeline && (scope.mode === "latest" || !more)) {
+        stopRequest(o);
+        void poll(o);
+      }
     }
   });
 
