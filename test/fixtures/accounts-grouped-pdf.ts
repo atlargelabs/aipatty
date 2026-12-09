@@ -26,7 +26,8 @@ export type Damage = "opening" | "closing" | "checkpoint" | "amount column" | "a
   "preamble orphan" | "preamble orphan from previous page" | "info row" | "info continuation" | "no heading" |
   "currency code" | "currency name" | "amount currency" | "amount label" | "plural currency" | "detached currency" |
   "detached currency name" | "detached currency label" | "detached currency amount" | "currency beside identifier" |
-  "unrecognized denomination" | "unrecognized currency prefix" | "info currency" | "account number" | "sort code" |
+  "unrecognized denomination" | "unrecognized currency prefix" | "standalone currency alias" | "info currency" |
+  "account number" | "sort code" |
   "date" | "summary" | "page number" | "slash page label" | "split page label" | "truncated footer" | "truncated carry" |
   "missing start" | "csv details";
 
@@ -48,6 +49,7 @@ export function groupedPdf(damage?: Damage) {
       damage === "currency name" ? "Synthetic Aster US Dollar Account" :
         damage === "unrecognized currency prefix" ? "Synthetic Aster RMB Current Account" :
           `Synthetic Aster Current Account (${damage === "currency code" ? "hkd" : damage === "unrecognized denomination" ? "RMB" : "GBP"})`,
+      ...(page === 0 && damage === "standalone currency alias" ? ["rmb"] : []),
       ...(!truncated ? [page < 2 ? `Page ${page === 0 && damage === "split page label" ? 2 : page + 1} of 5    Statement date: 11 Feb 2027` :
         `Page ${damage === "slash page label" ? 2 : page + 1}/${damage === "page number" ? 6 : 5}`] : []),
       ...(page === 0 ? ["IBAN: GB00 ZZZZ 0000 0000 0000 17"] : page === 1 ?

@@ -84,8 +84,9 @@ const identifierValues: Readonly<Record<string, RegExp>> = {
   iban: /^GB\d{2} *[A-Z]{4} *(?:\d{4} *){3}\d{2}$/iu,
   bic: /^[A-Z]{4}GB[A-Z0-9]{2}(?:[A-Z0-9]{3})?$/iu,
 };
-const currencyCodes = new Set(Intl.supportedValuesOf("currency").filter(code => code !== "GBP"));
-const nonSterlingNames = new Set([...currencyCodes].flatMap(code => {
+const isoCurrencies = Intl.supportedValuesOf("currency").filter(code => code !== "GBP");
+const currencyCodes = new Set([...isoCurrencies, "RMB", "CNH", "GBX"]); // Include non-ISO denominations used in print.
+const nonSterlingNames = new Set(isoCurrencies.flatMap(code => {
   const format = new Intl.NumberFormat("en-GB", { style: "currency", currency: code, currencyDisplay: "name" });
   return [1, 2].map(n => format.formatToParts(n).find(part => part.type === "currency")!.value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
 }));
@@ -103,11 +104,11 @@ const sterlingNote = new RegExp(`^(?:Currency:? *|(?:Account|Statement) +(?:is +
 const sterlingUnit = new RegExp(`^ *${sterling} *$`, "iu");
 const titleQualifier = /\b(?:account|statement)(?: +(?:details|summary))? *([\[(])([^\])]*)([\])]|$)/giu;
 const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
-const titleCurrencyCode = /\b([A-Z]{3}) +(?:(?:current|savings) +)?(?:account|statement)(?: +details)?$/giu;
+const titleCurrencyCode = /\b(?:([A-Z]{3}) +(?:(?:current|savings) +)?(?:account|statement)(?: +details)?|(?:account|statement)(?: +details)? *[:–—-] *([A-Z]{3}))$/giu;
 function validTitleCode(code: string) {
   const upper = code.toUpperCase();
   // A capitalized code in a denomination slot isn't harmless just because ISO doesn't list it.
-  const codeLike = code === upper || currencyCodes.has(upper) || upper === "RMB" || upper === "CNH";
+  const codeLike = code === upper || currencyCodes.has(upper);
   return !codeLike || sterlingUnit.test(code);
 }
 const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
@@ -120,7 +121,7 @@ const hasForeignCode = (text: string, pattern: RegExp) =>
 const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
   !pageCue.test(text) && !identityCue.test(text) && !identifier.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
   !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) && !hasForeignCode(text, standaloneCurrencyCode) &&
-  [...text.matchAll(titleCurrencyCode)].every(([, code]) => validTitleCode(code)) &&
+  [...text.matchAll(titleCurrencyCode)].every(([, prefix, suffix]) => suffix ? sterlingUnit.test(suffix) : validTitleCode(prefix)) &&
   [...text.matchAll(titleQualifier)].every(([, open, unit, close]) => (open === "(" ? close === ")" : close === "]") && sterlingUnit.test(unit));
 
 type Summary = { opening?: bigint; closing?: bigint; in?: bigint; out?: bigint; period?: [string, string]; identifiers: Map<string, string> };
