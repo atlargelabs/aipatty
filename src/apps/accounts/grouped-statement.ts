@@ -63,28 +63,46 @@ function readLine(line: string, grid: Layout) {
     parts.shift();
   }
   // A detached date, amount or foreign denomination is not a fragment of the narrative.
-  if (parts.some(part => printedDate.test(part.text) || money(part.text) || hasForeignCode(part.text, standaloneCurrencyCode))) return;
+  if (parts.some(part => printedDate.test(part.text) || money(part.text) || standaloneCurrencyName.test(part.text) ||
+      hasForeignCode(part.text, standaloneCurrencyCode))) return;
   const [out, incoming, balance] = values;
   return { parts, day, out, incoming, balance, body: parts.length ? line.slice(parts[0].start, parts.at(-1)!.end) : "" };
 }
 
-const pageLabel = /^Page(?: +Number)? *:? +(\d+)(?: +of +(\d+))?$/iu;
+const pageLabel = /^Page(?: +(?:Number|No\.?))? *[:#]? +(\d+)(?: *(?:of|\/) *(\d+))?$/iu;
+const pageCue = /^(?:(?:Statement +)?Page\b|Pg\b|\d+ *(?:of|\/) *\d+$)|\bpage +\d/iu;
 const nextPage = /^\(?(?:continued|continues) +on +(?:the +)?next +page\)?\.?$/iu;
 const continuationCue = /\b(?:continued|continues|continuation|overleaf|next +page)\b/iu;
 const infoHeading = /^(?:Important information(?: about your account)?|About your statement|Interest(?: rates| information)?|Help(?: and contact)?|Contact(?: us)?|Getting in touch|Financial Services Compensation Scheme)$/iu;
 const summaryLine = /^(Opening Balance|Closing Balance|Payments In|Payments Out):? +£?([-\d,.]+)$/iu;
 const summaryKeys = { "opening balance": "opening", "closing balance": "closing", "payments in": "in", "payments out": "out" } as const;
-const otherMetadata = /^(?:(?:Sort *code|Account number|Contact tel|Text phone):? +[+\d][\d -]*|(?:IBAN|BIC):? +[A-Z]{2}[A-Z0-9 ]+)$/iu;
+const identifier = /^(Sort *code|Account +number|Contact +tel|Text +phone|IBAN|BIC)\b *:? *(.*)$/iu;
+const identifierValues: Readonly<Record<string, RegExp>> = {
+  sortcode: /^\d{2}(?:[- ]?\d{2}){2}$/u,
+  accountnumber: /^(?:\d{8}|\d{4} +\d{4})$/u,
+  contacttel: /^\+?[\d() -]{7,24}$/u,
+  textphone: /^\+?[\d() -]{7,24}$/u,
+  iban: /^GB\d{2} *[A-Z]{4} *(?:\d{4} *){3}\d{2}$/iu,
+  bic: /^[A-Z]{4}GB[A-Z0-9]{2}(?:[A-Z0-9]{3})?$/iu,
+};
 const currencyCodes = new Set(Intl.supportedValuesOf("currency").filter(code => code !== "GBP"));
 const nonSterlingNames = new Set([...currencyCodes].flatMap(code => {
   const format = new Intl.NumberFormat("en-GB", { style: "currency", currency: code, currencyDisplay: "name" });
   return [1, 2].map(n => format.formatToParts(n).find(part => part.type === "currency")!.value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
 }));
-const namedCurrency = new RegExp(`\\b(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)\\b`, "iu");
-const currencyCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy|amounts?|balances?|figures?|values?|totals?|units?)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b/iu;
+const currencyNames = `(?:${[...nonSterlingNames].join("|")}|dollars?|euros?|yen|yuan|francs?|rupees?)`;
+const namedCurrency = new RegExp(`\\b${currencyNames}\\b`, "iu");
+const standaloneCurrencyName = new RegExp(`^${currencyNames}$`, "iu");
+const denominationCue = /\b(?:currenc(?:y|ies)|denominat\w*|ccy)\b|\b(?:account|statement) +(?:is +)?(?:in|uses)\b/iu;
+const amountLabel = /\b(?:amounts?|balances?|figures?|values?|totals?|units?)\b/iu;
+function currencyCue(text: string) {
+  if (denominationCue.test(text)) return true;
+  const field = amountLabel.exec(text);
+  return !!field && /^(?: *[:=])|\b(?:in|as)\b/iu.test(text.slice(field.index + field[0].length));
+}
 const sterlingNote = /^(?:Currency:? *|(?:Account|Statement) +(?:is +)?in +|(?:All +)?(?:(?:Statement|Transaction) +)?(?:amounts|balances|figures|values)(?: +(?:are +)?(?:(?:shown|stated|denominated) +)?in)? *:? +)(?:GBP|Sterling|British +Pounds?|Pounds? +Sterling)$/iu;
 const markedCurrencyCode = /(?:[\[(] *|[:=] *)([A-Z]{3})\b/giu;
-const titleCurrencyCode = /\b([A-Z]{3}) +(?:(?:current|savings) +)?account\b/giu;
+const titleCurrencyCode = /\b([A-Z]{3}) +(?:(?:current|savings) +)?account(?: +details)?$/giu;
 const standaloneCurrencyCode = /^([A-Z]{3})$/giu;
 // Outside the table, don't treat lines with date, amount or heading cues as metadata or prose.
 const tableCue = /(?:\b(?:Date +Payment|Payment +type +and +details|Paid +in|Paid +out|Balance +(?:brought|carried) +forward|Opening +balance|Closing +balance|Payments +in|Payments +out)\b|^(?:\d{1,2} +[A-Za-z]{3,}\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b|Statement +(period|date)\b|Currency\b)|(?:^|\s)[-+£]?\d[\d,]*[.,]\d{1,3}(?![\d%]))/iu;
@@ -93,7 +111,7 @@ const hasForeignCode = (text: string, pattern: RegExp) =>
 // An unmarked code uses ISO capitalisation; ordinary lowercase words like "all" aren't codes.
 // Look for either case in explicit currency contexts, and decline unknown denomination labels.
 const plainProse = (text: string) => /\p{L}/u.test(text) && !tableCue.test(text) && !continuationCue.test(text) &&
-  !pageLabel.test(text) && !currencyCue.test(text) && !namedCurrency.test(text) &&
+  !pageCue.test(text) && !identifier.test(text) && !currencyCue(text) && !namedCurrency.test(text) &&
   !hasForeignCode(text, /\b[A-Z]{3}\b/gu) && !hasForeignCode(text, markedCurrencyCode) &&
   !hasForeignCode(text, standaloneCurrencyCode) && !hasForeignCode(text, titleCurrencyCode);
 
@@ -133,7 +151,9 @@ function preamble(lines: string[], summary: Summary, isPageLabel: (text: string)
     }
     const asOf = printedDate.exec(text.replace(/^Statement date:? +/iu, ""));
     if (/^Statement date:? +/iu.test(text)) return !!asOf && !!dayOf(asOf[1], asOf[2]);
-    return sterlingNote.test(text) || otherMetadata.test(text) || isPageLabel(text);
+    const id = identifier.exec(text);
+    if (id) return identifierValues[id[1].toLowerCase().replaceAll(" ", "")].test(id[2]);
+    return sterlingNote.test(text) || isPageLabel(text);
   }
   for (const line of lines) {
     const text = line.trim();
