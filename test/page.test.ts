@@ -157,6 +157,7 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       await writeFile(path, Buffer.from(data, "base64"));
     },
     timezone: (timezoneId: string) => send("Emulation.setTimezoneOverride", { timezoneId }),
+    locale: (locale: string) => send("Emulation.setLocaleOverride", { locale }),
     emulateTouch: () => send("Emulation.setTouchEmulationEnabled", { enabled: true }),
     async touch(x: number, y: number) {
       await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
@@ -2488,6 +2489,7 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   const branch = (await host.conversation(String(garden.id)))!;
   const browser = await openBrowser(t);
   await browser.viewport(1120, 920);
+  await browser.locale("en_US");
   await browser.timezone(zone);
   const url = `http://127.0.0.1:${api.port}/#${garden.id}`;
   await browser.navigate(url);

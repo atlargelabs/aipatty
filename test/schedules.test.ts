@@ -49,6 +49,17 @@ async function schedule(branch: Conversation, key: string, dueAt: number, conten
     ...(recurrence ? { recurrence } : {}) }), ctx);
   return { id, branchId: branch.id, content, dueAt, status: "pending" as const, late: false };
 }
+
+async function faultAtDue(t: TestContext, host: AgentHost, time: ReturnType<typeof clock>, job: { id: TaskId; dueAt: number }) {
+  await time.armed(job.dueAt);
+  // Only the due task resolves a conversation at this point. Throw before it enters its admission commit.
+  t.mock.method(host.harness, "conversation", async () => { throw new Error("Synthetic dispatch lookup failure"); }, { times: 1 });
+  time.to(job.dueAt);
+  const settled = await host.harness.waitForTask(job.id, ctx);
+  assert.equal(settled.state.outcome?.status, "faulted");
+  assert.equal((await host.harness.getTask(job.id, ctx))?.endedAt, job.dueAt);
+}
+
 const day = 24 * 60 * minute;
 const daily = { pattern: "daily", time: "16:01", zone: "UTC" } as const;
 const entries = (branch: Conversation) => branch.entries({}, 50, undefined, ctx).then(page => page.items);
@@ -1000,22 +1011,13 @@ test("recent outcomes retain old tasks that fault at their due time before dispa
     await host.harness.waitForTask(newer.id, ctx);
   }
   const snapshot = () => host.harness.snapshot(BranchDoc, root.id, ctx);
-  const faultAtDue = async (job: typeof old) => {
-    await time.armed(job.dueAt);
-    // Only the due task resolves a conversation at this point. Throw before it enters its admission commit.
-    t.mock.method(host.harness, "conversation", async () => { throw new Error("Synthetic dispatch lookup failure"); }, { times: 1 });
-    time.to(job.dueAt);
-    const settled = await host.harness.waitForTask(job.id, ctx);
-    assert.equal(settled.state.outcome?.status, "faulted");
-    assert.equal((await host.harness.getTask(job.id, ctx))?.endedAt, job.dueAt);
-  };
-  await faultAtDue(old);
+  await faultAtDue(t, host, time, old);
   assert.deepEqual((await snapshot())?.outstandingSchedules, [old.id, second.id]);
   assert.ok(!(await snapshot())?.recentSchedules?.includes(old.id));
   const series = await schedule(root, "pending-series", start + day + minute, "Review plants", daily);
   await until(() => host.harness.getTask(series.id, ctx), task => task?.state.status === "sleeping");
   assert.deepEqual((await snapshot())?.outstandingSchedules, [second.id, series.id], "creation reclaims the terminal slot before tracking a new job");
-  await faultAtDue(second);
+  await faultAtDue(t, host, time, second);
   const { jobs } = await host.listSchedules(root);
   assert.deepEqual(jobs.slice(0, 3).map(job => [job.id, job.status]), [[series.id, "pending"], [second.id, "failed"], [old.id, "failed"]]);
   assert.deepEqual((await snapshot())?.outstandingSchedules, [series.id], "listing also reconciles faults");
@@ -1032,6 +1034,24 @@ test("recent outcomes retain old tasks that fault at their due time before dispa
   }
   assert.deepEqual((await host.listSchedules(root)).jobs.slice(0, 4).map(job => job.id), [series.id, second.id, old.id, lastCancelled?.id]);
   assert.deepEqual(await scheduled(root), []);
+});
+
+test("a failed recurring series still shows its last admitted occurrence", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const host = await openHost(fauxConfig(await fixture(t)), time.options);
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const series = await schedule(root, "fault-after-slot", start + minute, "Check seedlings", daily);
+  await time.armed(series.dueAt);
+  time.to(series.dueAt);
+  const nextDueAt = series.dueAt + day;
+  await time.armed(nextDueAt);
+  await root.waitForIdle(ctx);
+  await faultAtDue(t, host, time, { id: series.id, dueAt: nextDueAt });
+  const failed = await status(host, root, series.id, "failed");
+  assert.equal(failed.dueAt, nextDueAt);
+  assert.deepEqual(failed.last, { dueAt: series.dueAt, status: "submitted", admittedAt: series.dueAt, unanswered: false });
+  assert.deepEqual((await scheduled(root)).map(entry => entry.data), [{ scheduleId: series.id, dueAt: series.dueAt }]);
 });
 
 test("recent outcomes include older jobs that have just been admitted", { timeout: 25_000 }, async t => {

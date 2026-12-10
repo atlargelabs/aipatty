@@ -124,7 +124,8 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               await rememberOutcomes(tx, doc, [{ id, at: now }]);
               return terminal();
             }
-            if ((await tx.doc(Source, input.key, null)).cancelledAt !== undefined) return terminal();
+            const source = await tx.doc(Source, input.key, null);
+            if (source.cancelledAt !== undefined) return terminal();
             if (doc.archived) {
               await rememberOutcomes(tx, doc, [{ id, at: now }]);
               return terminal();
@@ -167,6 +168,9 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               next.lastAdmitted = existing?.id ?? await admit();
               next.last = { dueAt, submissionId: next.lastAdmitted, ...(existing ? {} : { admittedAt: now }) };
             }
+            // A fault discards the task checkpoint, but the last processed slot still belongs in history.
+            source.nextDueAt = nextDueAt;
+            source.last = next.last;
             return sleep(nextDueAt, next);
           }, context);
           return submitted;
@@ -465,7 +469,7 @@ async function markCancelled(tx: Tx, job: Job, now: number, authorizePending?: (
   const source = await tx.doc(Source, job.input.key, null);
   source.cancelledAt = now;
   if (job.input.recurrence) {
-    // A terminal Durable task drops its checkpoint. Keep the last display state when cancelling a series.
+    // Preserve the display state even for series created before it was saved at each slot.
     source.nextDueAt = current.dueAt;
     const last = job.state.checkpoint?.last;
     if (last) source.last = last;
