@@ -380,7 +380,7 @@ test("proposal and confirmation each replay after a committed tool interruption;
   const savedReview = pauseAfterCommit<ReviewReceipt>(t, branch, reviewPayload);
   let requested!: SubmissionId, review!: ReviewReceipt;
   try {
-    requested = (await first.submit(branch, { type: "input", content: "Review the inventory in 10 minutes" })).id;
+    requested = (await first.submit(branch, { type: "input", content: "Review the inventory in 10 minutes" }, ctx, undefined, true)).id;
     review = await savedReview.published;
     assert.equal(review.branchId, branchId);
     assert.equal(review.content, content);
@@ -440,18 +440,49 @@ test("proposal and confirmation each replay after a committed tool interruption;
   assert.deepEqual((await scheduled(target)).map(entry => entry.data), [{ scheduleId: job.id, dueAt: job.dueAt }]);
 });
 
-test("a proposed one-shot cannot arm in the same turn or from a queued affirmation sent before the proposal", { timeout: 25_000 }, async t => {
+test("a committed chat cancellation replays after the approval window closes", { timeout: 25_000 }, async t => {
   const time = clock();
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
+  const config = fauxConfig(await fixture(t));
+  const options = { ...time.options, models };
+  const first = await openHost(config, options);
+  const firstApi = await startApi(first, health, 0);
+  const branch = (await first.conversation("root"))!;
+  const series = await schedule(branch, "cancellation-replay", start + 30 * minute, "Inspect plants", daily);
+  const paused = pauseAfterCommit<Schedule>(t, branch, jobPayload);
+  let cancellationId!: SubmissionId;
+  try {
+    faux.setResponses([tool("cancel_schedule", { id: series.id }), fauxAssistantMessage("The series was cancelled.")]);
+    const sent = await send(`http://127.0.0.1:${firstApi.port}/api/conversations/`, first, branch, `Cancel schedule #${series.id}.`);
+    cancellationId = sent.id;
+    const beforeCut = await Promise.race([paused.published, sent.wait(ctx).then(() => assert.fail("Cancellation ended without committing"))]);
+    assert.equal(beforeCut.status, "cancelled");
+  } finally { await firstApi.close(); await first.close(); paused.restore(); }
+  time.to(start + 20 * minute);
+  const second = await openHost(config, options);
+  t.after(() => second.close());
+  const reopened = (await second.conversation("root"))!;
+  assert.equal((await (await second.harness.submission(cancellationId, ctx))!.wait(ctx)).status, "done");
+  const [result] = await toolsUsed(reopened);
+  assert.equal(result.isError, false, messageText(result));
+  const receipt = JSON.parse(messageText(result));
+  assert.equal(receipt.id, series.id);
+  assert.equal(receipt.status, "cancelled");
+  assert.deepEqual(await scheduled(reopened), []);
+});
+
+test("a one-shot needs a later approval; same-turn calls and newer queued or steered inputs cannot arm it", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
   let proposalId = "";
   const at = "2030-01-05T11:01:00-05:00";
   const propose = tool("schedule_prompt", { content: "Check the calendar", time: { kind: "absolute", at } });
   faux.setResponses([
-    async () => { entered.resolve(); await release.promise; return propose; },
+    propose,
     ({ messages }) => {
       const receipt = messages.at(-1)!;
       assert.equal(receipt.role, "toolResult");
@@ -459,31 +490,46 @@ test("a proposed one-shot cannot arm in the same turn or from a queued affirmati
       return tool("confirm_schedule", { proposalId });
     },
     fauxAssistantMessage("Yes, confirm. (Model text is not approval.)"),
-    () => tool("confirm_schedule", { proposalId }),
-    fauxAssistantMessage("Please reply again to the actual proposal."),
   ]);
   const host = await openHost(fauxConfig(await fixture(t)), { models, ...time.options });
   const api = await startApi(host, health, 0);
-  t.after(async () => { release.resolve(); await api.close(); await host.close(); });
+  t.after(async () => { await api.close(); await host.close(); });
   const branch = (await host.conversation("root"))!;
   const base = `http://127.0.0.1:${api.port}/api/conversations/`;
-  const request = await send(base, host, branch, "Prepare a check at 11:01 a.m. Eastern.");
-  await entered.promise;
-  const earlierYes = await send(base, host, branch, "Yes", { whenBusy: "followUp", requestId: "early-yes" });
-  assert.equal((await earlierYes.status(ctx)).status, "queued");
-  release.resolve();
-  await request.wait(ctx);
-  await earlierYes.wait(ctx);
-  const [review, sameTurn, before] = await toolsUsed(branch);
+  await (await send(base, host, branch, "Prepare a check at 11:01 a.m. Eastern.")).wait(ctx);
+  const [review, sameTurn] = await toolsUsed(branch);
   const stored = JSON.parse(messageText(review)) as ReviewReceipt;
   assert.equal(stored.firstRun, "2030-01-05 11:01:00 UTC-05:00");
   assert.equal(stored.dueAt, start + minute);
   assert.equal((JSON.parse(messageText(review)) as { expiresAt: string }).expiresAt, iso(stored.dueAt));
-  for (const error of [sameTurn, before]) {
-    assert.ok(error.isError);
-    assert.match(messageText(error), /explicit operator|separate, fresh/i);
-  }
+  assert.ok(sameTurn.isError);
+  assert.match(messageText(sameTurn), /explicit operator/i);
   assert.deepEqual((await host.listSchedules(branch)).jobs, []);
+
+  for (const whenBusy of ["followUp", "steer"] as const) {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const answer = fauxAssistantMessage("Would you like to discuss the weather instead?");
+    faux.setResponses([async () => { entered.resolve(); await release.promise; return propose; }, answer, answer]);
+    const requesting = await send(base, host, branch, "Prepare a new check at 11:01 a.m. Eastern.");
+    let newer;
+    try {
+      await entered.promise;
+      newer = await send(base, host, branch, whenBusy === "steer" ? "Never mind; let's discuss the weather." : "Yes", { whenBusy });
+      assert.equal((await newer.status(ctx)).status, "queued");
+    } finally { release.resolve(); }
+    await requesting.wait(ctx);
+    await newer.wait(ctx);
+    if (whenBusy === "steer") assert.equal((await newer.status(ctx)).answer, (await requesting.status(ctx)).answer);
+    await branch.waitForIdle(ctx);
+    const superseded = (await toolsUsed(branch)).at(-1)!;
+    assert.ok(superseded.isError);
+    assert.match(messageText(superseded), /latest operator request/);
+    faux.setResponses([tool("confirm_schedule", { proposalId: stored.id }), fauxAssistantMessage("No schedule was saved.")]);
+    await (await send(base, host, branch, "Yes.")).wait(ctx);
+    assert.match(messageText((await toolsUsed(branch)).at(-1)!), /separate, fresh/);
+    assert.deepEqual((await host.listSchedules(branch)).jobs, []);
+  }
 
   // Prepare again so the elapsed case has an uninterrupted review to which the operator actually replies.
   faux.setResponses([propose, fauxAssistantMessage("Confirm this new check at 11:01 Eastern.")]);
@@ -595,10 +641,10 @@ test("an agent's first message in a fork does not authorize the schedule tool", 
   const side = (await host.conversation(String(fork.id)))!;
   const results = () => entries(side).then(items => items.flatMap(entry => entry.model ?? []).filter(message => message.role === "toolResult"));
   const [refusal] = await until(results, items => items.length > 0);
-  assert.match(messageText(refusal), /requires a fresh operator request/);
+  assert.match(messageText(refusal), /latest operator request.*model-authored/);
   assert.ok((await entries(side)).some(entry => entry.kind === agentForkEntryKind && entry.model?.some(message => messageText(message) === seed)));
   assert.deepEqual((await host.listSchedules(side)).jobs, []);
-  const authorized = await host.submit(side, { type: "input", content: ask });
+  const authorized = await host.submit(side, { type: "input", content: ask }, ctx, undefined, true);
   assert.equal((await authorized.wait(ctx)).status, "done");
   assert.deepEqual((await host.listSchedules(side)).jobs, []);
   const proposal = (await toolsUsed(side)).at(-1)!;
@@ -929,4 +975,17 @@ test("recent outcomes include older jobs that have just been admitted", { timeou
   assert.equal(history.length, 20);
   assert.equal(history[0].id, old.id);
   assert.equal(history[0].late, true);
+  await root.waitForIdle(ctx);
+
+  // An active series already has its own live row. Advancing many shouldn't evict the recent admission.
+  const slot = start + day + minute;
+  for (let i = 0; i < 20; i++) await schedule(root, `series-${i}`, slot, "Review plants", daily);
+  const resume = await host.reserveUpgrade();
+  try {
+    await time.armed(slot);
+    time.to(slot);
+    const all = await until(() => host.listSchedules(root).then(result => result.jobs),
+      jobs => jobs.filter(job => job.last?.status === "skipped_unavailable").length === 20);
+    assert.equal(all.filter(job => job.status !== "pending")[0].id, old.id);
+  } finally { resume(); }
 });

@@ -6,7 +6,9 @@ export const thinkingLevels: readonly ModelThinkingLevel[] = ["off", "minimal", 
 /** aipatty's own per-branch state. A fork's `init` writes its title and copies its parent's app list. */
 export const BranchDoc = defineDoc<{
   title: string; apps: string[]; archived?: boolean; recentSchedules?: TaskId[];
-  scheduleReview?: { id: string; from: SubmissionId; interrupted?: boolean };
+  // Admission order, not transcript entry order: queued input may be placed much later.
+  lastInput?: { id: SubmissionId; operator: boolean };
+  scheduleReview?: { id: string; from: SubmissionId };
 }>({
   kind: "aipatty.branch",
   version: 1,

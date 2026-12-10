@@ -25,7 +25,7 @@ import { openPages, type Pages } from "./pages/index.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, usageCost, type AppCommand } from "./protocol.ts";
-import { admitScheduleOperatorInput, cancelBranchSchedules, cancelSchedule, cancelledSeries, confirmSchedule, listSchedules,
+import { admitBranchInput, cancelBranchSchedules, cancelSchedule, cancelledSeries, confirmSchedule, listSchedules,
   proposeSchedule, scheduleChatList, scheduleTaskKind, scheduling, type ScheduleDispatch, type ScheduleTools,
 } from "./schedules.ts";
 import { treeExtension } from "./tools.ts";
@@ -700,14 +700,13 @@ async function openOwnedHost(config: Config, {
         return { matches, before: null };
       },
       totalCost,
-      submit(target, draft, context, files, operator) {
+      submit(target, draft, context, files, operator = false) {
         return onBranch(target, () => exclusive(async () => {
           if (upgrading) throw new HttpError(409, "An upgrade is in progress; send again when it has finished");
           await assertAvailable(target);
-          const submission = files?.length
-            ? (await harness.submission(await uploads.admit(target, draft, files, ctx), ctx))!
-            : operator ? (await harness.submission(await admitScheduleOperatorInput(target, draft, now()), ctx))!
-              : await target.submit(draft, ctx);
+          const id = files?.length ? await uploads.admit(target, draft, files, ctx, operator)
+            : await admitBranchInput(target, draft, operator, now());
+          const submission = (await harness.submission(id, ctx))!;
           if (files?.length) uploads.kick();
           logFailure(submission);
           return submission;

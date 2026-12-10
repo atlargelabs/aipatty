@@ -92,8 +92,8 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               await rememberOutcome(tx, conversationId, id);
               return terminal();
             }
-            if ((await tx.doc(Source, input.key, null)).cancelledAt !== undefined
-              || (await tx.doc(BranchDoc, conversationId)).archived) return terminal();
+            const doc = await tx.doc(BranchDoc, conversationId);
+            if ((await tx.doc(Source, input.key, null)).cancelledAt !== undefined || doc.archived) return terminal();
             const sleep = (until: number, saved = checkpoint) => {
               // Recurring tasks use timer-only sleeps so expired signal memos don't accumulate on a live series.
               // Cancellation for those jobs first commits its decision, then marks the task for abort to clean it up.
@@ -110,6 +110,7 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               // Durable admission, the cursor and the receipt all publish in the same SQLite transaction.
               submitted = await branch.submit(tx, { type: "input", content: input.content, requestId: key, whenBusy: "followUp",
                 entry: { kind: scheduledEntryKind, data: { scheduleId: id, dueAt } } });
+              doc.lastInput = { id: submitted, operator: false };
               return submitted;
             }
             if (!rule) {
@@ -132,7 +133,6 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               next.lastAdmitted = existing?.id ?? await admit();
               next.last = { dueAt, submissionId: next.lastAdmitted, ...(existing ? {} : { admittedAt: now }) };
             }
-            await rememberOutcome(tx, conversationId, id);
             return sleep(nextDueAt, next);
           }, context);
           return submitted;
@@ -255,29 +255,29 @@ function cancellation(text: string) {
   return Number.isSafeInteger(id) ? id : undefined;
 }
 
-/** Only the operator ingress can attach these decisions. A deduplicated send must never relabel old input. */
-export function admitScheduleOperatorInput(branch: Conversation, draft: InputSubmissionDraft, now: number) {
+/** Only operator ingress can attach decisions. Stamp against committed admission order, not chat placement. */
+export function admitBranchInput(branch: Conversation, draft: InputSubmissionDraft, operator: boolean, now: number) {
   return branch.commit(async tx => {
     const duplicate = draft.requestId ? await tx.submissionByRequest(branch.id, draft.requestId) : undefined;
     if (duplicate?.type === "input") return duplicate.id;
     const doc = await tx.doc(BranchDoc, branch.id);
-    const text = typeof draft.content === "string" ? draft.content.trim() : "";
+    const text = operator && typeof draft.content === "string" ? draft.content.trim() : "";
     const cancelId = cancellation(text);
     const yes = affirmative(text);
     const review = doc.scheduleReview;
-    if (!yes && review) review.interrupted = true;
     let proposalId: string | undefined;
-    if (yes && review && !review.interrupted) {
+    if (yes && review && doc.lastInput?.id === review.from) {
+      // A queued steer or follow-up can be admitted before the tool prepares its proposal, but enter chat
+      // later and even share the source's final answer. Only a reply to the last admitted input can qualify.
       const from = await tx.submission(review.from);
-      // Bind a bare yes to the just-finished review, not to an older question in the same branch. Compare
-      // before admitting: neither a queued early yes nor a yes to a later scheduled turn qualifies.
-      if (from?.type === "input" && from.status === "done" && from.answer === await tx.latestEntryId(branch.id)
-        && !(await tx.doc(LiveDoc, branch.id)).run) proposalId = review.id;
+      if (from?.status === "done" && !(await tx.doc(LiveDoc, branch.id)).run) proposalId = review.id;
     }
     const data: Record<string, string | number> | undefined = yes
       ? { acceptedAt: now, ...(proposalId ? { proposalId } : {}) }
       : cancelId !== undefined ? { acceptedAt: now, cancelId } : undefined;
-    return branch.submit(tx, data ? { ...draft, entry: { kind: operatorEntry, data } } : draft);
+    const id = await branch.submit(tx, data ? { ...draft, entry: { kind: operatorEntry, data } } : draft);
+    doc.lastInput = { id, operator };
+    return id;
   }, ctx);
 }
 
@@ -319,8 +319,8 @@ export function proposeSchedule(branch: Conversation, call: ScheduleCall, args: 
     }
     if (doc.archived) throw new HttpError(409, "Cannot schedule a prompt in an archived branch");
     const { submission, entry } = await currentInput(tx, call);
-    if (entry.kind !== "pi.user" && entry.kind !== attachmentEntryKind) {
-      throw new HttpError(409, "Preparing a schedule requires a fresh operator request, not a model-authored or approval message");
+    if (!doc.lastInput?.operator || doc.lastInput.id !== submission.id || (entry.kind !== "pi.user" && entry.kind !== attachmentEntryKind)) {
+      throw new HttpError(409, "Preparing a schedule requires the latest operator request, not an earlier, model-authored or approval message");
     }
     if (doc.scheduleReview?.from === submission.id) {
       throw new HttpError(409, "A proposal was already prepared from this message. Show that proposal; ask for a new request to change it.");
@@ -361,7 +361,7 @@ export function confirmSchedule(task: ScheduleTask, branch: Conversation, call: 
     if (proposal.confirmed?.by === submission.id) {
       return view(tx, await tx.task(proposal.confirmed.id) as Job, now);
     }
-    if (proposal.confirmed || doc.scheduleReview?.id !== id || doc.scheduleReview.interrupted || now >= review.expiresAt) {
+    if (proposal.confirmed || doc.scheduleReview?.id !== id || doc.lastInput?.id !== submission.id || now >= review.expiresAt) {
       throw new HttpError(409, "This proposal was already used, superseded or has elapsed. Present a fresh proposal before saving.");
     }
     assertRecentDecision(acceptedAt, now);
@@ -398,9 +398,10 @@ export function listSchedules(branch: Conversation, now: number, context = ctx) 
   }, context);
 }
 
-async function markCancelled(tx: Tx, job: Job, now: number): Promise<Schedule> {
+async function markCancelled(tx: Tx, job: Job, now: number, authorizePending?: () => Promise<void>): Promise<Schedule> {
   const current = await view(tx, job, now);
   if (current.status !== "pending") return current;
+  await authorizePending?.();
   const source = await tx.doc(Source, job.input.key, null);
   source.cancelledAt = now;
   if (job.input.recurrence) {
@@ -420,14 +421,16 @@ function wakeCancelled(tx: Tx, job: Job) {
 
 export function cancelSchedule(branch: Conversation, id: number, now: number, call?: ScheduleCall, context = ctx) {
   return branch.commit(async tx => {
-    if (call) {
-      const { data, acceptedAt } = await operatorDecision(tx, call);
-      assertRecentDecision(acceptedAt, now);
-      if (data.cancelId !== id) throw new HttpError(409, `Ask the operator to send 'Cancel schedule #${id}' in a separate message`);
-    }
+    const decision = call && await operatorDecision(tx, call);
+    if (decision && decision.data.cancelId !== id) throw new HttpError(409, `Ask the operator to send 'Cancel schedule #${id}' in a separate message`);
     const job = await tx.task(id as TaskId) as Job | undefined;
     if (!job || job.kind !== scheduleTaskKind || job.conversationId !== branch.id) throw new HttpError(404, "Schedule not found in this branch");
-    const result = await markCancelled(tx, job, now);
+    const result = await markCancelled(tx, job, now, decision ? async () => {
+      assertRecentDecision(decision.acceptedAt, now);
+      if ((await tx.doc(BranchDoc, branch.id)).lastInput?.id !== decision.submission.id) {
+        throw new HttpError(409, "A newer input superseded this cancellation request. Ask for a fresh one.");
+      }
+    } : undefined);
     if (result.submissionId !== undefined) throw new HttpError(409, "This prompt was already admitted; normal queue and Abort rules apply");
     if (result.status !== "cancelled") throw new HttpError(409, "This schedule is no longer pending");
     await wakeCancelled(tx, job);

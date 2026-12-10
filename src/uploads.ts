@@ -197,7 +197,7 @@ export class Uploads {
     });
   }
 
-  admit(target: Conversation, draft: InputSubmissionDraft, ids: readonly string[], context: Context): Promise<SubmissionId> {
+  admit(target: Conversation, draft: InputSubmissionDraft, ids: readonly string[], context: Context, operator = false): Promise<SubmissionId> {
     return this.#serial(() => this.#harness.commit(async tx => {
       if (this.#closed) throw new HttpError(503, "Server is closing");
       if (!draft.requestId) throw new HttpError(400, "requestId is required for attachments");
@@ -206,8 +206,6 @@ export class Uploads {
       if (existing?.type === "input") return existing.id;
       const branch = await tx.doc(BranchDoc, target.id);
       if (branch.archived) throw new HttpError(409, "This branch is archived");
-      // Attachment input is never a text-only confirmation, and interrupts any outstanding review.
-      if (branch.scheduleReview) branch.scheduleReview.interrupted = true;
       const { files } = await tx.doc(UploadDoc);
       const selected: Attachment[] = [];
       await this.#stageDir();
@@ -224,6 +222,8 @@ export class Uploads {
         throw new HttpError(413, "Attachments exceed the 48 MiB per-message limit");
       }
       const submission = await target.submit(tx, { ...draft, entry: { kind: attachmentEntryKind, data: { files: selected } } });
+      // Attachments are never approvals, but still advance the branch's admission order.
+      branch.lastInput = { id: submission, operator };
       for (const { id } of selected) files[id].submission = submission;
       return submission;
     }, context));
