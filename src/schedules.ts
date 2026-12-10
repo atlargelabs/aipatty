@@ -7,7 +7,7 @@ import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { BranchDoc, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
-import { appCommand, isUpgradeCommand } from "./protocol.ts";
+import { appCommand, escapedControlText, isUpgradeCommand } from "./protocol.ts";
 import { displayInstant, displayPattern, nextOccurrence, resolveScheduleTime, scheduleTimeSchema, type ResolvedTime, type ScheduleTime } from "./schedule-time.ts";
 import { queued } from "./tools.ts";
 import { attachmentEntryKind, scheduledEntryKind, scheduledPromptBytes, type Schedule } from "./web/shared.ts";
@@ -308,10 +308,9 @@ function affirmative(text: string) {
 
 function reviewReply(review: Review) {
   const { content, branchId, recurrence, displayTime, firstRun } = review;
-  // Display ordinary multiline prose literally, but never put control bytes like CR or NUL in the review.
   // JSON notation distinguishes an actual control character from a literal backslash and escape spelling.
-  const escaped = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(content);
-  const shown = escaped ? JSON.stringify(content).replace(/[\x7f-\x9f]/g, ch => `\\u00${ch.charCodeAt(0).toString(16)}`) : content;
+  const escaped = escapedControlText(content);
+  const shown = escaped ?? content;
   const fence = "`".repeat(Math.max(2, ...(shown.match(/`+/g) ?? []).map(run => run.length)) + 1);
   return `I can queue this exact prompt in **branch #${branchId}**.\n\n**${displayTime}**`
     + (recurrence ? `\n\nFirst run: ${firstRun}` : "")

@@ -176,6 +176,13 @@ export function applyUpdate(
   return { ...state, ...rest, type: "state", entries: [...state.entries, ...appended] };
 }
 
+/** Show control characters unambiguously and without executing terminal escapes; leave normal multiline text alone. */
+export function escapedControlText(text: string): string | undefined {
+  if (/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(text)) {
+    return JSON.stringify(text).replace(/[\x7f-\x9f]/g, ch => `\\u00${ch.charCodeAt(0).toString(16)}`);
+  }
+}
+
 /** Extract visible text without printing reasoning, tool calls, or images. */
 export function messageText(message: Pick<Message, "content">): string {
   return contentText(message.content, "");
