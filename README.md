@@ -319,6 +319,25 @@ scheduling is [blocked by an unavailable model](#configure). Partial answers may
 Active [`pi` runs](#pi-runs) are stopped and reported as interrupted on restart, not replayed. Wait for the server
 process to exit before starting another one on the same data directory.
 
+## Scheduled prompts
+
+In a branch, write a text draft and choose **Send later**. Check the destination and enter the queue time in **UTC**;
+the dialog also shows the corresponding time and offset in your browser's zone. Saving keeps the exact text without
+asking the model to interpret it. Remove any attachments before scheduling; they are never sent or discarded by **Send later**.
+You can also explicitly ask the assistant in that branch to schedule a prompt: give a date, time and timezone. The
+`schedule_prompt` tool saves on the current branch only and reports the saved instant and schedule ID.
+
+Open **Upcoming** in the same branch for pending prompts and recent outcomes, even during a turn. It shows when a due
+prompt is overdue or was queued late. Cancel only while pending; archiving a branch cancels its pending jobs. Once queued,
+normal follow-up and **Abort** rules apply. A withdrawn queued prompt is shown as **Not posted**. Arrival means queue
+admission, not an answer: a busy turn is never interrupted. When a scheduled input appears in the transcript it is
+labelled **Scheduled prompt**. A fork can inherit an existing message, but not a future schedule.
+
+The server keeps schedules through restarts, without an open browser. It catches up when available but does not wake the host,
+notify you elsewhere, or promise exact delivery time. It uses the destination's current model, apps and normal permissions;
+if its model is unavailable it waits for recovery. Pending schedules do not keep the branch busy or prevent `/upgrade`.
+V1 is one-shot text only; there are no repeats, attachments, edits, operator commands or external delivery.
+
 ## Connected apps: Gym
 
 Use **New** to start a training branch and send `/connect gym` while idle. Tap **Log workout** above the transcript to log
@@ -435,8 +454,8 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   carries `branch` and `totalCost`
 - `POST /api/conversations/:id/fork` with `{ title, at? }`: a new branch from `:id`'s history through entry `at`
   (default its newest); inherits its current apps and returns the branch
-- `POST /api/conversations/:id/archive` (no body): hide a branch from listings; returns `200 { "ok": true }`
-  even if already archived, or `400` for the root. By-ID access is unchanged.
+- `POST /api/conversations/:id/archive` (no body): hide a branch from listings and cancel its pending schedules;
+  returns `200 { "ok": true }` even if already archived, or `400` for the root. By-ID access and already admitted work are unchanged.
 - `PUT /api/conversations/:id/title` with `{ title }` (1 to 100 characters)
 - `PUT /api/conversations/:id/model` with `{ modelId, provider? }`; 409 while the branch has active work
 - `PUT /api/conversations/:id/thinking` with `{ level }`
@@ -448,6 +467,15 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   acknowledges admission, not placement. Reuse the request ID only to retry the same send. The content `/upgrade` starts an [upgrade](#upgrade) instead: `202 { "upgrade": "started" }`, or 409 when the server
   is busy or not a managed install. `/connect`, `/connect <id>` and `/disconnect <id>` return `202 { notice }`
   without a model turn. App mutations are refused with 409 while the branch is busy.
+- `/api/conversations/:id/schedules` is private, same-origin and no-store. `POST` takes JSON
+  `{ content, dueAt, sourceId }`, with non-blank UTF-8 text up to 8 KiB (no attachments or operator commands),
+  an absolute future ISO time with `Z` or a numeric offset within 366 days, and a stable client-generated source ID
+  (1–128 letters, digits, `_` or `-`). `201` returns the saved job; repeat the same source ID and payload to retry.
+  Reusing it with a different payload returns `409`. Up to 20 live jobs per branch, 100 total.
+  `GET` returns `{ jobs }` with pending prompts and up to 20 recent outcomes. Each job has numeric `id`, `branchId`,
+  `content`, `dueAt` (epoch milliseconds), `status`, `late`, and, when known, `admittedAt`, `submissionId` and `entryId`.
+  `DELETE /api/conversations/:id/schedules/:jobId` cancels a pending job and returns its updated record. Already admitted
+  jobs return `409`; a job on another branch is not found. Scheduled dispatch request IDs are reserved, not usable with `/messages`.
 - `/api/conversations/:id/attachments` requires `X-Aipatty-Attachment: 1` and does not enable CORS.
   `POST` takes a raw `application/octet-stream` body and `X-Aipatty-Filename` (a percent-encoded UTF-8 label),
   returning `201 { id, name, size }`. `DELETE /attachments/:fileId` discards an unadmitted upload from this

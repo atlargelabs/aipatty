@@ -12,7 +12,8 @@ import { HttpError, jsonBody, pageHeaders, requireMethod, sendJson } from "./htt
 import { pageAssets, pageHtml, pageJs, pageModules } from "./page.ts";
 import { isPagesPath } from "./pages/index.ts";
 import { pagesLibraryApi } from "./pages/shared.ts";
-import { appCommand, appEntryKind, messageText, piRunApiPath, piRunId, piRunInspectionHeader, shutdownHeader, streamState, streamUpdate, upgradeCommand, type StreamFrame } from "./protocol.ts";
+import { appCommand, appEntryKind, isUpgradeCommand, messageText, piRunApiPath, piRunId, piRunInspectionHeader, shutdownHeader, streamState, streamUpdate, type StreamFrame } from "./protocol.ts";
+import { scheduleRequestPrefix } from "./schedules.ts";
 import { transcriptPage } from "./transcript.ts";
 import { attachmentEntry, uploadIds, uploadName } from "./uploads.ts";
 import { brandAssets, brandFontPaths, brandHeaders } from "./web/brand.ts";
@@ -74,6 +75,7 @@ function messageDraft({ content, requestId, whenBusy }: Record<string, unknown>,
   if (requestId !== undefined && (typeof requestId !== "string" || !requestId.trim() || requestId.length > 256)) {
     throw new HttpError(400, "requestId must be a non-empty string of at most 256 characters");
   }
+  if (requestId?.startsWith(scheduleRequestPrefix)) throw new HttpError(400, "That requestId is reserved for scheduled prompts");
   if (whenBusy !== undefined && whenBusy !== "followUp" && whenBusy !== "steer") {
     throw new HttpError(400, 'whenBusy must be "followUp" or "steer"');
   }
@@ -306,6 +308,24 @@ async function handleHttp(
     await handleAttachments(agent, req, res, attachments[1], attachments[2], attachments[3], attachments[4]);
     return;
   }
+  const schedules = /^\/api\/conversations\/(root|[1-9]\d*)\/schedules(?:\/([1-9]\d*))?$/.exec(pathname);
+  if (schedules) {
+    if (req.url !== pathname) throw new HttpError(404, "Not found");
+    const site = req.headers["sec-fetch-site"];
+    if (site === "cross-site" || site === "same-site") throw new HttpError(403, "Schedules are same-origin only");
+    const [, branch, job] = schedules;
+    if (job) requireMethod(req, res, "DELETE");
+    else requireMethod(req, res, "GET", "POST");
+    const target = await agent.conversation(branch);
+    if (!target) throw new HttpError(404, "Conversation not found");
+    if (job) sendJson(res, 200, await agent.cancelSchedule(target, positiveInt(job, "schedule ID")!));
+    else if (req.method === "GET") sendJson(res, 200, await agent.listSchedules(target));
+    else {
+      const body = await jsonBody(req);
+      sendJson(res, 201, await agent.createSchedule(String(target.id), "browser", body.sourceId, body));
+    }
+    return;
+  }
   const route = /^\/api\/conversations\/([^/]+)(?:\/(messages|abort|fork|archive|title|model|thinking|search))?$/.exec(pathname);
   if (!route) throw new HttpError(404, "Not found");
   const [, id, action] = route;
@@ -318,7 +338,7 @@ async function handleHttp(
   if (action === "messages") {
     const body = await jsonBody(req);
     const files = uploadIds(body.attachments);
-    const isUpgrade = typeof body.content === "string" && body.content.trim() === upgradeCommand;
+    const isUpgrade = isUpgradeCommand(body.content);
     const command = appCommand(body.content);
     if (files.length && (isUpgrade || command)) throw new HttpError(400, "Send this command without attachments");
     if (isUpgrade) {

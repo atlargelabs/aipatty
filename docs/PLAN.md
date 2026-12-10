@@ -202,7 +202,8 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   It is not an interactive terminal.
   Add a Gmail switch when Gmail ships. The
   transcript is drawn by [the card pipeline](WEB-CARDS.md), an ordered list of pure steps that later features add to.
-  A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math.
+  A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math;
+  scheduled user prompts are labelled and rendered as literal text.
   Markdown can link to external HTTP(S) URLs, canonical `/pages/<id>/` paths, and `/apps/<id>` entry points
   (with or without the trailing slash) without embedding them. Absolute internal URLs with those exact paths
   on the browser's current origin render as the same relative links.
@@ -219,6 +220,10 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   the same Durable transaction as admission. Files promote to the globally unique entry ID on placement;
   download and the agent's local path lookup check the message's branch ancestry.
   See [retention and limits](INSTALL.md#chat-attachments).
+- **Scheduled prompts:** **Send later**, **Upcoming** and an explicitly authorized, current-branch tool share the
+  same server operations. Background Durable tasks and source receipts stay in SQLite. Admission is a normal
+  follow-up with a stable request ID; cancelling or archiving only affects work not yet admitted. No inheritance
+  of jobs by forks, no OS scheduler, and no recurrence, edits, attachments or external notifications in v1.
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
   must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match,
@@ -246,7 +251,8 @@ release runs as it starts. The code is `src/upgrade-supervisor.ts` and `src/upgr
 4. **Health check.** Every server checks itself as it starts, locally and without a model call: the saved model is
    in the catalog, every branch can be read, and the release's pinned Pi CLI and extensions are installed. `/health`
    lists what it found. A new release under upgrade must find nothing wrong; then it posts the result in the
-   requesting branch and removes `pending.json`, which commits the upgrade. Otherwise it exits.
+   requesting branch and removes `pending.json`, which commits the upgrade. Scheduled prompts wait until that
+   commit. Otherwise the candidate exits.
 5. **Fallback.** If the new release exits or does not commit within a minute, the supervisor stops it, restores the
    database backup, points `current` back, and starts the old release, which posts the failure and its reason in
    the requesting branch. `pending.json` exists exactly while the database may hold changes of an unchecked

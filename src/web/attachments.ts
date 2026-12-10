@@ -1,5 +1,6 @@
 import {
-  attachmentHeader, attachmentId, attachmentLimits, attachmentNameHeader, attachmentTimeoutMs, isAttachment, type Attachment,
+  attachmentHeader, attachmentId, attachmentLimits, attachmentNameHeader, attachmentTimeoutMs, isAttachment, scheduledPromptBytes,
+  type Attachment, type Schedule,
 } from "./shared.ts";
 
 export function requestId(): string {
@@ -35,11 +36,13 @@ export async function downloadAttachment(branch: number, entry: number, file: At
 
 type Pending = { name: string; size: number; cancel: AbortController } | Attachment;
 type Send = { content: string; requestId: string; attachments?: string[] };
+export type ScheduleSend = { content: string; sourceId: string; dueAt: string };
 type Draft = {
   files: Pending[];
   text: string;
   retry?: Send;
-  /** Text written while leaving or sending an attachment draft must not move to another branch. */
+  scheduleRetry?: ScheduleSend;
+  /** Text written while sending, or kept with files, must not move to another branch. */
   keepText?: boolean;
   revision: number;
   sending?: boolean;
@@ -48,7 +51,7 @@ type Draft = {
   restoreFailed?: boolean;
 };
 
-type SavedDraft = Pick<Draft, "text" | "retry" | "keepText"> & { files: Attachment[] };
+type SavedDraft = Pick<Draft, "text" | "retry" | "scheduleRetry" | "keepText"> & { files: Attachment[] };
 
 function restore(id: number): SavedDraft | undefined {
   const raw = sessionStorage.getItem(key(id));
@@ -62,6 +65,9 @@ function restore(id: number): SavedDraft | undefined {
     || !Array.isArray(retry.attachments) || !retry.attachments.every(id => typeof id === "string" && attachmentId.test(id)))) {
     throw new Error("Invalid attachment retry");
   }
+  const schedule = saved.scheduleRetry;
+  if (schedule !== undefined && (!schedule || typeof schedule.content !== "string"
+    || typeof schedule.sourceId !== "string" || typeof schedule.dueAt !== "string")) throw new Error("Invalid schedule retry");
   return saved;
 }
 
@@ -69,16 +75,18 @@ function ready(files: Pending[]): Attachment[] {
   return files.filter(file => "id" in file);
 }
 
-/** Own the picker, its per-branch attachment drafts, and the snapshot sent by Play or Enter. */
-export function attachmentComposer({ input, picker, attach, send, chips, status, reflow, post }: {
+/** Own the picker, per-branch drafts, and the snapshot sent now or scheduled. */
+export function attachmentComposer({ input, picker, attach, send, later, chips, status, reflow, post, schedule }: {
   input: HTMLTextAreaElement;
   picker: HTMLInputElement;
   attach: HTMLButtonElement;
   send: HTMLButtonElement;
+  later: HTMLButtonElement;
   chips: HTMLElement;
   status: HTMLElement;
   reflow: (draw: () => void) => void;
   post: (branch: number, value: Send, signal?: AbortSignal) => Promise<unknown>;
+  schedule: (branch: number, value: ScheduleSend) => Promise<Schedule>;
 }) {
   const drafts = new Map<number, Draft>();
   let branch: number | null = null;
@@ -91,7 +99,7 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
     let restoreFailed = false;
     try { saved = restore(id); } catch { restoreFailed = true; }
     draft = {
-      files: saved?.files ?? [], text: saved?.text ?? "", retry: saved?.retry,
+      files: saved?.files ?? [], text: saved?.text ?? "", retry: saved?.retry, scheduleRetry: saved?.scheduleRetry,
       keepText: saved?.keepText === true, revision: 0, restoreFailed,
     };
     drafts.set(id, draft);
@@ -104,7 +112,9 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
     const hasDraft = !!(files.length || (draft.keepText && draft.text));
     let unsaved = false;
     try {
-      if (hasDraft) sessionStorage.setItem(key(id), JSON.stringify({ files, text: draft.text, retry: draft.retry, keepText: draft.keepText }));
+      if (hasDraft) sessionStorage.setItem(key(id), JSON.stringify({
+        files, text: draft.text, retry: draft.retry, scheduleRetry: draft.scheduleRetry, keepText: draft.keepText,
+      }));
       else if (!draft.restoreFailed) sessionStorage.removeItem(key(id));
     } catch { unsaved = hasDraft; }
     const restored = hasDraft && !unsaved && draft.restoreFailed;
@@ -117,7 +127,7 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
   function showStatus(draft?: Draft) {
     const notice = [draft?.error,
       draft?.unsaved && "This tab could not save the draft. Keep it open to avoid losing the draft or its retry ID.",
-      draft?.restoreFailed && "This tab could not restore its attachment draft. Check the transcript before sending files again.",
+      draft?.restoreFailed && "This tab could not restore its saved draft. Check the transcript or Upcoming before retrying.",
     ].filter(Boolean).join("\n");
     if (status.textContent !== notice) status.textContent = notice;
     status.hidden = !notice;
@@ -126,7 +136,7 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
   function render() {
     const draft = branch === null ? undefined : forBranch(branch);
     const files = draft?.files ?? [];
-    attach.disabled = !draft || !!draft.sending;
+    attach.disabled = later.disabled = !draft || !!draft.sending;
     send.disabled = !draft || !!draft.sending || files.some(file => "cancel" in file);
     reflow(() => {
       // Keep the actual Remove buttons across other files finishing, so a click or keyboard focus isn't lost.
@@ -289,6 +299,57 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
         render();
       }
       return { hadFiles, text };
+    },
+    scheduleDraft() {
+      if (branch === null) throw new Error("Select a destination branch first");
+      const id = branch;
+      const draft = forBranch(id);
+      const content = input.value;
+      const revision = draft.revision;
+      function check() {
+        if (branch !== id || drafts.get(id) !== draft || draft.revision !== revision || input.value !== content) {
+          throw new Error("The destination or draft changed. Reopen Send later to schedule it.");
+        }
+        if (draft.sending) throw new Error("Wait for the current send to finish");
+        if (draft.restoreFailed) throw new Error("This tab could not restore its saved draft. Open the branch in a new tab to schedule text without changing that draft.");
+        if (draft.files.length || pickedFor?.draft === draft) {
+          throw new Error("Send later is text only. Remove any draft attachments first; unsent files are not scheduled.");
+        }
+        if (!content.trim()) throw new Error("Write a text prompt to send later");
+        if (new TextEncoder().encode(content).length > scheduledPromptBytes) throw new Error("This draft is too long to schedule (8 KiB maximum)");
+      }
+      check();
+      return {
+        content,
+        retryAt: draft.scheduleRetry?.content === content ? draft.scheduleRetry.dueAt : undefined,
+        async submit(dueAt: string) {
+          check();
+          const retry = draft.scheduleRetry;
+          const value = retry?.content === content && retry.dueAt === dueAt
+            ? retry : { content, sourceId: requestId(), dueAt };
+          draft.sending = true;
+          draft.keepText = true; // Do not carry a sending or retryable draft across branches.
+          draft.text = content;
+          draft.scheduleRetry = value;
+          draft.error = undefined;
+          save(id, draft);
+          render();
+          try {
+            const saved = await schedule(id, value);
+            draft.scheduleRetry = undefined;
+            if (revision === draft.revision && draft.text === content) {
+              draft.text = "";
+              if (branch === id && drafts.get(id) === draft && input.value === content) input.value = "";
+            }
+            draft.keepText = !!draft.text;
+            return saved;
+          } finally {
+            draft.sending = false;
+            save(id, draft);
+            if (branch === id) render();
+          }
+        },
+      };
     },
     async submit() {
       const id = branch;

@@ -14,6 +14,10 @@ export const upgradeCommand = "/upgrade";
 export const connectCommand = "/connect";
 export const disconnectCommand = "/disconnect";
 
+export function isUpgradeCommand(content: unknown): boolean {
+  return typeof content === "string" && content.trim() === upgradeCommand;
+}
+
 export function appCommand(content: unknown) {
   if (typeof content !== "string") return;
   const [command, ...args] = content.trim().split(/\s+/);

@@ -10,7 +10,7 @@
  */
 import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { EntryRecord, LiveState, RunFailure, ToolSlot } from "@earendil-works/pi-durable";
-import { entryAttachments, operatorNotice } from "./shared.ts";
+import { entryAttachments, operatorNotice, scheduledFor } from "./shared.ts";
 
 /** What the pipeline reads: the selected branch's loaded entries, oldest first, and its live state. */
 export interface AgentData {
@@ -217,7 +217,7 @@ export function initial(data: AgentData, pane?: PaneRef): Derived {
         precards.push({ ...settled, kind: "toolResult", key, label, text: plainText(message.content), message, call });
         return;
       }
-      const label = heading(message.role);
+      const label = message.role === "user" && scheduledFor(entry) !== undefined ? "Scheduled prompt" : heading(message.role);
       if (message.role !== "assistant") {
         const text = plainText(message.content);
         if (text || (message.role === "user" && entryAttachments(entry).length)) {

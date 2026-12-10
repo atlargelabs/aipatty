@@ -3,7 +3,7 @@ import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   AgentDoc, configure, createRegistry, defineExtension, Harness, LiveDoc, ROOT_CONVERSATION_ID, UsageDoc,
   type Conversation, type ConversationId, type EntryId, type InputSubmissionDraft, type ModelRef, type Submission,
-  type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type Tx, type UsageState,
+  type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type SetTimer, type Tx, type UsageState,
 } from "@earendil-works/pi-durable";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
@@ -25,6 +25,9 @@ import { openPages, type Pages } from "./pages/index.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, usageCost, type AppCommand } from "./protocol.ts";
+import { cancelBranchSchedules, cancelSchedule, createSchedule, listSchedules, scheduleTaskKind, scheduling,
+  type ScheduleCreate, type ScheduleDispatch,
+} from "./schedules.ts";
 import { treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
 import { Uploads, uploadsExtension } from "./uploads.ts";
@@ -33,9 +36,13 @@ import { Uploads, uploadsExtension } from "./uploads.ts";
 const connectedApps: readonly ConnectedApp[] = [gymApp, accountsApp];
 
 interface HostOptions {
-  // Test fixtures and scripted Faux model. The server always uses the defaults.
+  // Test fixtures, scripted Faux model and clock.
   apps?: readonly ConnectedApp[];
   models?: Models;
+  now?: () => number;
+  setTimer?: SetTimer;
+  // An upgrade candidate must not post scheduled inputs before the upgrade is committed.
+  deferSchedules?: boolean;
 }
 
 /** Defaults for the root and new independent branches. `model set` and `thinking set` change saved values. */
@@ -79,6 +86,10 @@ export interface AgentHost {
   branch(conversation: Conversation): Promise<BranchInfo>;
   newBranch(title: unknown): Promise<BranchInfo>;
   archive(conversation: Conversation): Promise<void>;
+  createSchedule: ScheduleCreate;
+  listSchedules(conversation: Conversation): ReturnType<typeof listSchedules>;
+  cancelSchedule(conversation: Conversation, id: number): ReturnType<typeof cancelSchedule>;
+  enableSchedules(): void;
   /**
    * Start a branch from `from`'s history through entry `at`, with `from`'s current model and thinking level. Without
    * `at`, the history through its newest entry, or through the newest one below `before`. No such entry starts an
@@ -161,7 +172,9 @@ async function forkPoint(from: Conversation, at: number | undefined, before: num
   return point;
 }
 
-async function openOwnedHost(config: Config, { apps: modules = connectedApps, models: scriptedModels }: HostOptions): Promise<AgentHost> {
+async function openOwnedHost(config: Config, {
+  apps: modules = connectedApps, models: scriptedModels, now = Date.now, setTimer, deferSchedules = false,
+}: HostOptions): Promise<AgentHost> {
   const models = scriptedModels ?? await openModels(config);
   // Before any conversation resumes: stop and clean up runs the previous process left behind.
   const runs = await openPiRuns(config);
@@ -178,6 +191,9 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
   registry.install(uploadsExtension(() => uploads, (id, context) => harness.conversation(id, context)));
   // The tools need the host, which needs the open Harness: they reach it through this binding.
   let host: AgentHost | undefined;
+  let dispatch: ScheduleDispatch;
+  const schedules = scheduling((...args) => dispatch(...args), (...args) => host!.createSchedule(...args));
+  registry.install(schedules.extension);
   registry.install(treeExtension(() => {
     if (!host) throw new Error("aipatty is still starting");
     return host;
@@ -238,6 +254,8 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
   const harness = await Harness.open(storage, {
     models,
     registry,
+    now,
+    setTimer,
     env: () => new NodeExecutionEnv({ cwd: config.workDir }),
     settings: { extensions, afterFailedRun: "withdraw" },
     onReport: report => console.error("pi-durable:", report),
@@ -292,11 +310,16 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
     };
     const modelName = (model: ModelRef | null) => model ? `${model.provider}/${model.modelId}` : "(none)";
 
+    // Only our background scheduler is invisible to idle gates; other background work keeps its existing rules.
+    const inspectWork = async () => {
+      const { tasks, submissions } = await harness.inspect(ctx);
+      return { tasks: tasks.filter(({ record }) => record.kind !== scheduleTaskKind || !record.background), submissions };
+    };
     // Branches whose interrupted work waits for a model the catalog lacks. While any does, scheduling stays paused,
     // so that work is neither run nor failed; switching that branch's model withdraws it.
     const blocked = new Set<ConversationId>();
     {
-      const inspection = await harness.inspect(ctx);
+      const inspection = await inspectWork();
       // A suspended Durable request can reuse the already-prepared prompt and tool declarations at its cutoff.
       // End in-flight work whose app configuration changed rather than sending it with stale app tools.
       const interrupted = new Set<ConversationId>();
@@ -321,10 +344,10 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
     }
     uploads = new Uploads(config.dataDir, harness);
     await uploads.start();
-    if (!blocked.size) harness.resume();
     // Branches recovered while others were still blocked: their aborted work settles once scheduling resumes.
     const recovered: Conversation[] = [];
     let upgrading = false;
+    let schedulesReady = !deferSchedules;
 
     // The host line keeps busy checks/configuration, stale-model recovery and the all-idle upgrade gate atomic
     // with respect to admissions. Do not hold it while waiting for an ordinary branch abort to settle.
@@ -410,6 +433,14 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
     const totalCost = async () => usageCost(await harness.usage(ctx));
     const latestMessage = latestMessageReader();
 
+    dispatch = async (id, context, run) => {
+      const branch = await conversation(String(id));
+      if (!branch) throw new Error(`Scheduled prompt branch ${id} is unavailable`);
+      return onBranch(branch, () => exclusive(async () => {
+        const allowed = schedulesReady && !upgrading && !blocked.size && (await status(branch)).modelStatus === "available";
+        await run(branch, allowed);
+      }, context));
+    };
     host = {
       harness,
       runs,
@@ -427,7 +458,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
           if (upgrading) throw new HttpError(409, "An upgrade is in progress; send again when it has finished");
           const list = connect && args.length === 0;
           if (!list) {
-            const { tasks, submissions } = await harness.inspect(ctx);
+            const { tasks, submissions } = await inspectWork();
             if (tasks.some(t => t.record.conversationId === target.id) || submissions.some(s => s.conversationId === target.id)) {
               throw new HttpError(409, "Wait for this branch to finish, or abort it, before changing its apps.");
             }
@@ -474,7 +505,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       reserveUpgrade() {
         return exclusive(async () => {
           if (upgrading) throw new HttpError(409, "An upgrade is already in progress");
-          const { tasks, submissions } = await harness.inspect(ctx);
+          const { tasks, submissions } = await inspectWork();
           if (tasks.length || submissions.length || aborting.size || runs.hasActive()) {
             throw new HttpError(409, "Wait for every branch to finish, or abort it, before upgrading");
           }
@@ -487,7 +518,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
           if (!models.getModel(next.provider, next.modelId)) {
             throw new HttpError(400, `Unknown model ${next.provider}/${next.modelId}; list available models with 'aipatty models'`);
           }
-          const inspection = await harness.inspect(ctx);
+          const inspection = await inspectWork();
           const tasks = inspection.tasks.filter(t => t.record.conversationId === target.id);
           const pending = inspection.submissions.filter(s => s.conversationId === target.id);
           const recovering = blocked.has(target.id);
@@ -547,9 +578,23 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       },
       async archive(target) {
         if (target.id === ROOT_CONVERSATION_ID) throw new HttpError(400, "The root branch cannot be archived");
-        await target.commit(async tx => { (await tx.doc(BranchDoc, target.id)).archived = true; }, ctx);
+        await exclusive(() => target.commit(async tx => {
+          (await tx.doc(BranchDoc, target.id)).archived = true;
+          await cancelBranchSchedules(tx, target, now());
+        }, ctx));
         uploads.kick();
       },
+      createSchedule(id, source, key, body, context = ctx) {
+        return exclusive(async () => {
+          if (upgrading || !schedulesReady) throw new HttpError(409, "Try scheduling again after the upgrade has finished");
+          const target = await conversation(id);
+          if (!target) throw new HttpError(404, "Conversation not found");
+          return createSchedule(schedules.task, target, source, key, body, now(), context);
+        }, context);
+      },
+      enableSchedules() { schedulesReady = true; },
+      listSchedules: target => listSchedules(target, now()),
+      cancelSchedule: (target, id) => exclusive(() => cancelSchedule(target, id, now())),
       async fork(from, { title, at, before }, context = ctx) {
         context.abortSignal?.throwIfAborted();
         const name = validTitle(title);
@@ -630,6 +675,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       },
       conversation,
     };
+    if (!blocked.size) harness.resume();
     return host;
   } catch (error) {
     await harness.close(ctx);

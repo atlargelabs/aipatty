@@ -39,7 +39,7 @@ async function main(): Promise<void> {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   try {
-    const agent = await openHost(config);
+    const agent = await openHost(config, { deferSchedules: !!pending });
     const { harness } = agent;
     const closed = harness.closed.then(end => {
       if (end.kind === "failed") {
@@ -59,6 +59,7 @@ async function main(): Promise<void> {
       port = api.port;
       try {
         await settleUpgrade(agent, config, pending, health.commit);
+        agent.enableSchedules();
         console.log(`aipatty listening on ${LOOPBACK}:${api.port}`);
         await Promise.race([stopping.promise, closed]);
       } finally {

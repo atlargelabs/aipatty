@@ -270,6 +270,19 @@ acknowledges the request. Wait for the server process to exit before repointing 
 server. For older releases without the command, or if the API is unreachable, use Ctrl-C in the server terminal
 or send the server `SIGTERM`. These all use the same cleanup; see [CLI shutdown semantics](../README.md#cli).
 
+## Scheduled prompts
+
+There is no setup or separate process. Schedules use the existing `aipatty.sqlite` and are included in the normal
+conversation backup; no browser, cron, launchd or wake configuration is needed. When the host next runs, overdue
+prompts are queued as follow-ups. The **Upcoming** dialog shows overdue pending work and recent outcomes. If an
+overdue prompt is waiting for a missing model, restore it or select an available model and wait for the next retry
+(up to about 30 seconds after recovery while the service is running). Do not send the prompt manually if you still
+want its pending job to run. Cancel it first in **Upcoming**, then send it yourself if needed.
+
+An upgrade candidate does not dispatch schedules until the upgrade has committed. A manual downgrade that keeps
+the current database but runs a release without scheduling does not support dispatching jobs. Cancel pending jobs
+before such a downgrade if you do not want them to dispatch when you return to a release that supports scheduling.
+
 ## Gym pilot
 
 No new service, credentials or settings are needed. Once the running release includes Gym, open the usual chat

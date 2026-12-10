@@ -3,7 +3,7 @@
  * The page loads this file as it is, so it may import types only, or the other modules in this directory.
  */
 import type { PaneRef, Step } from "./cards.ts";
-import { piRunId } from "./shared.ts";
+import { piRunId, scheduledFor } from "./shared.ts";
 
 /** The Pi run a `pi` call's progress or result names, if it names one. */
 export function runIdOf(details: unknown): string | undefined {
@@ -47,7 +47,8 @@ export const piRunStep: Step = {
 const markdownStep: Step = {
   name: "markdown",
   card(precard) {
-    if (precard.kind === "prose" && (precard.message.role === "user" || precard.message.role === "assistant")) {
+    if (precard.kind === "prose" && (precard.message.role === "assistant"
+      || (precard.message.role === "user" && scheduledFor(precard.entry) === undefined))) {
       return { format: "markdown" };
     }
   },

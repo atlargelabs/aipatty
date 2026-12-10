@@ -9,6 +9,28 @@ import type { PiRunArtifact } from "../protocol.ts";
 export const upgradeEntryKind = "aipatty.upgrade";
 export const appEntryKind = "aipatty.app";
 export const attachmentEntryKind = "aipatty.attachments";
+export const scheduledEntryKind = "aipatty.scheduled-prompt";
+export const scheduledPromptBytes = 8 * 1024;
+export const scheduleHorizonMs = 366 * 24 * 60 * 60 * 1000;
+
+export type Schedule = {
+  id: number;
+  branchId: number;
+  content: string;
+  dueAt: number;
+  status: "pending" | "queued" | "submitted" | "not_posted" | "cancelled" | "failed";
+  late: boolean;
+  admittedAt?: number;
+  submissionId?: number;
+  entryId?: number;
+  unanswered?: boolean;
+};
+
+export function scheduledFor(entry: Pick<EntryRecord, "kind" | "data">): number | undefined {
+  const { kind, data } = entry;
+  if (kind === scheduledEntryKind && data && typeof data === "object" && !Array.isArray(data)
+    && typeof data.dueAt === "number" && Number.isFinite(data.dueAt)) return data.dueAt;
+}
 
 const MiB = 1024 * 1024;
 export const attachmentLimits = { fileBytes: 16 * MiB, messageBytes: 48 * MiB, messageFiles: 6 } as const;
