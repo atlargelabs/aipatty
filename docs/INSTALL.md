@@ -297,7 +297,9 @@ database and needs no such step.
 Once the running release includes Accounts, visit `/apps/accounts/` on aipatty's private host or send
 `/connect accounts` while the chosen branch is idle and follow its **Accounts** link. [The Accounts guide](ACCOUNTS-APP.md)
 describes how to preview a batch of local CSVs and searchable PDFs, confirm it in one action, and apply exact or regex
-matching rules to existing Unassigned transactions or future imports.
+matching rules to existing Unassigned transactions or future imports. The connected SQL tool uses the installed Node's
+SQLite runtime (Node 26 or newer) and needs no additional setup. Review chat-staged classification edits under
+**Accounts → Proposals**; pending edits do not survive a restart.
 There is no bank login, file watcher or arbitrary server file access.
 
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
@@ -318,8 +320,8 @@ keeps the current conversation database, `/disconnect accounts` from each connec
 omits Accounts. This does not delete the ledger.
 
 Keep aipatty behind its existing private access. On the Accounts page, only the optional PDF extraction step needs a model.
-See [Accounts-connected chat privacy](ACCOUNTS-APP.md#in-accounts-connected-chat) for ledger summaries and the separate
-statement attachment rules.
+See [Accounts-connected chat privacy](ACCOUNTS-APP.md#in-accounts-connected-chat) for scoped ledger queries, classification
+proposals and the separate statement attachment rules.
 
 ## Pages
 

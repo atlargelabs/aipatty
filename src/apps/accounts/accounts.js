@@ -1,7 +1,7 @@
 import { setupCharts } from "./charts.js";
 import { $, accountCurrencies, api, button, node, options, pairControls, request, setStatus, signedMoney } from "./view.js";
 
-const panels = ["dashboard", "ledger", "import", "rules"];
+const panels = ["dashboard", "ledger", "import", "rules", "proposals"];
 const provenance = { review: "Needs review", automatic: "Automatic", approved: "Operator-approved" };
 let setup, charts, panel;
 let ledgerOffset = 0, ledgerSequence = 0, ruleOffset = 0, rulesSequence = 0;
@@ -52,6 +52,7 @@ function openPanel() {
   if (panel === "dashboard") charts.refresh();
   if (panel === "ledger") void ledger();
   if (panel === "rules") void rules();
+  if (panel === "proposals") void loadProposal();
 }
 window.addEventListener("hashchange", openPanel);
 for (const link of document.querySelectorAll(".accounts-header nav a")) {
@@ -574,6 +575,63 @@ async function rules(offset = ruleOffset) {
     setStatus("rules-status", error.message, true);
   }
 }
+
+let proposalToken, proposalSequence = 0, decidingProposal = false;
+const proposalRows = $("proposal-rows"), proposalActions = $("proposal-actions"), refreshProposal = $("refresh-proposal");
+const approveProposal = $("approve-proposal"), rejectProposal = $("reject-proposal");
+
+function proposalCard(row) {
+  const card = node("article", undefined, "panel proposal-card");
+  card.append(node("h3", `Transaction #${row.id} · ${amount(row)}`), node("p", `${row.account} · ${row.datetime}`, "muted"));
+  const comparison = node("div", undefined, "proposal-comparison");
+  for (const [heading, fields] of [["Before", row.before], ["After approval", row.after]]) {
+    const column = node("div");
+    column.append(node("h4", heading), node("p", `Kind: ${setup.kinds[fields.kind]}`),
+      node("p", `Category: ${fields.category ?? "—"}`), node("p", `Subcategory: ${fields.subcategory ?? "—"}`),
+      node("p", `Merchant: ${fields.merchant ?? "—"}`, "bank-details"));
+    comparison.append(column);
+  }
+  card.append(comparison);
+  return card;
+}
+
+async function loadProposal(note = "", failed = false) {
+  if (decidingProposal) return;
+  const sequence = ++proposalSequence;
+  proposalToken = undefined;
+  proposalActions.hidden = true;
+  proposalRows.replaceChildren();
+  setStatus("proposal-status", note || "Checking for a proposal…", failed);
+  try {
+    const { proposal } = await api("proposals");
+    if (sequence !== proposalSequence) return;
+    if (proposal) {
+      proposalRows.replaceChildren(...proposal.rows.map(proposalCard));
+      proposalToken = proposal.token;
+      proposalActions.hidden = false;
+      const remaining = Math.max(1, Math.ceil(proposal.expiresInSeconds / 60));
+      setStatus("proposal-status", note || `Review every row before approving. Approximate time left: ${remaining} min.`, failed);
+    } else setStatus("proposal-status", note || "No pending classification proposal. Proposals expire and are lost on restart or reset.", failed);
+  } catch (error) {
+    if (sequence === proposalSequence) setStatus("proposal-status", error.message, true);
+  }
+}
+
+async function decideProposal(action) {
+  if (!proposalToken || decidingProposal) return;
+  decidingProposal = approveProposal.disabled = rejectProposal.disabled = refreshProposal.disabled = true;
+  setStatus("proposal-status", action === "approve" ? "Applying approved classifications…" : "Rejecting proposal…");
+  let note, failed = false;
+  try {
+    const { status } = await api("proposals", null, "POST", { token: proposalToken, action });
+    note = status === "approved" ? "Proposal approved. Classifications saved." : "Proposal rejected. Nothing was changed.";
+  } catch (error) { note = error.message; failed = true; }
+  finally { decidingProposal = approveProposal.disabled = rejectProposal.disabled = refreshProposal.disabled = false; }
+  await loadProposal(note, failed);
+}
+refreshProposal.addEventListener("click", () => void loadProposal());
+approveProposal.addEventListener("click", () => void decideProposal("approve"));
+rejectProposal.addEventListener("click", () => void decideProposal("reject"));
 
 const resetDialog = $("reset-dialog");
 $("reset-ledger").addEventListener("click", () => { setStatus("reset-status", ""); resetDialog.showModal(); });
