@@ -2510,6 +2510,10 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   const reviewed = await waitFor(browser, "exact schedule review", state => state.messages.some(text => text.includes("Nothing is saved yet. Reply confirm")));
   assert.ok(reviewed.messages.some(text => text.includes(`branch #${garden.id}`) && text.includes("Weekdays (Mon–Fri) at 09:00 (America/New_York)")
     && text.includes("First run: 2030-11-04 09:00:00 UTC-05:00") && text.includes("List three next steps for the <sample> beds.")));
+  assert.equal(await browser.evaluate(`(() => {
+    const code = document.querySelector('#entries pre > code.language-text');
+    return code?.childElementCount === 0 ? code.textContent : null;
+  })()`), content + "\n");
   assert.deepEqual((await host.listSchedules(branch)).jobs, []);
   await branch.waitForIdle(ctx);
   await screenshot("scheduled-prompt-chat.png");

@@ -8,7 +8,7 @@ import { BranchDoc } from "../src/branches.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { agentForkEntryKind, messageText } from "../src/protocol.ts";
 import { nextOccurrence, resolveScheduleTime, type ScheduleTime } from "../src/schedule-time.ts";
-import { cancelSchedule, createScheduleTask, scheduleRequestPrefix, scheduling } from "../src/schedules.ts";
+import { cancelBranchSchedules, createScheduleTask, scheduleRequestPrefix, scheduling } from "../src/schedules.ts";
 import { scheduledEntryKind, scheduledPromptBytes, type Schedule } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fixture, fauxConfig, until } from "./helpers.ts";
@@ -458,7 +458,46 @@ test("proposal and confirmation each replay after a committed tool interruption;
   assert.deepEqual((await scheduled(target)).map(entry => entry.data), [{ scheduleId: job.id, dueAt: job.dueAt }]);
 });
 
-test("confirmation replay of a cancelled series does not report a next run", { timeout: 25_000 }, async t => {
+test("a worst-case escaped prompt survives the model's full proposal, approval and cancellation", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models, ...time.options });
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const content = "\u0001".repeat(scheduledPromptBytes);
+  const run = async (request: string, response: ReturnType<typeof tool>) => {
+    faux.setResponses([response, showReview]);
+    const submission = await host.submit(root, { type: "input", content: request }, ctx, undefined, true);
+    const result = await submission.wait(ctx);
+    assert.equal(result.status, "done");
+    await root.waitForIdle(ctx);
+    const receipt = (await toolsUsed(root)).at(-1)!;
+    assert.equal(receipt.isError, false, messageText(receipt));
+    return { receipt: JSON.parse(messageText(receipt)), answer: (await entries(root)).find(entry => entry.id === result.answer)!.model![0] };
+  };
+  const proposed = await run("Schedule this synthetic control-character prompt daily", tool("schedule_prompt", {
+    content, time: { kind: "recurring", pattern: "daily", time: "11:10", zone: "America/New_York", startDate: "2030-01-05" },
+  }));
+  const canonical = `I can queue this exact prompt in **branch #${root.id}**.\n\n**Daily at 11:10 (America/New_York), starting 2030-01-05**`
+    + "\n\nFirst run: 2030-01-05 11:10:00 UTC-05:00 (America/New_York)"
+    + `\n\n\`\`\`text\n${content}\n\`\`\`\n\n`
+    + "This is the time the prompt queues, not a reply deadline. Nothing is saved yet. Reply **confirm** or **yes** to save it.";
+  assert.equal(proposed.receipt.confirmationReply, canonical);
+  assert.equal(proposed.receipt.content, undefined, "do not serialize a second copy of the prompt");
+  assert.equal(messageText(proposed.answer), canonical, "the model receives and returns the entire review verbatim");
+  assert.deepEqual((await host.listSchedules(root)).jobs, []);
+
+  const { receipt: saved } = await run("Yes.", tool("confirm_schedule", { proposalId: proposed.receipt.id }));
+  assert.equal(saved.status, "pending");
+  assert.equal(saved.content, content);
+  const { receipt: cancelled } = await run(`Cancel schedule #${saved.id}`, tool("cancel_schedule", { id: saved.id }));
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.content, content);
+});
+
+test("confirmation replays after archive and returns the cancelled series without a next run", { timeout: 25_000 }, async t => {
   const time = clock();
   const faux = fauxProvider();
   const models = createModels();
@@ -467,25 +506,30 @@ test("confirmation replay of a cancelled series does not report a next run", { t
   const options = { ...time.options, models };
   faux.setResponses([tool("schedule_prompt", { content: "Check seedlings", time: { kind: "recurring", ...daily } }), showReview]);
   const first = await openHost(config, options);
-  const root = (await first.conversation("root"))!;
-  const paused = pauseAfterCommit<Schedule>(t, root, jobPayload);
+  const branchId = (await first.newBranch("Daily check")).id;
+  const branch = (await first.conversation(String(branchId)))!;
+  const paused = pauseAfterCommit<Schedule>(t, branch, jobPayload);
   let approval!: SubmissionId, saved!: Schedule;
   try {
-    const requested = await first.submit(root, { type: "input", content: "Schedule a daily check at 16:01 UTC" }, ctx, undefined, true);
+    const requested = await first.submit(branch, { type: "input", content: "Schedule a daily check at 16:01 UTC" }, ctx, undefined, true);
     await requested.wait(ctx);
-    await root.waitForIdle(ctx);
-    const { id: proposalId } = JSON.parse(messageText((await toolsUsed(root)).at(-1)!));
+    await branch.waitForIdle(ctx);
+    const { id: proposalId } = JSON.parse(messageText((await toolsUsed(branch)).at(-1)!));
     faux.setResponses([tool("confirm_schedule", { proposalId }), fauxAssistantMessage("Finished saving the schedule.")]);
-    const approved = await first.submit(root, { type: "input", content: "Yes." }, ctx, undefined, true);
+    const approved = await first.submit(branch, { type: "input", content: "Yes." }, ctx, undefined, true);
     approval = approved.id;
     saved = await Promise.race([paused.published, approved.wait(ctx).then(() => assert.fail("Confirmation did not commit"))]);
-    // The paused wrapper still holds the host line. Commit the cancellation directly into this fixture.
-    assert.equal((await cancelSchedule(root, saved.id, start)).status, "cancelled");
+    // The paused wrapper still holds the host line. Commit the same archive decision directly before restart.
+    await branch.commit(async tx => {
+      (await tx.doc(BranchDoc, branch.id)).archived = true;
+      await cancelBranchSchedules(tx, branch, start);
+    }, ctx);
+    assert.equal((await first.listSchedules(branch)).jobs[0]?.status, "cancelled");
   } finally { await first.close(); paused.restore(); }
   const second = await openHost(config, options);
   t.after(() => second.close());
-  await (await second.harness.submission(approval, ctx))!.wait(ctx);
-  const reopened = (await second.conversation("root"))!;
+  assert.equal((await (await second.harness.submission(approval, ctx))!.wait(ctx)).status, "done");
+  const reopened = (await second.conversation(String(branchId)))!;
   const result = (await toolsUsed(reopened)).at(-1)!;
   assert.equal(result.isError, false, messageText(result));
   const receipt = JSON.parse(messageText(result));
@@ -493,6 +537,32 @@ test("confirmation replay of a cancelled series does not report a next run", { t
   assert.equal(receipt.id, saved.id);
   assert.equal(receipt.dueAt, saved.dueAt);
   assert.equal(receipt.nextRun, undefined);
+  assert.deepEqual((await second.listSchedules(reopened)).jobs, [receipt]);
+});
+
+test("an archived branch rejects new schedule proposals and even matching first-time approvals", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models, ...time.options });
+  t.after(() => host.close());
+  const branch = (await host.conversation(String((await host.newBranch("Archive before approval")).id)))!;
+  const propose = tool("schedule_prompt", { content: "Check seedlings", time: { kind: "recurring", ...daily } });
+  const run = async (request: string, response: ReturnType<typeof tool>) => {
+    faux.setResponses([response, showReview]);
+    const submission = await host.submit(branch, { type: "input", content: request }, ctx, undefined, true);
+    assert.equal((await submission.wait(ctx)).status, "done");
+    await branch.waitForIdle(ctx);
+    return (await toolsUsed(branch)).at(-1)!;
+  };
+  const { id: proposalId } = JSON.parse(messageText(await run("Schedule a daily check", propose)));
+  await host.archive(branch);
+  for (const result of [await run("Yes.", tool("confirm_schedule", { proposalId })), await run("Prepare a new check", propose)]) {
+    assert.ok(result.isError);
+    assert.match(messageText(result), /archived branch/);
+  }
+  assert.deepEqual((await host.listSchedules(branch)).jobs, []);
 });
 
 test("a committed chat cancellation replays after the approval window closes", { timeout: 25_000 }, async t => {
@@ -553,10 +623,10 @@ test("a one-shot needs a later approval; same-turn calls and newer queued or ste
   const base = `http://127.0.0.1:${api.port}/api/conversations/`;
   await (await send(base, host, branch, "Prepare a check at 11:01 a.m. Eastern.")).wait(ctx);
   const [review, sameTurn] = await toolsUsed(branch);
-  const stored = JSON.parse(messageText(review)) as ReviewReceipt;
-  assert.equal(stored.firstRun, "2030-01-05 11:01:00 UTC-05:00");
+  const stored = JSON.parse(messageText(review));
+  assert.match(stored.confirmationReply, /\*\*2030-01-05 11:01:00 UTC-05:00\*\*/);
   assert.equal(stored.dueAt, start + minute);
-  assert.equal((JSON.parse(messageText(review)) as { expiresAt: string }).expiresAt, iso(stored.dueAt));
+  assert.equal(stored.expiresAt, iso(stored.dueAt));
   assert.ok(sameTurn.isError);
   assert.match(messageText(sameTurn), /explicit operator/i);
   await branch.waitForIdle(ctx);
@@ -709,7 +779,7 @@ test("an agent's first message in a fork does not authorize the schedule tool", 
   assert.deepEqual((await host.listSchedules(side)).jobs, []);
   const proposal = (await toolsUsed(side)).at(-1)!;
   assert.equal(proposal.isError, false, messageText(proposal));
-  assert.equal(JSON.parse(messageText(proposal)).content, "Check in");
+  assert.ok(JSON.parse(messageText(proposal)).confirmationReply.includes("\n```text\nCheck in\n```\n"));
 });
 
 test("chat lists only its branch and cannot confirm or cancel from echoed, scheduled, or model-seeded text", { timeout: 25_000 }, async t => {

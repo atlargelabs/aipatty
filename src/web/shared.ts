@@ -42,6 +42,11 @@ export function scheduledFor(entry: Pick<EntryRecord, "kind" | "data">): number 
     && typeof data.dueAt === "number" && Number.isFinite(data.dueAt)) return data.dueAt;
 }
 
+/** Display provenance without replacing the stored message's user role. */
+export function scheduledPromptLabel(entry: Pick<EntryRecord, "kind" | "data">, role: string): string | undefined {
+  if (role === "user" && scheduledFor(entry) !== undefined) return "Scheduled prompt";
+}
+
 const MiB = 1024 * 1024;
 export const attachmentLimits = { fileBytes: 16 * MiB, messageBytes: 48 * MiB, messageFiles: 6 } as const;
 export const attachmentId = /^[a-f0-9]{32}$/;

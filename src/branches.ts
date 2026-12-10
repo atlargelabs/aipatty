@@ -54,5 +54,6 @@ export interface BranchInfo {
 export interface SearchMatch {
   entryId: number;
   role: string;
+  label?: string;
   excerpt: string;
 }
