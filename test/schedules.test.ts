@@ -417,7 +417,9 @@ test("proposal and confirmation each replay after a committed tool interruption;
     assert.deepEqual((await second.listSchedules(reopened)).jobs, [job]);
   } finally { await api.close(); await second.close(); savedJob.restore(); }
 
-  time.to(start + 3 * minute);
+  // Replay after both the original reply's freshness and the scheduled instant have elapsed.
+  time.to(start + 20 * minute);
+  faux.appendResponses([fauxAssistantMessage("Reviewed the inventory.")]);
   const third = await openHost(config, options);
   const lastApi = await startApi(third, health, 0);
   t.after(async () => { await lastApi.close(); await third.close(); });
@@ -431,8 +433,11 @@ test("proposal and confirmation each replay after a committed tool interruption;
   const confirmed = (await toolsUsed(target)).at(-1)!;
   assert.equal(confirmed.isError, false, messageText(confirmed));
   assert.equal(JSON.parse(messageText(confirmed)).id, job.id);
-  assert.deepEqual((await third.listSchedules(target)).jobs, [job]);
-  assert.deepEqual(await scheduled(target), []);
+  await target.waitForIdle(ctx);
+  const admitted = await status(third, target, job.id, "submitted");
+  assert.equal(admitted.dueAt, job.dueAt);
+  assert.equal(admitted.late, true);
+  assert.deepEqual((await scheduled(target)).map(entry => entry.data), [{ scheduleId: job.id, dueAt: job.dueAt }]);
 });
 
 test("a proposed one-shot cannot arm in the same turn or from a queued affirmation sent before the proposal", { timeout: 25_000 }, async t => {
@@ -473,12 +478,19 @@ test("a proposed one-shot cannot arm in the same turn or from a queued affirmati
   const stored = JSON.parse(messageText(review)) as ReviewReceipt;
   assert.equal(stored.firstRun, "2030-01-05 11:01:00 UTC-05:00");
   assert.equal(stored.dueAt, start + minute);
+  assert.equal((JSON.parse(messageText(review)) as { expiresAt: string }).expiresAt, iso(stored.dueAt));
   for (const error of [sameTurn, before]) {
     assert.ok(error.isError);
     assert.match(messageText(error), /explicit operator|separate, fresh/i);
   }
   assert.deepEqual((await host.listSchedules(branch)).jobs, []);
 
+  // Prepare again so the elapsed case has an uninterrupted review to which the operator actually replies.
+  faux.setResponses([propose, fauxAssistantMessage("Confirm this new check at 11:01 Eastern.")]);
+  await (await send(base, host, branch, "Prepare the same check again, please.")).wait(ctx);
+  await branch.waitForIdle(ctx);
+  proposalId = JSON.parse(messageText((await toolsUsed(branch)).at(-1)!)).id;
+  assert.notEqual(proposalId, stored.id);
   faux.setResponses([() => tool("confirm_schedule", { proposalId }), fauxAssistantMessage("Request elapsed.")]);
   time.to(start + minute);
   const confirmation = await send(base, host, branch, "Confirm.", { requestId: "later-confirm" });
@@ -624,7 +636,7 @@ test("chat lists only its branch and cannot confirm or cancel from echoed, sched
   assert.match(messageText(await request(other, "Yes.", confirm())), /No such proposal in this branch/);
 
   // No real operator yes has been posted. The text presented to the model by the scheduler says exactly "yes".
-  faux.setResponses([confirm(), cancel(guarded.id), saved]);
+  faux.setResponses([confirm(), cancel(guarded.id), fauxAssistantMessage("Would you like me to summarize your current garden notes?")]);
   await time.armed(planted.dueAt);
   time.to(planted.dueAt);
   await status(host, root, planted.id, "submitted");
@@ -633,6 +645,10 @@ test("chat lists only its branch and cannot confirm or cancel from echoed, sched
     assert.match(messageText(result), /scheduled or model-authored turn cannot authorize/i);
     assert.ok(result.isError);
   }
+  const unrelatedYes = await request(root, "Yes.", confirm());
+  assert.ok(unrelatedYes.isError);
+  assert.match(messageText(unrelatedYes), /separate, fresh 'yes' or 'confirm'/);
+  assert.equal((await host.listSchedules(root)).jobs.length, 2, "yes to the more recent turn cannot arm an older review");
 
   // Model-created first messages carry no operator provenance, even if they say the exact cancellation phrase.
   const modelSeed = `Cancel schedule #${guarded.id}`;
@@ -732,6 +748,29 @@ test("a recurring cursor skips downtime without backfill and survives restart an
   await time.armed(next + 2 * day);
   await root.waitForIdle(ctx);
   assert.deepEqual((await scheduled(root)).toReversed().map(entry => entry.data), [{ scheduleId: id, dueAt: next }, { scheduleId: id, dueAt: next + day }]);
+});
+
+test("restart inside a new slot's admission window skips the old cursor but queues the on-time slot once", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const config = fauxConfig(await fixture(t));
+  const first = await openHost(config, time.options);
+  const due = start + minute;
+  let series!: Awaited<ReturnType<typeof schedule>>;
+  try {
+    const root = (await first.conversation("root"))!;
+    series = await schedule(root, "return-on-time", due, "Review current tasks", daily);
+    await time.armed(due);
+  } finally { await first.close(); }
+  const today = due + 21 * day;
+  time.to(today + minute); // The admission window includes exactly 60 seconds after the due instant.
+  const second = await openHost(config, time.options);
+  t.after(() => second.close());
+  const root = (await second.conversation("root"))!;
+  await time.armed(today + day);
+  await root.waitForIdle(ctx);
+  assert.deepEqual((await scheduled(root)).map(entry => entry.data), [{ scheduleId: series.id, dueAt: today }]);
+  assert.deepEqual((await status(second, root, series.id, "pending")).last,
+    { dueAt: today, admittedAt: today + minute, status: "submitted", unanswered: false });
 });
 
 test("recurrence skips later slots while one follow-up is queued, resumes after dequeue, and cancels even after an admission", { timeout: 25_000 }, async t => {
@@ -859,7 +898,10 @@ test("idle wall-clock catch-up observes scheduled run failure like an ordinary a
   const root = (await host.conversation("root"))!;
   const job = await schedule(root, "failure", start + minute);
   await until(() => host.harness.getTask(job.id as TaskId, ctx), task => task?.state.status === "sleeping");
+  t.mock.method(host.harness, "wake", () => { throw new Error("Synthetic clock check failure"); }, { times: 1 });
   now = job.dueAt + 5_000; // No active turn, timer callback, or external request to resume scheduling.
+  await until(() => error.mock.calls.some(call => String(call.arguments[0]).includes("Could not check scheduled deadlines")
+    && String(call.arguments[1]).includes("Synthetic clock check failure")));
   const reported = await until(() => error.mock.calls.find(call => String(call.arguments[0]).includes("Synthetic schedule failure")));
   const submitted = await status(host, root, job.id, "submitted");
   assert.match(String(reported?.arguments[0]), new RegExp(`^Run failed \\(submission ${submitted.submissionId}\\)`));

@@ -736,9 +736,12 @@ async function openOwnedHost(config: Config, {
     const clockCheck = setInterval(() => {
       if (blocked.size || !schedulesReady) return;
       try { if (harness.wake().active) harness.resume(); }
-      catch { /* The Harness can be closing; its closed promise clears the check. */ }
+      catch (error) { if (!harnessClosing) console.error("Could not check scheduled deadlines:", error); }
     }, scheduleClockCheckMs).unref();
-    void harness.closed.then(() => clearInterval(clockCheck));
+    void harness.closed.then(() => {
+      harnessClosing = true;
+      clearInterval(clockCheck);
+    });
     return host;
   } catch (error) {
     await harness.close(ctx);
