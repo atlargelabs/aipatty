@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { classificationProposals, maxProposalRows, proposalIdSelect, proposalLifetimeSeconds } from "../src/apps/accounts/proposal.ts";
+import { accountsProposals, maxProposalRows, proposalIdSelect, proposalLifetimeSeconds } from "../src/apps/accounts/proposal.ts";
 import { accountsQuery } from "../src/apps/accounts/query.ts";
 import { maxQueryColumns, maxQueryRows, maxSqlBytes, maxSqliteValueBytes, queryErrors,
   queryLinuxDataKiB, queryMemoryBytes } from "../src/apps/accounts/query-spec.js";
@@ -33,7 +33,7 @@ async function setup(t: TestContext, now?: () => number) {
   const dir = await fixture(t);
   const store = openAccountsStore(dir);
   importRows(store, exampleRows);
-  const proposals = classificationProposals(store, now);
+  const proposals = accountsProposals(store, now);
   t.after(() => { proposals.clear(); store.close(); });
   const query = accountsQuery(store.path);
   const run = async (sql: string) => JSON.parse(await query({ sql }));
@@ -189,6 +189,7 @@ test("Classification proposals validate typed patches, preserve omitted fields a
   assert.deepEqual(proposals.stage(input), { status: "pending_private_approval", expiresInSeconds: 600, review: "/apps/accounts/", tab: "Proposals" });
   assert.throws(() => proposals.stage(input), /already pending/);
   const view = proposals.review().proposal!;
+  assert.ok("rows" in view);
   assert.equal(view.rows[0].details, "Original first fixture");
   assert.deepEqual(view.rows[0].before, { ...classifications, provenance: "approved" });
   assert.deepEqual(view.rows[0].after, { ...classifications, merchant: null, provenance: "approved" });
@@ -203,6 +204,7 @@ test("Classification proposals validate typed patches, preserve omitted fields a
   assert.deepEqual([original(), history(), third], untouched);
   proposals.stage({ changes: [{ id: ids[0], kind: "transfer", category: null, subcategory: null }] });
   const next = proposals.review().proposal!;
+  assert.ok("rows" in next);
   assert.deepEqual(next.rows[0].after, { kind: "transfer", category: null, subcategory: null, merchant: null, provenance: "approved" });
   assert.deepEqual(proposals.decide({ token: next.token, action: "reject" }), { status: "rejected" });
   assert.deepEqual(ledger(), [first, second, third]);
@@ -249,7 +251,7 @@ test("Classification proposals expire and cannot retarget reused IDs after reset
   const reopened = openAccountsStore(dir);
   try {
     assert.equal(fixtureProposalId(reopened.path, 1), fresh);
-    assert.deepEqual(classificationProposals(reopened).review(), { proposal: null });
+    assert.deepEqual(accountsProposals(reopened).review(), { proposal: null });
   } finally { reopened.close(); }
   assert.ok(ledger().every(row => row.revision === 0 && row.kind === "unassigned"));
 });

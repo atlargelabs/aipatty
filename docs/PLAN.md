@@ -314,8 +314,8 @@ from a release that predates `/upgrade`, which is one more manual deploy. See
    imports, and currency-separated spending charts. PDF extraction has a five-minute deadline per PDF; it uses Poppler
    locally then sends page images and text only to the model disclosed for that batch. CSV needs no provider.
    On direct request, connected chat can run bounded, read-only SQL on the ledger tables without a second confirmation.
-   Original bank details and merchant fields can reach the model and chat history. A separate tool stages specific
-   classification edits for explicit private Accounts approval.
+   Original bank details and merchant fields can reach the model and chat history. Separate tools stage individual
+   classification edits or bounded rule batches for explicit private approval in Accounts, with no chat writes.
    Separate [chat attachment instructions](ACCOUNTS-APP.md#in-accounts-connected-chat)
    require explicit, informed permission for a specific file and task. No OCR, bank integration, scheduled imports,
    transfer matching, FX, or accounting system. Back up the app's SQLite file separately.

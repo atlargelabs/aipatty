@@ -4,7 +4,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
 import { AccountsError, categoryPair, classification, currency, key, maxLedger, missingCategory, name, needsReviewSQL, unassigned,
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
-import { proposedFields, proposalTargets } from "./proposal.ts";
+import { prepareRuleProposal, proposedFields, proposalTargets, ruleProposalSampleSize, transactionTarget } from "./proposal.ts";
 import { compileRulePattern, regexBudget } from "./rule-pattern.ts";
 
 const exactRulesSchema = `CREATE TABLE IF NOT EXISTS rules (
@@ -375,6 +375,144 @@ export function openAccountsStore(dir: string) {
     });
   }
 
+  function insertRule(matchMode: MatchMode, scope: readonly [number, number], matcher: string, exampleId: number, fields: Fields, paused: number) {
+    db.prepare(`INSERT INTO ${ruleTable[matchMode]} (account_id, incoming, ${ruleKey[matchMode]}, example_id, kind, category, subcategory, merchant, paused)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...scope, matcher, exampleId, ...fieldsValues(fields), paused);
+  }
+
+  function rulePlan(input: ReturnType<typeof prepareRuleProposal>) {
+    const currentGeneration = generation();
+    const spend = regexBudget();
+    const fingerprint = createHash("sha256");
+    const record = (value: unknown) => fingerprint.update(JSON.stringify(value) + "\n");
+    record(currentGeneration);
+    type Example = Pick<LedgerRow, "id" | "datetime" | "details" | "amountIn" | "amountOut" | "provenance"> & Fields;
+    const exampleOf = ({ id, datetime, details, amountIn, amountOut, kind, category, subcategory, merchant, provenance }: Example): Example =>
+      ({ id, datetime, details, amountIn, amountOut, kind, category, subcategory, merchant, provenance });
+    const futureMatchers = new Set<string>();
+    const plans = input.rules.map((rule, index) => {
+      const number = index + 1;
+      try {
+        const target = transactionTarget(rule.exampleId);
+        if (target.generation !== currentGeneration) throw new AccountsError("The example ID is not in the current ledger. Query Accounts again for current IDs.");
+        const row = getRow(target.rowId);
+        const fields = classification(rule.classification, row.amountIn);
+        if (missingCategory(fields)) throw new AccountsError("Choose both a category and a subcategory for income, expenses or refunds.");
+        const { matchMode, pattern, applyExisting, saveForFuture } = rule;
+        const test = matchMode === "regex" ? compileRulePattern(pattern) : undefined;
+        if (test && !test(row.details, spend)) throw new AccountsError("The regex must match the example's original details.");
+        const matcher = pattern ?? key(row.details);
+        const scope = [row.accountId, Number(row.amountIn > 0)] as const;
+        let future: "none" | "create" | "keep" = "none";
+        if (saveForFuture) {
+          const key = JSON.stringify([scope, matchMode, matcher]);
+          if (futureMatchers.has(key)) throw new AccountsError("Another proposed save uses the same matcher. Keep only one future save per matcher in this account and direction.");
+          futureMatchers.add(key);
+          const existing = (test ? findRegex : findExact).get(...scope, matcher) as Rule | undefined;
+          const values = fieldsValues(fields);
+          if (existing && (existing.paused || fieldsValues(existing).some((value, i) => value !== values[i]))) {
+            throw new AccountsError("An existing rule with this matcher is paused or has different classification. Edit or resume it in Rules, or propose Apply only.");
+          }
+          future = existing ? "keep" : "create";
+          record(existing ?? null);
+        }
+        record(row); // Anchor, classification revision, and original details, even if excluded or save-only.
+        return { number, scope, row, fields, test, matcher, matchMode, applyExisting, future,
+          rows: [] as { id: number; revision: number }[], samples: [] as Example[], approved: 0, classified: 0 };
+      } catch (error) {
+        if (!(error instanceof AccountsError)) throw error;
+        throw new AccountsError(`Rule ${number}: ${error.message}`);
+      }
+    });
+
+    const groups = Map.groupBy(plans, plan => plan.scope.join(":"));
+    const owners = new Map<number, number>();
+    for (const group of groups.values()) {
+      const scope = group[0].scope;
+      const futureRegex = group.filter(plan => plan.matchMode === "regex" && plan.future !== "none");
+      if (futureRegex.length) {
+        const active = activeRegex.all(...scope) as Rule[];
+        if (active.length + futureRegex.filter(plan => plan.future === "create").length > regexRuleLimit) {
+          throw new AccountsError(`Rules ${futureRegex.map(plan => plan.number).join(", ")} would exceed ${regexRuleLimit} active regex rules in one account and direction. Pause a rule in Rules or save fewer regex rules.`);
+        }
+        // Bind future import precedence within this scope. Even an exact matcher
+        // with different text may take priority over a future regex match.
+        record(active);
+        for (const exact of db.prepare(`SELECT ${ruleColumns("exact")}, descriptor_key FROM rules
+          WHERE account_id = ? AND incoming = ? AND paused = 0 ORDER BY descriptor_key`).iterate(...scope)) record(exact);
+      }
+
+      const historical = group.filter(plan => plan.applyExisting);
+      if (!historical.length) continue;
+      const regex = historical.filter(plan => plan.test);
+      const exact = Map.groupBy(historical.filter(plan => !plan.test), plan => plan.matcher);
+      type Candidate = Example & { revision: number; descriptor: string; bulkEligible: number };
+      function scan(descriptor?: string) {
+        // Without the index hint SQLite can pick the recent-order index and
+        // rescan the entire account/direction for each exact descriptor.
+        const exactOnly = descriptor !== undefined;
+        const candidates = db.prepare(`SELECT t.id, t.datetime, t.details, descriptor_key AS descriptor,
+          t.amount_in AS amountIn, t.amount_out AS amountOut, t.kind, t.category, t.subcategory, t.merchant,
+          t.provenance, t.revision, (${unassignedBackfill}) AS bulkEligible
+          FROM transactions t${exactOnly ? " INDEXED BY transactions_match" : ""}
+          WHERE ${matchScope}${exactOnly ? " AND descriptor_key = ?" : ""} ${recentFirst}`)
+          .iterate(...scope, ...(exactOnly ? [descriptor] : [])) as Iterable<Candidate>;
+        for (const candidate of candidates) {
+          const matches = [...(exact.get(candidate.descriptor) ?? []), ...regex.filter(plan => plan.test!(candidate.details, spend))];
+          if (!matches.length) continue;
+          record([matches.map(plan => plan.number), candidate]); // Includes excluded and off-sample matches.
+          for (const plan of matches) {
+            if (candidate.provenance === "approved") { plan.approved++; continue; }
+            if (!candidate.bulkEligible) { plan.classified++; continue; }
+            const other = owners.get(candidate.id);
+            if (other !== undefined) {
+              throw new AccountsError(`Rules ${other} and ${plan.number} would update the same transaction. Narrow a matcher or turn off Apply for one of these rules.`);
+            }
+            owners.set(candidate.id, plan.number);
+            plan.rows.push({ id: candidate.id, revision: candidate.revision });
+            if (plan.samples.length < ruleProposalSampleSize) plan.samples.push(exampleOf(candidate));
+          }
+        }
+      }
+      // One scope scan for all its regexes (and exact drafts), or disjoint indexed
+      // descriptor lookups if no regex needs past rows. Future-only skips this.
+      if (regex.length) scan();
+      else for (const descriptor of exact.keys()) scan(descriptor);
+    }
+    const review = { affected: owners.size, futureWrites: plans.filter(plan => plan.future === "create").length,
+      rules: plans.map(({ number, row, fields, matcher, matchMode, applyExisting, future, rows, samples, approved, classified }) => ({
+        number, account: row.account, currency: row.currency, incoming: row.amountIn > 0,
+        example: exampleOf(row), exampleAppliedBy: owners.get(row.id) ?? null, fields, matcher, matchMode, applyExisting, future,
+        affected: rows.length, samples, approved, classified,
+      })) };
+    record(review);
+    return { review, plans, fingerprint: fingerprint.digest("hex") };
+  }
+
+  function draftRules(raw: unknown) {
+    const input = structuredClone(prepareRuleProposal(raw));
+    const { review, fingerprint } = rulePlan(input);
+    return { input, review, fingerprint };
+  }
+
+  function applyRules(draft: ReturnType<typeof draftRules>) {
+    atomic(() => {
+      const stale = (reason: string) => new AccountsError(`This rule proposal is stale. No changes were made. ${reason} Stage a new proposal.`);
+      let plan;
+      try { plan = rulePlan(draft.input); }
+      catch (error) { throw error instanceof AccountsError ? stale(error.message) : error; }
+      if (plan.fingerprint !== draft.fingerprint) throw stale("The example, existing matches or future rules changed.");
+      const update = db.prepare(`UPDATE transactions ${setClassification}, provenance = 'automatic' WHERE id = ? AND revision = ? AND ${unassignedBackfill}`);
+      for (const { fields, matchMode, scope, matcher, row, future, rows } of plan.plans) {
+        if (future === "create") insertRule(matchMode, scope, matcher, row.id, fields, 0);
+        const values = fieldsValues(fields);
+        for (const { id, revision } of rows) {
+          if (update.run(...values, id, revision).changes !== 1) throw stale("An existing match changed.");
+        }
+      }
+    });
+  }
+
   function checkRegexCapacity(accountId: SQLInputValue, incoming: SQLInputValue) {
     const { count } = db.prepare("SELECT count(*) AS count FROM regex_rules WHERE account_id = ? AND incoming = ? AND paused = 0")
       .get(accountId, incoming)!;
@@ -493,8 +631,7 @@ export function openAccountsStore(dir: string) {
         db.prepare(`UPDATE ${table} SET ${ruleKey[matchMode]} = ?, kind = ?, category = ?, subcategory = ?, merchant = ? WHERE id = ?`)
           .run(matcher, ...values, target.id);
       } else {
-        db.prepare(`INSERT INTO ${table} (account_id, incoming, ${ruleKey[matchMode]}, example_id, kind, category, subcategory, merchant, paused)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...scope, matcher, row.id, ...values, paused);
+        insertRule(matchMode, scope, matcher, row.id, fields, paused);
         if (target) db.prepare(`DELETE FROM ${ruleTable[target.matchMode]} WHERE id = ?`).run(target.id);
       }
     }
@@ -548,7 +685,7 @@ export function openAccountsStore(dir: string) {
   }
 
   return { path, accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
-    ledger, reportRows, draftClassification, applyClassification,
+    ledger, reportRows, draftClassification, applyClassification, draftRules, applyRules,
     editPreview, edit, rules, rulePreview, editRule, pauseRule, reset,
     close: () => db.close() };
 }

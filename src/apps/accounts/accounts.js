@@ -580,20 +580,61 @@ let proposalToken, proposalSequence = 0, decidingProposal = false;
 const proposalRows = $("proposal-rows"), proposalActions = $("proposal-actions"), refreshProposal = $("refresh-proposal");
 const approveProposal = $("approve-proposal"), rejectProposal = $("reject-proposal");
 
+function proposalFields(heading, fields) {
+  const column = node("div");
+  column.append(node("h4", heading), node("p", `Kind: ${setup.kinds[fields.kind]}`),
+    node("p", `Category: ${fields.category ?? "—"}`), node("p", `Subcategory: ${fields.subcategory ?? "—"}`),
+    node("p", `Merchant: ${fields.merchant ?? "—"}`, "bank-details"));
+  if (fields.provenance) column.append(node("p", `Provenance: ${provenance[fields.provenance]}`));
+  return column;
+}
+
 function proposalCard(row) {
   const card = node("article", undefined, "panel proposal-card");
   card.append(node("h3", `Transaction #${row.id} · ${amount(row)}`), node("p", `${row.account} · ${row.datetime}`, "muted"),
     node("p", "Original details", "muted"), node("p", row.details, "bank-details"));
   const comparison = node("div", undefined, "proposal-comparison");
-  for (const [heading, fields] of [["Before", row.before], ["After approval", row.after]]) {
-    const column = node("div");
-    column.append(node("h4", heading), node("p", `Kind: ${setup.kinds[fields.kind]}`),
-      node("p", `Category: ${fields.category ?? "—"}`), node("p", `Subcategory: ${fields.subcategory ?? "—"}`),
-      node("p", `Merchant: ${fields.merchant ?? "—"}`, "bank-details"), node("p", `Provenance: ${provenance[fields.provenance]}`));
-    comparison.append(column);
-  }
+  comparison.append(proposalFields("Before", row.before), proposalFields("After approval", row.after));
   card.append(comparison);
   return card;
+}
+
+function ruleProposalCards(proposal) {
+  const summary = node("div", undefined, "panel");
+  summary.append(node("h3", "Rule batch: total effect"),
+    node("p", `Existing rows to classify as Automatic: ${proposal.affected} · New active rules to save: ${proposal.futureWrites}`),
+    node("p", "Existing rows are matched across all dates. Only the proposed Apply matchers run, not any saved rules.", "muted"));
+  if (proposal.rules.some(rule => rule.future !== "none")) {
+    summary.append(node("p", "Future imports use active exact matches first, then the oldest matching active regex. Paused rules are ignored. New regex rules come after existing ones, in the order shown below; a higher-priority rule can win instead.", "muted"));
+  }
+  const cards = proposal.rules.map(rule => {
+    const card = node("article", undefined, "panel proposal-card");
+    const rowLabel = row => `Transaction #${row.id} · ${row.datetime} · ${amount({ ...row, currency: rule.currency })}`;
+    const exampleEffect = rule.exampleAppliedBy === null ? "This example will not change." : `Rule ${rule.exampleAppliedBy} will classify this example as Automatic, just like any eligible match.`;
+    const future = { none: "Do not save a future rule.", create: "Save and enable for future imports.", keep: "Already active with this classification; leave the saved rule unchanged." };
+    card.append(node("h3", `Rule ${rule.number} · ${rule.account} · ${rule.currency} · ${rule.incoming ? "money in" : "money out"}`),
+      node("p", rule.matchMode === "exact" ? "Exact match on normalized details" : "Regex on original details", "muted"),
+      node("code", rule.matcher, "bank-details"), proposalFields("Classification to apply", rule.fields),
+      node("h4", "Example transaction (anchor only)"), node("p", rowLabel(rule.example)),
+      node("p", "Original details", "muted"), node("p", rule.example.details, "bank-details"), node("p", exampleEffect, "muted"),
+      node("h4", "Effects"), node("p", rule.applyExisting
+        ? `Existing rows: ${rule.affected} to classify as Automatic. Skips ${rule.approved} operator-approved and ${rule.classified} other already classified matches.`
+        : "Existing rows: not requested; 0 changes from this rule."), node("p", `Future imports: ${future[rule.future]}`));
+    if (rule.samples.length) {
+      const sample = node("details");
+      sample.append(node("summary", `View ${rule.samples.length} of ${rule.affected} matching rows to be changed`));
+      const list = node("ul");
+      for (const row of rule.samples) {
+        const item = node("li");
+        item.append(node("p", rowLabel(row)), node("p", `Before: ${outcome(row)}`), node("p", row.details, "bank-details"));
+        list.append(item);
+      }
+      sample.append(list);
+      card.append(sample);
+    }
+    return card;
+  });
+  return [summary, ...cards];
 }
 
 async function loadProposal(note = "", failed = false) {
@@ -607,12 +648,13 @@ async function loadProposal(note = "", failed = false) {
     const { proposal } = await api("proposals");
     if (sequence !== proposalSequence) return;
     if (proposal) {
-      proposalRows.replaceChildren(...proposal.rows.map(proposalCard));
+      const rules = proposal.type === "rules";
+      proposalRows.replaceChildren(...(rules ? ruleProposalCards(proposal) : proposal.rows.map(proposalCard)));
       proposalToken = proposal.token;
       proposalActions.hidden = false;
       const remaining = Math.max(1, Math.ceil(proposal.expiresInSeconds / 60));
-      setStatus("proposal-status", `${note ? note + " " : ""}Review every row before approving. Approximate time left: ${remaining} min.`, failed);
-    } else setStatus("proposal-status", note || "No pending classification proposal. Proposals expire and are lost on restart or reset.", failed);
+      setStatus("proposal-status", `${note ? note + " " : ""}Review every ${rules ? "rule" : "row"} before approving. Approximate time left: ${remaining} min.`, failed);
+    } else setStatus("proposal-status", note || "No pending Accounts proposal. Proposals expire and are lost on restart or reset.", failed);
   } catch (error) {
     if (sequence === proposalSequence) setStatus("proposal-status", error.message, true);
   }
@@ -621,11 +663,11 @@ async function loadProposal(note = "", failed = false) {
 async function decideProposal(action) {
   if (!proposalToken || decidingProposal) return;
   decidingProposal = approveProposal.disabled = rejectProposal.disabled = refreshProposal.disabled = true;
-  setStatus("proposal-status", action === "approve" ? "Applying approved classifications…" : "Rejecting proposal…");
+  setStatus("proposal-status", action === "approve" ? "Applying approved proposal…" : "Rejecting proposal…");
   let note, failed = false;
   try {
     const { status } = await api("proposals", null, "POST", { token: proposalToken, action });
-    note = status === "approved" ? "Proposal approved. Classifications saved." : "Proposal rejected. Nothing was changed.";
+    note = status === "approved" ? "Proposal approved. Changes applied as reviewed." : "Proposal rejected. Nothing was changed.";
   } catch (error) { note = error.message; failed = true; }
   finally { decidingProposal = approveProposal.disabled = rejectProposal.disabled = refreshProposal.disabled = false; }
   await loadProposal(note, failed);
