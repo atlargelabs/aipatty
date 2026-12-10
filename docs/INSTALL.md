@@ -272,17 +272,22 @@ or send the server `SIGTERM`. These all use the same cleanup; see [CLI shutdown 
 
 ## Scheduled prompts
 
-There is no setup or separate process. Schedules use the existing `aipatty.sqlite` and are included in the normal
-conversation backup; no browser, cron, launchd or wake configuration is needed. When the host next runs, overdue
-prompts are queued as follow-ups. The **Upcoming** dialog shows overdue pending work and recent outcomes. If an
-overdue prompt is waiting for a missing model, restore it or select an available model and wait for the next retry
-(up to about 30 seconds after recovery while the service is running). Do not send the prompt manually if you still
-want its pending job to run. Cancel it first in **Upcoming**, then send it yourself if needed.
+There is no setup or separate process. Scheduling uses the existing `aipatty.sqlite` and normal conversation
+backup; no browser, cron, launchd or wake configuration is needed. The **⋯ → Schedules** dialog shows pending,
+overdue, admitted and skipped work. A one-shot waits for recovery if its model is unavailable (the scheduler checks
+again about every 30 seconds while running). Cancel a still-pending one-shot first if you want to send it manually.
+A recurring series skips slots more than one minute late, rather than replaying work missed during downtime.
 
-An upgrade candidate does not dispatch schedules or accept schedule changes until the upgrade has committed.
-A manual downgrade that keeps the current database but runs a release without scheduling cannot manage those jobs.
-An old release can count live schedule tasks as busy and refuse `/upgrade`. If you downgrade with live schedules,
-plan to return to a scheduling-capable release manually, and expect any jobs still pending to run when due.
+An upgrade candidate does not dispatch or advance schedules, or accept schedule changes, until the upgrade commits.
+A manual downgrade that keeps the current database but runs a release without scheduling cannot manage pending jobs;
+it may count them as busy and refuse `/upgrade`. Return to a scheduling-capable release manually. One-shots still
+pending can queue on return; recurring schedules roll forward past missed slots.
+
+To regenerate the synthetic Chrome captures from the project checkout (no live data or provider login):
+
+```sh
+SCHEDULE_SCREENSHOTS="$PWD/docs/screenshots" node --test --test-name-pattern='chat reviews schedules' test/page.test.ts
+```
 
 ## Gym pilot
 

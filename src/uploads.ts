@@ -204,7 +204,10 @@ export class Uploads {
       // Ordinary Durable semantics: a request ID identifies one attempt, including after placement or withdrawal.
       const existing = await tx.submissionByRequest(target.id, draft.requestId);
       if (existing?.type === "input") return existing.id;
-      if ((await tx.doc(BranchDoc, target.id)).archived) throw new HttpError(409, "This branch is archived");
+      const branch = await tx.doc(BranchDoc, target.id);
+      if (branch.archived) throw new HttpError(409, "This branch is archived");
+      // Attachment input is never a text-only confirmation, and interrupts any outstanding review.
+      if (branch.scheduleReview) branch.scheduleReview.interrupted = true;
       const { files } = await tx.doc(UploadDoc);
       const selected: Attachment[] = [];
       await this.#stageDir();

@@ -1,6 +1,5 @@
 import {
-  attachmentHeader, attachmentId, attachmentLimits, attachmentNameHeader, attachmentTimeoutMs, isAttachment, scheduledPromptBytes, scheduleStatuses,
-  type Attachment, type Schedule,
+  attachmentHeader, attachmentId, attachmentLimits, attachmentNameHeader, attachmentTimeoutMs, isAttachment, type Attachment,
 } from "./shared.ts";
 
 export function requestId(): string {
@@ -36,19 +35,11 @@ export async function downloadAttachment(branch: number, entry: number, file: At
 
 type Pending = { name: string; size: number; cancel: AbortController } | Attachment;
 type Send = { content: string; requestId: string; attachments?: string[] };
-export type ScheduleSend = { content: string; sourceId: string; dueAt: string };
-const noScheduleConfirmation = "No save confirmation. Check Upcoming or retry the same draft and time.";
-
-function confirmedSchedule(saved: Schedule, branch: number, sent: ScheduleSend): boolean {
-  return !!saved && Number.isSafeInteger(saved.id) && saved.id > 0 && saved.branchId === branch && saved.content === sent.content
-    && saved.dueAt === Date.parse(sent.dueAt) && scheduleStatuses.includes(saved.status) && typeof saved.late === "boolean";
-}
 type Draft = {
   files: Pending[];
   text: string;
   retry?: Send;
-  scheduleRetry?: ScheduleSend;
-  /** Text written while sending, or kept with files, must not move to another branch. */
+  /** Text written while leaving or sending an attachment draft must not move to another branch. */
   keepText?: boolean;
   revision: number;
   sending?: boolean;
@@ -57,7 +48,7 @@ type Draft = {
   restoreFailed?: boolean;
 };
 
-type SavedDraft = Pick<Draft, "text" | "retry" | "scheduleRetry" | "keepText"> & { files: Attachment[] };
+type SavedDraft = Pick<Draft, "text" | "retry" | "keepText"> & { files: Attachment[] };
 
 function restore(id: number): SavedDraft | undefined {
   const raw = sessionStorage.getItem(key(id));
@@ -71,9 +62,6 @@ function restore(id: number): SavedDraft | undefined {
     || !Array.isArray(retry.attachments) || !retry.attachments.every(id => typeof id === "string" && attachmentId.test(id)))) {
     throw new Error("Invalid attachment retry");
   }
-  const schedule = saved.scheduleRetry;
-  if (schedule !== undefined && (!schedule || typeof schedule.content !== "string"
-    || typeof schedule.sourceId !== "string" || typeof schedule.dueAt !== "string")) throw new Error("Invalid schedule retry");
   return saved;
 }
 
@@ -81,18 +69,16 @@ function ready(files: Pending[]): Attachment[] {
   return files.filter(file => "id" in file);
 }
 
-/** Own the picker, per-branch drafts, and the snapshot sent now or scheduled. */
-export function attachmentComposer({ input, picker, attach, send, later, chips, status, reflow, post, schedule }: {
+/** Own the picker, its per-branch attachment drafts, and the snapshot sent by Play or Enter. */
+export function attachmentComposer({ input, picker, attach, send, chips, status, reflow, post }: {
   input: HTMLTextAreaElement;
   picker: HTMLInputElement;
   attach: HTMLButtonElement;
   send: HTMLButtonElement;
-  later: HTMLButtonElement;
   chips: HTMLElement;
   status: HTMLElement;
   reflow: (draw: () => void) => void;
   post: (branch: number, value: Send, signal?: AbortSignal) => Promise<unknown>;
-  schedule: (branch: number, value: ScheduleSend) => Promise<Schedule>;
 }) {
   const drafts = new Map<number, Draft>();
   let branch: number | null = null;
@@ -105,7 +91,7 @@ export function attachmentComposer({ input, picker, attach, send, later, chips, 
     let restoreFailed = false;
     try { saved = restore(id); } catch { restoreFailed = true; }
     draft = {
-      files: saved?.files ?? [], text: saved?.text ?? "", retry: saved?.retry, scheduleRetry: saved?.scheduleRetry,
+      files: saved?.files ?? [], text: saved?.text ?? "", retry: saved?.retry,
       keepText: saved?.keepText === true, revision: 0, restoreFailed,
     };
     drafts.set(id, draft);
@@ -118,9 +104,7 @@ export function attachmentComposer({ input, picker, attach, send, later, chips, 
     const hasDraft = !!(files.length || (draft.keepText && draft.text));
     let unsaved = false;
     try {
-      if (hasDraft) sessionStorage.setItem(key(id), JSON.stringify({
-        files, text: draft.text, retry: draft.retry, scheduleRetry: draft.scheduleRetry, keepText: draft.keepText,
-      }));
+      if (hasDraft) sessionStorage.setItem(key(id), JSON.stringify({ files, text: draft.text, retry: draft.retry, keepText: draft.keepText }));
       else if (!draft.restoreFailed) sessionStorage.removeItem(key(id));
     } catch { unsaved = hasDraft; }
     const restored = hasDraft && !unsaved && draft.restoreFailed;
@@ -133,7 +117,7 @@ export function attachmentComposer({ input, picker, attach, send, later, chips, 
   function showStatus(draft?: Draft) {
     const notice = [draft?.error,
       draft?.unsaved && "This tab could not save the draft. Keep it open to avoid losing the draft or its retry ID.",
-      draft?.restoreFailed && "This tab could not restore its saved draft. Check the transcript or Upcoming before retrying.",
+      draft?.restoreFailed && "This tab could not restore its attachment draft. Check the transcript before sending files again.",
     ].filter(Boolean).join("\n");
     if (status.textContent !== notice) status.textContent = notice;
     status.hidden = !notice;
@@ -142,7 +126,7 @@ export function attachmentComposer({ input, picker, attach, send, later, chips, 
   function render() {
     const draft = branch === null ? undefined : forBranch(branch);
     const files = draft?.files ?? [];
-    attach.disabled = later.disabled = !draft || !!draft.sending;
+    attach.disabled = !draft || !!draft.sending;
     send.disabled = !draft || !!draft.sending || files.some(file => "cancel" in file);
     reflow(() => {
       // Keep the actual Remove buttons across other files finishing, so a click or keyboard focus isn't lost.
@@ -305,62 +289,6 @@ export function attachmentComposer({ input, picker, attach, send, later, chips, 
         render();
       }
       return { hadFiles, text };
-    },
-    scheduleDraft() {
-      if (branch === null) throw new Error("Select a destination branch first");
-      const id = branch;
-      const draft = forBranch(id);
-      const content = input.value;
-      const revision = draft.revision;
-      function check() {
-        if (branch !== id || drafts.get(id) !== draft || draft.revision !== revision || input.value !== content) {
-          throw new Error("The destination or draft changed. Reopen Send later to schedule it.");
-        }
-        if (draft.sending) throw new Error("Wait for the current send to finish");
-        if (draft.restoreFailed) throw new Error("This tab could not restore its saved draft. Open the branch in a new tab to schedule text without changing that draft.");
-        if (draft.files.length || pickedFor?.draft === draft) {
-          throw new Error("Send later is text only. Remove any draft attachments first; unsent files are not scheduled.");
-        }
-        if (!content.trim()) throw new Error("Write a text prompt to send later");
-        if (new TextEncoder().encode(content).length > scheduledPromptBytes) throw new Error("This draft is too long to schedule (8 KiB maximum)");
-      }
-      check();
-      return {
-        content,
-        retryAt: draft.scheduleRetry?.content === content ? draft.scheduleRetry.dueAt : undefined,
-        async submit(dueAt: string) {
-          check();
-          const retry = draft.scheduleRetry;
-          const value = retry?.content === content && retry.dueAt === dueAt
-            ? retry : { content, sourceId: requestId(), dueAt };
-          draft.sending = true;
-          draft.keepText = true; // Do not carry a sending or retryable draft across branches.
-          draft.text = content;
-          draft.scheduleRetry = value;
-          draft.error = undefined;
-          save(id, draft);
-          render();
-          try {
-            const saved = await schedule(id, value);
-            if (!confirmedSchedule(saved, id, value)) throw new TypeError("Missing or invalid schedule receipt");
-            draft.scheduleRetry = undefined;
-            if (revision === draft.revision && draft.text === content) {
-              draft.text = "";
-              if (branch === id && drafts.get(id) === draft && input.value === content) input.value = "";
-            }
-            draft.keepText = !!draft.text;
-            return saved;
-          } catch (error) {
-            draft.error = error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")
-              ? noScheduleConfirmation : (error as Error).message;
-            throw new Error(draft.error, { cause: error });
-          } finally {
-            draft.sending = false;
-            save(id, draft);
-            if (branch === id) render();
-          }
-        },
-      };
     },
     async submit() {
       const id = branch;

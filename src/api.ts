@@ -314,16 +314,11 @@ async function handleHttp(
     const site = req.headers["sec-fetch-site"];
     if (site === "cross-site" || site === "same-site") throw new HttpError(403, "Schedules are same-origin only");
     const [, branch, job] = schedules;
-    if (job) requireMethod(req, res, "DELETE");
-    else requireMethod(req, res, "GET", "POST");
+    requireMethod(req, res, job ? "DELETE" : "GET");
     const target = await agent.conversation(branch);
     if (!target) throw new HttpError(404, "Conversation not found");
     if (job) sendJson(res, 200, await agent.cancelSchedule(target, positiveInt(job, "schedule ID")!));
-    else if (req.method === "GET") sendJson(res, 200, await agent.listSchedules(target));
-    else {
-      const body = await jsonBody(req);
-      sendJson(res, 201, await agent.createSchedule(String(target.id), "browser", body.sourceId, body));
-    }
+    else sendJson(res, 200, await agent.listSchedules(target));
     return;
   }
   const route = /^\/api\/conversations\/([^/]+)(?:\/(messages|abort|fork|archive|title|model|thinking|search))?$/.exec(pathname);
@@ -353,7 +348,7 @@ async function handleHttp(
       sendJson(res, 202, { notice: await agent.appCommand(conversation, command) });
       return;
     }
-    const submission = await agent.submit(conversation, draft, undefined, files);
+    const submission = await agent.submit(conversation, draft, undefined, files, true);
     sendJson(res, 202, { submissionId: submission.id });
   } else if (action === "abort") {
     await agent.abort(conversation);

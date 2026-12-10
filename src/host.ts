@@ -3,7 +3,7 @@ import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   AgentDoc, configure, createRegistry, defineExtension, Harness, LiveDoc, ROOT_CONVERSATION_ID, UsageDoc,
   type Conversation, type ConversationId, type EntryId, type InputSubmissionDraft, type ModelRef, type Submission,
-  type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type SetTimer, type Tx, type UsageState,
+  type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type SetTimer, type TaskId, type Tx, type UsageState,
 } from "@earendil-works/pi-durable";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
@@ -25,8 +25,8 @@ import { openPages, type Pages } from "./pages/index.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, usageCost, type AppCommand } from "./protocol.ts";
-import { cancelBranchSchedules, cancelSchedule, createSchedule, listSchedules, scheduleTaskKind, scheduling,
-  type ScheduleCreate, type ScheduleDispatch,
+import { admitScheduleOperatorInput, cancelBranchSchedules, cancelSchedule, cancelledSeries, confirmSchedule, listSchedules,
+  proposeSchedule, scheduleChatList, scheduleTaskKind, scheduling, type ScheduleDispatch, type ScheduleTools,
 } from "./schedules.ts";
 import { treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
@@ -87,7 +87,6 @@ export interface AgentHost {
   branch(conversation: Conversation): Promise<BranchInfo>;
   newBranch(title: unknown): Promise<BranchInfo>;
   archive(conversation: Conversation): Promise<void>;
-  createSchedule: ScheduleCreate;
   listSchedules(conversation: Conversation): ReturnType<typeof listSchedules>;
   cancelSchedule(conversation: Conversation, id: number): ReturnType<typeof cancelSchedule>;
   enableSchedules(): void;
@@ -102,7 +101,7 @@ export interface AgentHost {
   search(conversation: Conversation, query: string, options?: { limit?: number; before?: number }):
     Promise<{ matches: SearchMatch[]; before: number | null }>;
   totalCost(): Promise<number>;
-  submit(conversation: Conversation, draft: InputSubmissionDraft, context?: Context, files?: readonly string[]): Promise<Submission>;
+  submit(conversation: Conversation, draft: InputSubmissionDraft, context?: Context, files?: readonly string[], operator?: boolean): Promise<Submission>;
   /** Withdraw queued inputs and abort the running turn; resolves once the conversation is idle. */
   abort(conversation: Conversation): Promise<void>;
   /** Throw 409 unless scheduling runs: a wait or an abort would resume work blocked on an unavailable model. */
@@ -194,7 +193,8 @@ async function openOwnedHost(config: Config, {
   // The tools need the host, which needs the open Harness: they reach it through this binding.
   let host: AgentHost | undefined;
   let dispatch: ScheduleDispatch;
-  const schedules = scheduling((...args) => dispatch(...args), (...args) => host!.createSchedule(...args));
+  let scheduleTools: ScheduleTools;
+  const schedules = scheduling((...args) => dispatch(...args), () => scheduleTools);
   registry.install(schedules.extension);
   registry.install(treeExtension(() => {
     if (!host) throw new Error("aipatty is still starting");
@@ -439,8 +439,9 @@ async function openOwnedHost(config: Config, {
       const branch = await conversation(String(id));
       if (!branch) throw new Error(`Scheduled prompt branch ${id} is unavailable`);
       return onBranch(branch, () => exclusive(async () => {
-        const allowed = schedulesReady && !upgrading && !blocked.size && (await status(branch)).modelStatus === "available";
-        const admitted = await run(branch, allowed);
+        const gate = !schedulesReady ? "deferred" : upgrading || blocked.size || (await status(branch)).modelStatus !== "available"
+          ? "unavailable" : "ready";
+        const admitted = await run(branch, gate);
         if (admitted !== undefined) {
           // Observe only a new, committed admission. Waiting on a submission can resume Durable.
           void harness.submission(admitted, ctx).then(submission => { if (submission) logFailure(submission); }, () => {});
@@ -450,6 +451,44 @@ async function openOwnedHost(config: Config, {
     function assertScheduleWrites() {
       if (!schedulesReady) throw new HttpError(409, "Try again after the upgrade has finished");
     }
+    async function scheduleBranch(id: ConversationId) {
+      const target = await conversation(String(id));
+      if (!target) throw new HttpError(404, "Conversation not found");
+      return target;
+    }
+    function scheduleWrite<T>(id: ConversationId, context: Context, write: (branch: Conversation) => Promise<T>) {
+      return exclusive(async () => {
+        assertScheduleWrites();
+        if (upgrading) throw new HttpError(409, "Try scheduling again after the upgrade has finished");
+        return write(await scheduleBranch(id));
+      }, context);
+    }
+    let harnessClosing = false;
+    const logCleanup = (error: unknown) => {
+      if (!harnessClosing) console.error("Could not release cancelled schedules:", error);
+    };
+    function cleanCancelled(id: number) {
+      // The flag is already durable. This only releases a timer-only recurring sleeper before its next wake.
+      void harness.abortTask(id as TaskId, ctx).catch(logCleanup);
+    }
+    function recoverCancelled() {
+      void harness.commit(cancelledSeries, ctx).then(ids => ids.forEach(cleanCancelled), logCleanup);
+    }
+    async function cancelInBranch(target: Conversation, id: number, call?: Parameters<typeof cancelSchedule>[3], context = ctx) {
+      const job = await cancelSchedule(target, id, now(), call, context);
+      if (job.status === "cancelled" && job.recurrence) cleanCancelled(job.id);
+      return job;
+    }
+    scheduleTools = {
+      proposeSchedule: (call, args, context) => scheduleWrite(call.conversationId, context, target => proposeSchedule(target, call, args, now(), context)),
+      confirmSchedule: (call, id, context) => scheduleWrite(call.conversationId, context, target => confirmSchedule(schedules.task, target, call, id, now(), context)),
+      async listBranchSchedules(id, context) {
+        const target = await scheduleBranch(id);
+        const at = now();
+        return scheduleChatList((await listSchedules(target, at, context)).jobs, at);
+      },
+      cancelScheduleInChat: (call, id, context) => scheduleWrite(call.conversationId, context, target => cancelInBranch(target, id, call, context)),
+    };
     host = {
       harness,
       runs,
@@ -499,6 +538,7 @@ async function openOwnedHost(config: Config, {
         }));
       },
       async close() {
+        harnessClosing = true;
         clearInterval(clockCheck);
         // First, so interrupted runs are left for the next start to report, not settled as aborts.
         await runs.close();
@@ -590,27 +630,23 @@ async function openOwnedHost(config: Config, {
         if (target.id === ROOT_CONVERSATION_ID) throw new HttpError(400, "The root branch cannot be archived");
         await exclusive(async () => {
           assertScheduleWrites();
-          await target.commit(async tx => {
+          const cancelled = await target.commit(async tx => {
             (await tx.doc(BranchDoc, target.id)).archived = true;
-            await cancelBranchSchedules(tx, target, now());
+            return cancelBranchSchedules(tx, target, now());
           }, ctx);
+          cancelled.forEach(cleanCancelled);
         });
         uploads.kick();
       },
-      createSchedule(id, source, key, body, context = ctx) {
-        return exclusive(async () => {
-          assertScheduleWrites();
-          if (upgrading) throw new HttpError(409, "Try scheduling again after the upgrade has finished");
-          const target = await conversation(id);
-          if (!target) throw new HttpError(404, "Conversation not found");
-          return createSchedule(schedules.task, target, source, key, body, now(), context, blocked.values().next().value);
-        }, context);
+      enableSchedules() {
+        if (schedulesReady) return;
+        schedulesReady = true;
+        recoverCancelled();
       },
-      enableSchedules() { schedulesReady = true; },
       listSchedules: target => listSchedules(target, now()),
       cancelSchedule: (target, id) => exclusive(() => {
         assertScheduleWrites();
-        return cancelSchedule(target, id, now());
+        return cancelInBranch(target, id);
       }),
       async fork(from, { title, at, before }, context = ctx) {
         context.abortSignal?.throwIfAborted();
@@ -664,13 +700,14 @@ async function openOwnedHost(config: Config, {
         return { matches, before: null };
       },
       totalCost,
-      submit(target, draft, context, files) {
+      submit(target, draft, context, files, operator) {
         return onBranch(target, () => exclusive(async () => {
           if (upgrading) throw new HttpError(409, "An upgrade is in progress; send again when it has finished");
           await assertAvailable(target);
           const submission = files?.length
             ? (await harness.submission(await uploads.admit(target, draft, files, ctx), ctx))!
-            : await target.submit(draft, ctx);
+            : operator ? (await harness.submission(await admitScheduleOperatorInput(target, draft, now()), ctx))!
+              : await target.submit(draft, ctx);
           if (files?.length) uploads.kick();
           logFailure(submission);
           return submission;
@@ -692,6 +729,7 @@ async function openOwnedHost(config: Config, {
       },
       conversation,
     };
+    if (schedulesReady) recoverCancelled();
     if (!blocked.size) harness.resume();
     // Durable owns the persisted deadlines and normal timers. A relative OS timer can lag a wall-clock jump;
     // periodically ask Durable whether work is due. Never re-enable its deliberately paused recovery scheduler.

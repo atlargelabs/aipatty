@@ -76,6 +76,12 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
         <button id="rename" type="button">Rename</button>
         <button id="archive" type="button" hidden>Archive</button>
         <button id="search" type="button">Search</button>
+        <div id="branch-overflow">
+          <button id="branch-more" type="button" aria-label="More branch actions" aria-expanded="false" aria-controls="branch-more-actions" disabled>⋯</button>
+          <div id="branch-more-actions" hidden>
+            <button id="schedules" type="button" aria-haspopup="dialog" aria-controls="schedules-dialog">Schedules</button>
+          </div>
+        </div>
       </div>
     </div>
     <div id="notice" role="status" hidden></div>
@@ -99,29 +105,12 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
         <button id="attach" type="button" disabled></button>
         <button id="expand" type="button" aria-expanded="false" aria-controls="input"></button>
       </div>
-      <div class="schedule-actions">
-        <button id="send-later" type="button" aria-haspopup="dialog" disabled>Send later</button>
-        <button id="upcoming" type="button" aria-haspopup="dialog" disabled>Upcoming</button>
-      </div>
     </form>
-    <dialog id="schedule-dialog" class="schedule-dialog" aria-labelledby="schedule-heading" aria-describedby="schedule-branch">
-      <form id="schedule-form">
-        <h2 id="schedule-heading">Send later</h2>
-        <p class="schedule-branch" id="schedule-branch"></p>
-        <p id="schedule-text" class="schedule-text"></p>
-        <label for="schedule-time">Queue time (UTC)</label>
-        <input id="schedule-time" type="datetime-local" required autofocus aria-describedby="schedule-local">
-        <p id="schedule-local" class="schedule-help"></p>
-        <p class="schedule-help">Queues once as a follow-up when the server is available. This is not a reply deadline.</p>
-        <p id="schedule-error" role="status"></p>
-        <footer><button type="button" data-close-schedules>Close</button><button id="schedule-save" type="submit">Schedule prompt</button></footer>
-      </form>
-    </dialog>
-    <dialog id="upcoming-dialog" class="schedule-dialog" aria-labelledby="upcoming-heading" aria-describedby="upcoming-branch">
-      <div class="schedule-row-heading"><h2 id="upcoming-heading">Upcoming</h2><button id="upcoming-close" type="button" data-close-schedules autofocus>Close</button></div>
-      <p class="schedule-branch" id="upcoming-branch"></p>
-      <p class="schedule-help">Pending prompts and recent outcomes. Queue time is not reply time.</p>
-      <p id="upcoming-status" role="status"></p>
+    <dialog id="schedules-dialog" class="schedule-dialog" aria-labelledby="schedules-heading" aria-describedby="schedules-branch">
+      <div class="schedule-row-heading"><h2 id="schedules-heading">Schedules</h2><button id="schedules-close" type="button" autofocus>Close</button></div>
+      <p class="schedule-branch" id="schedules-branch"></p>
+      <p class="schedule-help">Pending prompts and recent outcomes. Cancelling stops future occurrences but does not withdraw any already queued or submitted.</p>
+      <p id="schedules-status" role="status"></p>
       <ul id="schedule-jobs" aria-label="Scheduled prompts"></ul>
     </dialog>
   </main>
@@ -158,7 +147,7 @@ import { derive, scopeAppStep } from "/web/cards.ts";
 import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
 import { createRunInspector } from "/web/pi-run.ts";
-import { scheduleControls, schedulesPath } from "/web/schedules.ts";
+import { scheduleControls } from "/web/schedules.ts";
 import { entryAttachments, isOwnMessage } from "/web/shared.ts";
 import { builtInSteps, runIdOf } from "/web/steps.ts";
 ${pagesAvailable ? `import { pagePreviews } from "${pagesPreviewScript}";` : ""}
@@ -794,11 +783,10 @@ expand.addEventListener("click", () => {
 });
 
 const composer = attachmentComposer({
-  input: $("input"), picker: $("file-picker"), attach: $("attach"), send: $("send"), later: $("send-later"),
+  input: $("input"), picker: $("file-picker"), attach: $("attach"), send: $("send"),
   chips: $("draft-files"), status: $("draft-status"), reflow: keepChatPlace, post: sendMessage,
-  schedule: (branch, body) => api(schedulesPath(branch), { method: "POST", body, signal: AbortSignal.timeout(12_000) }),
 });
-const scheduler = scheduleControls({ composer, api, current, notice });
+const scheduler = scheduleControls({ api, current });
 $("composer").addEventListener("submit", guard(async event => {
   event.preventDefault();
   await composer.submit();

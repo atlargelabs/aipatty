@@ -1,183 +1,185 @@
-import type { attachmentComposer } from "./attachments.ts";
 import type { Schedule } from "./shared.ts";
 
-type Composer = ReturnType<typeof attachmentComposer>;
-type Api = <T>(path: string, options?: { method?: string; signal?: AbortSignal }) => Promise<T>;
-export const schedulesPath = (id: number) => `/api/conversations/${id}/schedules`;
+type Api = <T>(path: string, options?: { method?: "DELETE"; signal?: AbortSignal }) => Promise<T>;
+const schedulesPath = (id: number) => `/api/conversations/${id}/schedules`;
+type View = { branch: number; reading?: symbol; cancelling?: boolean; rendered?: string };
 
-const localTime = new Intl.DateTimeFormat(undefined, {
-  year: "numeric", month: "short", day: "numeric",
-  hour: "numeric", minute: "2-digit", timeZoneName: "shortOffset",
-});
+function time(at: number, zone?: string, displayTime?: string): HTMLTimeElement {
+  const node = document.createElement("time");
+  node.dateTime = new Date(at).toISOString();
+  node.title = node.dateTime;
+  node.textContent = displayTime ?? new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit", timeZoneName: "shortOffset", timeZone: zone,
+  }).format(at);
+  return node;
+}
 
-function label(job: Schedule): string {
-  switch (job.status) {
-    case "pending": return job.late ? "Overdue · pending" : "Pending";
+function label({ status, late, unanswered }: {
+  status: Schedule["status"] | NonNullable<Schedule["last"]>["status"];
+  late?: boolean;
+  unanswered?: boolean;
+}): string {
+  switch (status) {
+    case "pending": return late ? "Overdue · pending" : "Pending";
     case "queued": return "Queued · waiting for the next turn";
-    case "submitted": return job.unanswered ? "Submitted · no reply" : "Submitted to chat";
+    case "submitted": return unanswered ? "Submitted · no reply" : "Submitted to chat";
     case "not_posted": return "Not posted · withdrawn from queue";
     case "cancelled": return "Cancelled";
     case "failed": return "Failed · not posted";
+    case "skipped_late": return "Skipped · too late";
+    case "skipped_unavailable": return "Skipped · host unavailable";
+    case "skipped_queued": return "Skipped · previous occurrence still queued";
   }
 }
 
-export function scheduleControls({ composer, api, current, notice }: {
-  composer: Composer;
+export function scheduleControls({ api, current }: {
   api: Api;
   current: () => { id: number; title: string } | undefined;
-  notice: (text: string) => void;
 }) {
   const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-  const sendDialog = $<HTMLDialogElement>("schedule-dialog");
-  const upcoming = $<HTMLDialogElement>("upcoming-dialog");
-  const when = $<HTMLInputElement>("schedule-time");
-  const preview = $("schedule-local");
-  const error = $("schedule-error");
-  const save = $<HTMLButtonElement>("schedule-save");
+  const overflow = $("branch-overflow");
+  const more = $<HTMLButtonElement>("branch-more");
+  const actions = $("branch-more-actions");
+  const open = $("schedules");
+  const dialog = $<HTMLDialogElement>("schedules-dialog");
+  const close = $("schedules-close");
   const list = $("schedule-jobs");
-  const listStatus = $("upcoming-status");
-  let generation = 0;
-  let request = 0;
-  let polling: number | undefined;
-  let rendered = "";
-  let draft: ReturnType<Composer["scheduleDraft"]> | undefined;
-  let cancelling = false;
+  const status = $("schedules-status");
+  let view: View | undefined;
+  const showing = (candidate: View) => view === candidate && dialog.open;
 
-  const branchLabel = ({ id, title }: { id: number; title: string }) => `Branch #${id} · ${title}`;
-  const still = (dialog: HTMLDialogElement, opened: number) => dialog.open && generation === opened;
-  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-close-schedules]")) {
-    button.addEventListener("click", () => button.closest("dialog")?.close());
+  function showActions(show: boolean) {
+    actions.hidden = !show;
+    more.ariaExpanded = String(show);
   }
-  function previewTime() {
-    const ms = Date.parse(when.value + "Z");
-    preview.textContent = Number.isFinite(ms) ? `Your time: ${localTime.format(ms)}` : "";
-  }
-  when.addEventListener("input", previewTime);
-  $("send-later").addEventListener("click", () => {
-    notice("");
-    const branch = current();
-    if (!branch) return;
-    try { draft = composer.scheduleDraft(); }
-    catch (problem) { notice((problem as Error).message); return; }
-    generation++;
-    $("schedule-branch").textContent = branchLabel(branch);
-    $("schedule-text").textContent = draft.content;
-    when.value = draft.retryAt?.slice(0, 16) ?? new Date(Date.now() + 60 * 60_000).toISOString().slice(0, 16);
-    error.textContent = "";
-    when.disabled = save.disabled = false;
-    previewTime();
-    sendDialog.showModal();
+  more.addEventListener("click", () => {
+    const show = actions.hidden;
+    showActions(show);
+    if (show) open.focus();
   });
-  $("schedule-form").addEventListener("submit", async event => {
-    event.preventDefault();
-    if (!draft || save.disabled) return;
-    const opened = generation;
-    error.textContent = "";
-    when.disabled = save.disabled = true;
+  for (const event of ["focusin", "pointerdown"]) {
+    document.addEventListener(event, event => {
+      if (!actions.hidden && !overflow.contains(event.target as Node)) showActions(false);
+    });
+  }
+  overflow.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || actions.hidden) return;
+    event.stopPropagation();
+    showActions(false);
+    more.focus();
+  });
+  close.addEventListener("click", () => dialog.close());
+
+  function busy(cancelling: boolean) {
+    for (const button of list.querySelectorAll("button[data-job]")) button.ariaDisabled = String(cancelling);
+  }
+
+  async function cancel(job: Schedule, opened: View) {
+    if (!showing(opened) || opened.cancelling) return;
+    opened.cancelling = true;
+    opened.reading = undefined; // A list fetched before the cancellation cannot confirm its outcome.
+    busy(true);
+    status.textContent = "Cancelling…";
+    let error: string | undefined;
     try {
-      // The editable fields are always UTC, including on a browser with a DST transition that day.
-      const job = await draft.submit(when.value + "Z");
-      if (!still(sendDialog, opened)) return;
-      sendDialog.close();
-      notice(job.status === "pending" ? `Scheduled prompt #${job.id} in branch #${job.branchId} for ${localTime.format(job.dueAt)}. Check Upcoming to manage it.`
-        : `Schedule #${job.id} already exists in branch #${job.branchId}: ${label(job)}. Check Upcoming for details.`);
+      await api(`${schedulesPath(opened.branch)}/${job.id}`, { method: "DELETE", signal: AbortSignal.timeout(8_000) });
     } catch (problem) {
-      if (!still(sendDialog, opened)) return;
-      error.textContent = (problem as Error).message;
-    } finally {
-      if (still(sendDialog, opened)) when.disabled = save.disabled = false;
+      error = `Could not confirm cancellation of #${job.id}: ${(problem as Error).message}. Check the list before retrying.`;
     }
-  });
+    if (!showing(opened)) return;
+    await refresh(opened, error ?? `Schedule #${job.id} cancelled.`);
+    if (!showing(opened)) return;
+    opened.cancelling = false;
+    busy(false);
+  }
 
-  function draw(jobs: Schedule[], branch: number, opened: number) {
+  function draw(jobs: Schedule[], opened: View) {
     const encoded = JSON.stringify(jobs);
-    if (rendered === encoded) return;
-    rendered = encoded;
+    if (opened.rendered === encoded) return;
+    opened.rendered = encoded;
     const focused = list.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.job : undefined;
     list.replaceChildren(...jobs.map(job => {
       const row = document.createElement("li");
       const heading = document.createElement("div");
       heading.className = "schedule-row-heading";
-      const time = document.createElement("time");
-      time.dateTime = new Date(job.dueAt).toISOString();
-      time.textContent = localTime.format(job.dueAt);
-      time.title = time.dateTime;
+      const summary = job.recurrence ? document.createElement("strong") : time(job.dueAt, undefined, job.displayTime);
+      if (job.recurrence) summary.textContent = job.displayTime ?? "Recurring schedule";
       const state = document.createElement("span");
       state.className = "schedule-state";
       state.textContent = `${label(job)}${job.late && job.status !== "pending" ? " · queued late" : ""} · #${job.id}`;
-      heading.append(time, state);
+      heading.append(summary, state);
       if (job.status === "pending") {
         const button = document.createElement("button");
         button.type = "button";
         button.dataset.job = String(job.id);
-        button.textContent = "Cancel";
-        button.setAttribute("aria-label", `Cancel schedule #${job.id}`);
-        button.addEventListener("click", async () => {
-          if (cancelling || !still(upcoming, opened)) return;
-          cancelling = true;
-          button.disabled = true;
-          listStatus.textContent = "Cancelling…";
-          try {
-            await api<Schedule>(`${schedulesPath(branch)}/${job.id}`, { method: "DELETE", signal: AbortSignal.timeout(8_000) });
-            if (still(upcoming, opened)) await refresh(branch, opened);
-          } catch (problem) {
-            if (!still(upcoming, opened)) return;
-            await refresh(branch, opened);
-            if (still(upcoming, opened)) listStatus.textContent = (problem as Error).message;
-          } finally {
-            if (still(upcoming, opened)) {
-              cancelling = false;
-              button.disabled = false;
-            }
-          }
-        });
+        button.textContent = job.recurrence ? "Cancel series" : "Cancel";
+        button.ariaLabel = job.recurrence ? `Cancel series for schedule #${job.id}` : `Cancel schedule #${job.id}`;
+        button.ariaDisabled = String(!!opened.cancelling);
+        button.addEventListener("click", () => { void cancel(job, opened); });
         heading.append(button);
+      }
+      row.append(heading);
+      if (job.recurrence && job.status === "pending") {
+        const next = document.createElement("p");
+        next.className = "schedule-state";
+        next.append("Next: ", time(job.dueAt, job.recurrence.zone));
+        row.append(next);
+      }
+      if (job.last) {
+        const last = document.createElement("p");
+        last.className = "schedule-state";
+        last.append("Last: ", time(job.last.dueAt, job.recurrence?.zone), ` · ${label(job.last)}`);
+        row.append(last);
       }
       const text = document.createElement("p");
       text.className = "schedule-text";
       text.textContent = job.content;
-      row.append(heading, text);
+      row.append(text);
       return row;
     }));
-    if (focused) (list.querySelector<HTMLElement>(`[data-job="${focused}"]`) ?? $("upcoming-close")).focus();
+    if (focused) (list.querySelector<HTMLElement>(`[data-job="${focused}"]`) ?? close).focus({ preventScroll: true });
   }
 
-  async function refresh(branch: number, opened: number) {
-    const seq = ++request;
-    polling = seq;
+  async function refresh(opened: View, result?: string) {
+    const reading = opened.reading = Symbol();
+    const latest = () => showing(opened) && opened.reading === reading;
+    let text: string;
     try {
-      const { jobs } = await api<{ jobs: Schedule[] }>(schedulesPath(branch), { signal: AbortSignal.timeout(8_000) });
-      if (!still(upcoming, opened) || seq !== request) return;
-      draw(jobs, branch, opened);
-      const text = jobs.length ? "" : "No scheduled prompts in this branch.";
-      if (listStatus.textContent !== text) listStatus.textContent = text;
+      const { jobs } = await api<{ jobs: Schedule[] }>(schedulesPath(opened.branch), { signal: AbortSignal.timeout(8_000) });
+      if (!latest()) return;
+      draw(jobs, opened);
+      text = jobs.length ? "" : "No scheduled prompts in this branch.";
     } catch (problem) {
-      if (still(upcoming, opened) && seq === request) listStatus.textContent = `Could not refresh schedules: ${(problem as Error).message}`;
-    } finally {
-      if (polling === seq) polling = undefined;
+      if (!latest()) return;
+      text = `Could not refresh schedules: ${(problem as Error).message}`;
     }
+    opened.reading = undefined;
+    text = [result, text].filter(Boolean).join(" ");
+    if (status.textContent !== text) status.textContent = text;
   }
-  $("upcoming").addEventListener("click", () => {
+
+  open.addEventListener("click", () => {
     const branch = current();
-    if (!branch) return;
-    cancelling = false;
-    const opened = ++generation;
-    rendered = "";
-    $("upcoming-branch").textContent = branchLabel(branch);
-    listStatus.textContent = "Loading schedules…";
+    if (!branch || dialog.open) return;
+    showActions(false);
+    more.focus(); // The dialog restores focus here, not to the now-hidden action.
+    view = { branch: branch.id };
+    $("schedules-branch").textContent = `Branch #${branch.id} · ${branch.title}`;
+    status.textContent = "Loading schedules…";
     list.replaceChildren();
-    upcoming.showModal();
-    void refresh(branch.id, opened);
+    dialog.showModal();
+    void refresh(view);
   });
   setInterval(() => {
-    const branch = current();
-    if (upcoming.open && branch && !cancelling && polling === undefined) void refresh(branch.id, generation);
+    if (dialog.open && view && !view.cancelling && view.reading === undefined) void refresh(view);
   }, 5_000);
 
   return { select() {
-    generation++;
-    sendDialog.close();
-    upcoming.close();
-    $("upcoming").toggleAttribute("disabled", !current());
+    if (actions.contains(document.activeElement)) more.focus();
+    showActions(false);
+    dialog.close();
+    view = undefined;
+    more.disabled = !current();
   } };
 }

@@ -2444,149 +2444,144 @@ test("the attachment picker keeps drafts and retries on their own branch; user c
   assert.deepEqual(browser.errors, []);
 });
 
-test("Send later and Upcoming keep exact text, separate drafts, and manage pending jobs while the branch is busy", { skip: !chrome, timeout: 60_000 }, async t => {
-  const dir = await fixture(t);
-  const sample = join(dir, "sample-garden-notes.txt");
-  await writeFile(sample, "Synthetic fixture notes about garden beds.\n");
+test("chat reviews schedules and branch overflow manages them while busy on desktop and phone", { skip: !chrome, timeout: 60_000 }, async t => {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
-  faux.setResponses([async () => {
-    entered.resolve();
-    await finish.promise;
-    return fauxAssistantMessage("The notes are ready for your next check-in.");
-  }, fauxAssistantMessage("Here are your next steps.")]);
-  let now = Date.parse("2030-11-02T18:00:00Z");
-  const host = await openHost(fauxConfig(dir), { models, now: () => now, scheduleClockCheckMs: 25 });
+  const content = "  Review the autumn garden plan.\nList three next steps for the <sample> beds.  ";
+  const once = "Check the seed inventory before ordering more.";
+  const recurringAsk = "Every weekday at 9 a.m. New York time, review the autumn garden plan and list three next steps for the sample beds.";
+  const oneShotAsk = "On November 5, 2030 at 4 p.m. New York time, check the seed inventory before ordering more.";
+  const busyAsk = "Summarize our garden notes so far.";
+  const zone = "America/New_York";
+  const call = (name: string, args: JsonObject) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+  const respond: FauxResponseFactory = async ({ messages }) => {
+    const last = messages.at(-1)!;
+    const text = messageText(last);
+    if (last.role === "user") {
+      if (text === recurringAsk) return call("schedule_prompt", { content, time: { kind: "recurring", pattern: "weekdays", time: "09:00", zone } });
+      if (text === oneShotAsk) return call("schedule_prompt", { content: once, time: { kind: "absolute", at: "2030-11-05T16:00:00-05:00", zone } });
+      if (text === "Confirm.") {
+        const proposal = messages.findLast(message => message.role === "toolResult" && message.toolName === "schedule_prompt")!;
+        return call("confirm_schedule", { proposalId: JSON.parse(messageText(proposal)).id });
+      }
+      if (text === busyAsk) { entered.resolve(); await finish.promise; }
+      return fauxAssistantMessage("Here are your next steps for the sample garden.");
+    }
+    if (last.role === "toolResult") {
+      assert.equal(last.isError, false, text);
+      const receipt = JSON.parse(text);
+      if (last.toolName === "schedule_prompt") return fauxAssistantMessage(
+        `I can queue this in **branch #${receipt.branchId} · Garden planning**.\n\n`
+        + `**${receipt.displayTime}**${receipt.recurrence ? `  \nFirst run: ${receipt.firstRun}` : ""}\n\n`
+        + "```text\n" + receipt.content + "\n```\n\n"
+        + "This is the time the prompt queues, not a reply deadline. Nothing is saved yet. Reply **confirm** to save it.");
+      if (last.toolName === "confirm_schedule") return fauxAssistantMessage(`Saved schedule #${receipt.id} in this branch.`);
+    }
+    return fauxAssistantMessage("Fixture complete.");
+  };
+  faux.setResponses(Array.from({ length: 20 }, () => respond));
+  let now = Date.parse("2030-11-01T18:00:00Z");
+  const host = await openHost(fauxConfig(await fixture(t)), { models, now: () => now, scheduleClockCheckMs: 25 });
   const api = await startApi(host, health, 0);
   t.after(async () => { finish.resolve(); await api.close(); await host.close(); });
   const garden = await host.newBranch("Garden planning");
   const reference = await host.newBranch("Reference notes");
   const branch = (await host.conversation(String(garden.id)))!;
-  await host.submit(branch, { type: "input", content: "Summarize the garden notes we already have." });
-  await entered.promise;
   const browser = await openBrowser(t);
-  await browser.viewport(1000, 640);
-  await browser.timezone("America/New_York");
+  await browser.viewport(1120, 920);
+  await browser.timezone(zone);
   const url = `http://127.0.0.1:${api.port}/#${garden.id}`;
   await browser.navigate(url);
-  await waitFor(browser, garden.title, state => state.current === garden.title && state.messages.length === 1);
+  await waitFor(browser, garden.title, state => state.current === garden.title);
   const input = `document.querySelector('#input')`;
   const draft = (value: string) => browser.evaluate(`${input}.value = ${JSON.stringify(value)}; ${input}.dispatchEvent(new Event('input'))`);
-  const draftValue = () => browser.evaluate<string>(`${input}.value`);
-  const go = async ({ id, title }: { id: number; title: string }) => {
-    await browser.evaluate(click(`li[data-branch="${id}"] .branch-item`));
-    await waitFor(browser, title, state => state.current === title);
+  const send = async (text: string) => { await draft(text); await activate(browser, "#send"); };
+  const composer = () => browser.evaluate<string[]>(`[...document.querySelectorAll('#composer button')].map(button => button.id).sort()`);
+  const focus = () => browser.evaluate<string>(`document.activeElement.id`);
+  const screenshot = async (name: string) => {
+    if (process.env.SCHEDULE_SCREENSHOTS) {
+      await browser.evaluate("document.fonts.ready.then(() => document.activeElement.blur())");
+      await browser.screenshot(join(process.env.SCHEDULE_SCREENSHOTS, name));
+    }
   };
-  const content = "  Review the autumn garden plan.\nList three next steps for the <sample> beds.  ";
-  await draft(content);
-  await browser.chooseFiles(() => activate(browser, "#attach"), [sample]);
-  await until(() => browser.evaluate(`document.querySelector('#draft-files').innerText.includes('sample-garden-notes.txt') && !document.querySelector('#draft-files').innerText.includes('Uploading')`));
-  await activate(browser, "#send-later");
-  assert.match(await browser.evaluate<string>(`document.querySelector('#notice').textContent`), /text only.*Remove/);
-  assert.equal(await browser.evaluate(`document.querySelector('#schedule-dialog').open`), false);
-  assert.equal(await draftValue(), content);
-  assert.ok(await browser.evaluate(`!document.querySelector('#draft-files').hidden`));
+  assert.deepEqual(await composer(), ["abort", "attach", "expand", "send"]);
+  await send(recurringAsk);
+  const reviewed = await waitFor(browser, "exact schedule review", state => state.messages.some(text => text.includes("Nothing is saved yet. Reply confirm")));
+  assert.ok(reviewed.messages.some(text => text.includes(`branch #${garden.id}`) && text.includes("Weekdays (Mon–Fri) at 09:00 (America/New_York)")
+    && text.includes("First run: 2030-11-04 09:00:00 UTC-05:00") && text.includes("List three next steps for the <sample> beds.")));
   assert.deepEqual((await host.listSchedules(branch)).jobs, []);
-  await activate(browser, "#draft-files button");
+  await branch.waitForIdle(ctx);
+  await screenshot("scheduled-prompt-chat.png");
+  await send("Confirm.");
+  const [{ id: seriesId, dueAt }] = await until(() => host.listSchedules(branch).then(result => result.jobs), jobs => jobs.length === 1);
+  await waitFor(browser, "saved series ID", state => state.messages.some(text => text.includes(`Saved schedule #${seriesId}`)));
+  assert.equal(dueAt, Date.parse("2030-11-04T14:00:00Z"));
+  await send(oneShotAsk);
+  await waitFor(browser, "one-shot review", state => state.messages.some(text => text.includes("2030-11-05 16:00:00 UTC-05:00") && text.includes(once)));
+  await branch.waitForIdle(ctx);
+  await send("Confirm.");
+  const [, oneShot] = await until(() => host.listSchedules(branch).then(result => result.jobs), jobs => jobs.length === 2);
+  await waitFor(browser, "saved one-shot ID", state => state.messages.some(text => text.includes(`Saved schedule #${oneShot.id}`)));
 
-  await browser.evaluate(`{
-    const normal = fetch;
-    window.schedulePosts = [];
-    window.fetch = async (url, init) => {
-      const response = await normal(url, init);
-      if (String(url).endsWith('/schedules') && init?.method === 'POST' && window.schedulePosts.length < 2) {
-        window.schedulePosts.push(JSON.parse(init.body));
-        await new Promise(resolve => { window.releaseSchedule = resolve; });
-        if (window.schedulePosts.length === 1) return new Response('truncated fixture receipt', { status: response.status });
-      }
-      return response;
-    };
-  }`);
-  // This is the repeated wall-clock hour in New York, but the fields always mean UTC, not local time.
-  const utc = "2030-11-03T01:30";
-  const fillWhen = (value: string) => browser.evaluate(`{
-    const field = document.querySelector('#schedule-time');
-    field.value = ${JSON.stringify(value)};
-    field.dispatchEvent(new Event('input'));
-  }`);
-  await activate(browser, "#send-later");
-  await fillWhen(utc);
-  assert.match(await browser.evaluate<string>(`document.querySelector('#schedule-local').textContent`), /Nov 2, 2030.*9:30.*GMT-4/);
-  assert.match(await browser.evaluate<string>(`document.querySelector('#schedule-branch').textContent`), new RegExp(`^Branch #${garden.id} · Garden planning$`));
-  assert.equal(await browser.evaluate(`document.querySelector('#schedule-text').textContent`), content);
-  if (process.env.SCHEDULE_SCREENSHOTS) {
-    await browser.evaluate("document.fonts.ready.then(() => document.activeElement.blur())");
-    await browser.screenshot(join(process.env.SCHEDULE_SCREENSHOTS, "scheduled-prompt-compose.png"));
-  }
-  await browser.evaluate(`${click("#schedule-save")}; ${click("#schedule-save")}`);
-  await until(() => browser.evaluate(`window.schedulePosts.length === 1 && typeof window.releaseSchedule === 'function'`));
+  // Keyboard-only disclosure and dialog, including focus return and branch-scoped reads.
+  await browser.evaluate("document.querySelector('#branch-more').focus()");
+  await browser.key("Enter");
+  assert.equal(await focus(), "schedules");
+  assert.equal(await browser.evaluate(`document.querySelector('#branch-more').ariaExpanded`), "true");
   await browser.key("Escape");
-  assert.equal(await browser.evaluate(`document.querySelector('#schedule-dialog').open`), false);
-  await browser.evaluate("window.releaseSchedule(); window.releaseSchedule = undefined;");
-  await until(() => browser.evaluate(`document.querySelector('#draft-status').textContent.includes('No save confirmation')`));
-  assert.equal(await draftValue(), content, "an unreadable success receipt cannot clear the draft");
-  const [original] = (await host.listSchedules(branch)).jobs;
-  assert.equal(original.content, content);
-  assert.equal(original.dueAt, Date.parse(utc + "Z"));
-  assert.equal(original.status, "pending");
-
-  await activate(browser, "#send-later");
-  assert.equal(await browser.evaluate(`document.querySelector('#schedule-time').value`), utc);
-  await activate(browser, "#schedule-save");
-  await until(() => browser.evaluate(`window.schedulePosts.length === 2 && typeof window.releaseSchedule === 'function'`));
-  const posted = await browser.evaluate<unknown[]>("window.schedulePosts");
-  assert.deepEqual(posted[1], posted[0]);
-  await browser.key("Escape");
-  await go(reference);
-  assert.equal(await draftValue(), "", "the in-flight draft stays on the destination branch");
-  await draft("Independent draft on another branch");
-  await go(garden);
-  await draft("A newer draft in the original branch");
-  await browser.evaluate("window.releaseSchedule()");
-  await until(() => browser.evaluate(`!document.querySelector('#send-later').disabled`));
-  assert.equal(await draftValue(), "A newer draft in the original branch");
-  await go(reference);
-  assert.equal(await draftValue(), "Independent draft on another branch");
-  await go(garden);
-  assert.deepEqual((await host.listSchedules(branch)).jobs, [original]);
-
-  await draft("Start a second garden checklist.");
-  await activate(browser, "#send-later");
-  await fillWhen("2030-11-04T10:00");
-  await activate(browser, "#schedule-save");
-  await until(() => browser.evaluate(`!document.querySelector('#schedule-dialog').open && document.querySelector('#input').value === ''`));
-  const second = (await host.listSchedules(branch)).jobs.find(job => job.id !== original.id)!;
-  assert.equal(faux.state.callCount, 1, "scheduling made no inference while the first turn was running");
-  await activate(browser, "#upcoming");
+  assert.equal(await focus(), "branch-more");
+  await browser.key("Enter");
+  await browser.key("Enter");
+  assert.equal(await focus(), "schedules-close");
   const jobs = () => browser.evaluate<string>(`document.querySelector('#schedule-jobs').textContent`);
-  await until(jobs, text => text.includes("Start a second garden checklist"));
-  assert.match(await jobs(), /Nov 2, 2030.*GMT-4.*Pending/);
+  await until(jobs, text => text.includes(once));
   assert.equal(await browser.evaluate(`document.querySelector('#schedule-jobs sample')`), null);
-  await activate(browser, `button[data-job="${second.id}"]`);
-  await until(jobs, text => text.includes("Cancelled"));
-  assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === second.id)?.status, "cancelled");
-  if (process.env.SCHEDULE_SCREENSHOTS) {
-    await browser.viewport(390, 660);
-    await browser.emulateTouch();
-    await browser.evaluate("document.fonts.ready.then(() => document.activeElement.blur())");
-    await browser.screenshot(join(process.env.SCHEDULE_SCREENSHOTS, "scheduled-prompt-upcoming.png"));
-  }
+  await browser.key("Escape");
+  assert.equal(await focus(), "branch-more");
+  await activate(browser, `li[data-branch="${reference.id}"] .branch-item`);
+  await waitFor(browser, reference.title, state => state.current === reference.title);
+  await activate(browser, "#branch-more");
+  await activate(browser, "#schedules");
+  await until(() => browser.evaluate(`document.querySelector('#schedules-status').textContent.includes('No scheduled prompts')`));
+  assert.equal(await jobs(), "");
+  await browser.key("Escape");
+  await activate(browser, `li[data-branch="${garden.id}"] .branch-item`);
+  await waitFor(browser, garden.title, state => state.current === garden.title);
 
-  now = original.dueAt + 5_000; // Simulate a wall-clock jump without triggering or re-arming the Durable timer.
-  await until(async () => (await host.listSchedules(branch)).jobs.some(job => job.id === original.id && job.status === "queued"));
-  assert.equal(faux.state.callCount, 1);
-  await until(jobs, text => text.includes("Queued · waiting for the next turn") && text.includes("queued late"));
-  assert.ok(!(await browser.evaluate<Shown>(shown)).messages.some(text => text.includes("autumn garden")));
-  await activate(browser, "#upcoming-close");
-  finish.resolve();
+  // Simulate a wall-time jump without firing or re-arming Durable's ordinary timer.
+  now = dueAt + 5_000;
   const card = () => browser.evaluate<{ label: string; body: string; markup: number }>(`(() => {
-    const card = Array.from(document.querySelectorAll('#entries .user')).find(node => node.querySelector('.role').textContent === 'Scheduled prompt');
-    return card && { label: card.querySelector('.role').textContent, body: card.querySelector('.card-body').textContent, markup: card.querySelectorAll('sample').length };
+    const node = Array.from(document.querySelectorAll('#entries .user')).find(card => card.querySelector('.role').textContent === 'Scheduled prompt');
+    return node && { label: node.querySelector('.role').textContent, body: node.querySelector('.card-body').textContent, markup: node.querySelectorAll('sample').length };
   })()`);
   assert.deepEqual(await until(card), { label: "Scheduled prompt", body: content, markup: 0 });
+  await branch.waitForIdle(ctx);
+  await browser.viewport(390, 660);
+  await browser.emulateTouch();
+  assert.deepEqual(await composer(), ["abort", "attach", "expand", "send"]);
+  await send(busyAsk);
+  await entered.promise;
+  await draft("Unsent garden note");
+  await activate(browser, "#branch-more");
+  await activate(browser, "#schedules");
+  await until(jobs, text => text.includes("Submitted to chat") && text.includes(once));
+  assert.match(await jobs(), /Weekdays \(Mon–Fri\) at 09:00 \(America\/New_York\).*Pending · #\d+.*Next: Nov 5, 2030.*GMT-5.*Last: Nov 4, 2030/s);
+  assert.match(await browser.evaluate<string>(`document.querySelector('#schedules-branch').textContent`), new RegExp(`Branch #${garden.id} · Garden planning`));
+  assert.equal(await browser.evaluate(`document.querySelector('#schedules-dialog').getBoundingClientRect().right <= innerWidth`), true);
+  await screenshot("scheduled-prompt-upcoming.png");
+  const modelCalls = faux.state.callCount;
+  await activate(browser, `button[data-job="${seriesId}"]`);
+  await until(jobs, text => text.includes(`Cancelled · #${seriesId}`));
+  assert.equal(faux.state.callCount, modelCalls);
+  assert.equal((await host.branch(branch)).busy, true);
+  assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === seriesId)?.last?.status, "submitted");
+  await activate(browser, "#schedules-close");
+  assert.equal(await browser.evaluate(`${input}.value`), "Unsent garden note");
+  finish.resolve();
+  await branch.waitForIdle(ctx);
   await browser.navigate("about:blank");
   await browser.navigate(url);
   assert.deepEqual(await until(card), { label: "Scheduled prompt", body: content, markup: 0 });

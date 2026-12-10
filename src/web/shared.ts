@@ -26,6 +26,14 @@ export type Schedule = {
   submissionId?: number;
   entryId?: number;
   unanswered?: boolean;
+  displayTime?: string;
+  recurrence?: { pattern: "daily" | "weekdays" | "weekly"; weekday?: number; time: string; zone: string; startDate?: string };
+  last?: {
+    dueAt: number;
+    status: "queued" | "submitted" | "not_posted" | "skipped_late" | "skipped_unavailable" | "skipped_queued";
+    admittedAt?: number;
+    unanswered?: boolean;
+  };
 };
 
 export function scheduledFor(entry: Pick<EntryRecord, "kind" | "data">): number | undefined {

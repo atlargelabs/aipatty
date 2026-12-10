@@ -112,6 +112,20 @@ main {
 .picker-group label { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 #controls :is(select, button) { min-height: 36px; }
 #controls select { max-width: 14rem; color: var(--pine); font-size: 1rem; }
+#branch-overflow { position: relative; }
+#branch-more { width: 36px; padding: 0; font-size: 1rem; }
+#branch-more[aria-expanded="true"] { background: var(--quiet); }
+#branch-more-actions {
+  position: absolute;
+  inset: calc(100% + 4px) 0 auto auto;
+  z-index: 1;
+  padding: 4px;
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+  background: var(--paper);
+  box-shadow: 0 4px 12px #16251d30;
+}
+#branch-more-actions button { border-color: transparent; }
 #notice, #card-notice { padding: 8px var(--chat-gutter); background: var(--danger-fill); color: var(--danger); white-space: pre-line; overflow-wrap: anywhere; }
 #notice.copy-draft { max-height: min(24dvh, 10rem); overflow: auto; white-space: pre-wrap; }
 #transcript { flex: 1; overflow: auto; padding: 16px var(--chat-gutter); }
@@ -173,16 +187,9 @@ main {
 .math-display { display: block; overflow-x: auto; padding-block: .5em; white-space: pre-wrap; }
 .math-display > .katex-display { width: max-content; min-width: 100%; margin: 0; }
 #card-header:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px 16px; border-bottom: 1px solid var(--line); }
-#composer {
-  display: grid;
-  grid-template: "later actions" auto "draft actions" minmax(0, 1fr) / minmax(0, 1fr) auto;
-  gap: 4px 8px;
-  border-top: 1px solid var(--line);
-}
-#draft { grid-area: draft; display: flex; flex-direction: column; min-width: 0; }
+#composer { display: flex; gap: 8px; border-top: 1px solid var(--line); }
+#draft { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #composer textarea { flex: 1; min-width: 0; min-height: 2.4rem; padding: 8px; font-size: 1rem; resize: none; }
-.schedule-actions { grid-area: later; align-self: end; display: flex; gap: 4px; }
-.schedule-actions button { min-height: 34px; padding-inline: 8px; font-size: .8125rem; }
 .schedule-dialog {
   width: min(32rem, calc(100% - 24px));
   max-height: calc(100dvh - 24px);
@@ -196,20 +203,16 @@ main {
 .schedule-dialog::backdrop { background: #16251d80; }
 .schedule-dialog h2 { margin: 0; font-size: 1.25rem; }
 .schedule-dialog p { margin: 6px 0; }
-.schedule-dialog label { display: block; margin-top: 12px; font-weight: 600; }
-#schedule-time { max-width: 100%; min-height: 40px; margin-top: 4px; padding: 4px 8px; font-size: 1rem; }
 .schedule-branch { font-weight: 600; }
 .schedule-help, .schedule-state { color: var(--muted); font-size: .8125rem; }
 .schedule-text { max-height: 9rem; padding: 6px 8px; overflow: auto; white-space: pre-wrap; background: var(--quiet); border-radius: 4px; }
-#schedule-error { color: var(--danger); }
-.schedule-dialog footer, .schedule-row-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
-.schedule-dialog footer { justify-content: flex-end; margin-top: 12px; }
-.schedule-dialog button { min-height: 36px; }
-#schedule-save { background: var(--pine); color: var(--chalk); }
-#upcoming-close, .schedule-row-heading button { margin-inline-start: auto; }
+.schedule-row-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.schedule-row-heading button { min-height: 36px; margin-inline-start: auto; }
+.schedule-row-heading button[aria-disabled="true"] { opacity: .62; cursor: default; }
+#schedules-status:empty { margin: 0; }
 #schedule-jobs { list-style: none; margin: 0; padding: 0; }
 #schedule-jobs li { padding: 8px 0 2px; border-top: 1px solid var(--line); }
-#schedule-jobs time { font-weight: 600; font-size: .875rem; }
+#schedule-jobs .schedule-row-heading :is(time, strong) { font-weight: 600; font-size: .875rem; }
 #draft-files, .sent-files {
   list-style: none;
   display: flex;
@@ -243,7 +246,6 @@ main {
   max-height: min(40dvh, 20rem);
 }
 #actions {
-  grid-area: actions;
   align-self: end;
   display: grid;
   grid-template-columns: repeat(2, 45px);
@@ -346,9 +348,9 @@ main {
 @media (orientation: landscape) and (max-height: 450px) {
   /* Reserve a right-hand rail: the square can rise above the compact draft without covering any messages. */
   #composer, #transcript { padding-inline-end: calc(var(--chat-gutter) + 100px); }
-  #composer { position: relative; min-height: 53px; grid-template: "draft later" minmax(0, 1fr) / minmax(0, 1fr) auto; }
+  #composer { position: relative; min-height: 53px; }
   #transcript { padding-block: 4px; }
-  #actions { grid-area: auto; position: absolute; inset-inline-end: var(--chat-gutter); inset-block-end: 4px; }
+  #actions { position: absolute; inset-inline-end: var(--chat-gutter); inset-block-end: 4px; }
   #draft-files, #draft-status { max-height: 36px; }
   #composer:has(#expand[aria-expanded="true"]) { max-height: max(6.5rem, 34dvh); }
 }
@@ -362,7 +364,12 @@ main {
   .branch-actions { gap: 4px; }
   #controls :is(select, button) { padding-inline: 6px; }
 }
+@media (max-width: 340px) {
+  .branch-actions { gap: 4px; }
+  .branch-actions > button { padding-inline: 6px; }
+}
 @media (pointer: coarse) {
-  #controls :is(select, button), .branch-item, .schedule-actions button, .schedule-dialog button { min-height: 44px; }
+  #controls :is(select, button), .branch-item, .schedule-dialog button { min-height: 44px; }
+  #branch-more { width: 44px; }
   .card-head .icon-button { width: 44px; height: 44px; }
 }

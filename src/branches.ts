@@ -1,10 +1,13 @@
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { defineDoc, type ModelRef, type TaskId } from "@earendil-works/pi-durable";
+import { defineDoc, type ModelRef, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 
 export const thinkingLevels: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** aipatty's own per-branch state. A fork's `init` writes its title and copies its parent's app list. */
-export const BranchDoc = defineDoc<{ title: string; apps: string[]; archived?: boolean; recentSchedules?: TaskId[] }>({
+export const BranchDoc = defineDoc<{
+  title: string; apps: string[]; archived?: boolean; recentSchedules?: TaskId[];
+  scheduleReview?: { id: string; from: SubmissionId; interrupted?: boolean };
+}>({
   kind: "aipatty.branch",
   version: 1,
   scope: "conversation",

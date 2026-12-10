@@ -220,10 +220,11 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   the same Durable transaction as admission. Files promote to the globally unique entry ID on placement;
   download and the agent's local path lookup check the message's branch ancestry.
   See [retention and limits](INSTALL.md#chat-attachments).
-- **Scheduled prompts:** **Send later**, **Upcoming** and an explicitly authorized, current-branch tool share the
-  same server operations. Background Durable tasks and source receipts stay in SQLite. Admission is a normal
-  follow-up with a stable request ID; cancelling or archiving only affects work not yet admitted. No inheritance
-  of jobs by forks, no OS scheduler, and no recurrence, edits, attachments or external notifications in v1.
+- **Scheduled prompts:** chat prepares an immutable review and requires a later, matching operator reply before
+  arming. **⋯ → Schedules** lists or cancels without a model turn. One background Durable task per schedule stays
+  in SQLite; recurring tasks keep one next due time and admit a normal follow-up with an occurrence-specific request
+  ID in the same commit that advances the cursor. No backfill, fork inheritance, OS scheduler, edits, attachments
+  or external notifications.
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
   must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match,
