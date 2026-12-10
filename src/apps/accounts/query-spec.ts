@@ -28,6 +28,7 @@ export const maxQueryBytes = 64 * 1024;
 export const maxSqliteValueBytes = 1024 * 1024;
 export const queryDeadlineMs = 2000;
 export const queryMemoryBytes = 32 * 1024 * 1024;
+export const queryLinuxDataKiB = 256 * 1024;
 
 export const queryErrors = {
   invalid: "Use one SQLite SELECT or WITH … SELECT on Accounts tables, with supported functions, no bind parameters and no statements after the query.",

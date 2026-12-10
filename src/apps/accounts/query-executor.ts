@@ -24,8 +24,12 @@ function execute({ sql, path }: { sql: string; path: string }) {
     throw new QueryError("unavailable");
   }
   db.exec("PRAGMA temp_store = MEMORY; PRAGMA trusted_schema = OFF; PRAGMA mmap_size = 0; PRAGMA threads = 0; PRAGMA query_only = ON;");
-  // A build with TEMP_STORE=0 ignores temp_store even if the readback says MEMORY.
-  if (!db.prepare("PRAGMA compile_options").all().some(row => /^TEMP_STORE=[123]$/u.test(String(row.compile_options))) ||
+  const options = db.prepare("PRAGMA compile_options").all().map(row => String(row.compile_options));
+  // SQLite reports the configured hard_heap_limit even if memory accounting is disabled.
+  // Only the Linux launcher has an independent native heap cap for those builds.
+  // Likewise, TEMP_STORE=0 ignores temp_store even when the readback says MEMORY.
+  if ((process.platform !== "linux" && options.includes("DEFAULT_MEMSTATUS=0")) ||
+      !options.some(option => /^TEMP_STORE=[123]$/u.test(option)) ||
       db.prepare("PRAGMA temp_store").get()?.temp_store !== 2 ||
       db.prepare("PRAGMA trusted_schema").get()?.trusted_schema !== 0 ||
       db.prepare("PRAGMA query_only").get()?.query_only !== 1) throw new QueryError("unavailable");

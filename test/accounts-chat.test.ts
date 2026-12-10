@@ -5,7 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { classificationProposals, maxProposalRows, proposalIdSelect, proposalLifetimeSeconds } from "../src/apps/accounts/proposal.ts";
 import { accountsQuery } from "../src/apps/accounts/query.ts";
-import { maxQueryColumns, maxQueryRows, maxSqlBytes, maxSqliteValueBytes, queryErrors } from "../src/apps/accounts/query-spec.ts";
+import { maxQueryColumns, maxQueryRows, maxSqlBytes, maxSqliteValueBytes, queryErrors,
+  queryLinuxDataKiB, queryMemoryBytes } from "../src/apps/accounts/query-spec.ts";
 import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
 import { fixture } from "./helpers.ts";
 
@@ -144,9 +145,11 @@ test("Accounts SQL has typed, bounded results and no partial replies on output o
   }
   assert.deepEqual((await run(`SELECT hex(value), CAST(9007199254740993 AS TEXT), NULL, 1.5, 7 FROM fixture_blob`)).rows,
     [["00FF42", "9007199254740993", null, 1.5, 7]]);
-  // Materialize real bytes in the temp b-tree; SQLite can represent zeroblob() without allocating its payload.
-  await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 1000),
-    buffers AS MATERIALIZED (SELECT n, randomblob(131072) AS b FROM seq)
+  // Store real bytes (not lazy zero BLOBs) in memory above the applicable SQLite or Linux allocator ceiling.
+  const heapLimit = process.platform === "linux" ? queryLinuxDataKiB * 1024 : queryMemoryBytes;
+  const blobBytes = 128 * 1024;
+  await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < ${2 * heapLimit / blobBytes}),
+    buffers AS MATERIALIZED (SELECT n, randomblob(${blobBytes}) AS b FROM seq)
     SELECT 'first row' UNION ALL SELECT sum(length(b)) FROM buffers` }), { message: queryErrors.work });
   await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq)
     SELECT 'first row' UNION ALL SELECT sum(n) FROM seq` }), { message: queryErrors.work });

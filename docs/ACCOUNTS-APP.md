@@ -254,7 +254,10 @@ temp or attached databases, extensions, stored views, or virtual/table-valued so
 
 The disposable Node 26 process opens `accounts.sqlite` read-only, reads committed changes in the live WAL, and uses
 SQLite's query-only mode and authorizer as independent checks. SQL cannot choose the file. Temporary query storage is
-in memory, and each call has a two-second deadline, a 32 MiB SQLite heap cap and a 1 MiB SQLite value/record limit.
+in memory, and each call has a two-second deadline and a 1 MiB SQLite value/record limit. The SQLite heap cap is
+32 MiB where the build enables memory accounting (e.g. on macOS with Homebrew Node). Linux also caps the child's
+writable data memory at 256 MiB, including native SQLite allocations in stock Node builds that disable SQLite memory
+accounting. Elsewhere, reads fail closed without SQLite memory accounting. These are allocation limits, not RSS caps.
 One query runs at a time. SQL is capped at 4 KiB UTF-8. Results have `columns` and ordered `rows` arrays, so repeated
 labels don't overwrite data. Up to 100 rows, 24 columns, 1,200 cells, 4 KiB per cell/label and 64 KiB of encoded JSON
 are returned. Cells can be text, null, finite numbers or safe integers. Use `CAST(... AS TEXT)` for larger integers and

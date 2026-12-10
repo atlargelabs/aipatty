@@ -298,9 +298,11 @@ Once the running release includes Accounts, visit `/apps/accounts/` on aipatty's
 `/connect accounts` while the chosen branch is idle and follow its **Accounts** link. [The Accounts guide](ACCOUNTS-APP.md)
 describes how to preview a batch of local CSVs and searchable PDFs, confirm it in one action, and apply exact or regex
 matching rules to existing Unassigned transactions or future imports. The connected SQL tool uses the installed Node's
-SQLite runtime (Node 26 or newer) and needs no additional setup. After upgrading, it replaces chat summaries and scoped
-SQL with a single `accounts_query_sql` tool taking only `sql`. Existing connected branches require no reconnect or data
-migration. Old examples using `ledger` or tool-level currency/date filters need rewriting against the actual tables;
+SQLite runtime (Node 26 or newer). On macOS, use a build with SQLite memory accounting enabled, such as Homebrew Node.
+The chat read tool reports unavailable if it cannot enforce its memory limit; the private app still works. On Linux the
+executor also uses an OS allocation limit, so stock Node works even when SQLite accounting is disabled. After upgrading,
+a single `accounts_query_sql` tool taking only `sql` replaces chat summaries and scoped SQL. Existing connected branches
+require no reconnect or data migration. Old examples using `ledger` or tool-level currency/date filters need rewriting against the actual tables;
 [see the query guide](ACCOUNTS-APP.md#query-with-sql). Directly requested results can now contain original ledger fields
 and reach the model and chat history. Private browsing, reports, attachment rules and PDF consent are unchanged.
 Review chat-staged classification edits under **Accounts → Proposals**; pending edits do not survive a restart.
