@@ -343,8 +343,8 @@ queue, skip and failure states, not reply completion. If the browser cannot form
 the instant in UTC. A failed schedule has no future runs: check the server log by task ID and schedule it again in
 chat if needed. Cancelling a series or archiving a branch stops future occurrences; already queued prompts follow
 normal **Abort** rules. Delivered text is labelled **Scheduled prompt** in the browser, CLI, and branch reads. The
-browser renders it as text, not Markdown; the CLI escapes control characters for terminal display. Forks can inherit
-existing messages, not schedules or approvals.
+browser renders it as text, not Markdown; the CLI and `read_branch` escape control characters in scheduled text
+for terminal display. Forks can inherit existing messages, not schedules or approvals.
 
 One-shots queue once when possible, even if late. Recurrences keep local wall time in the chosen IANA zone: a
 spring-forward gap is skipped and a repeated fall-back hour runs once at the earlier instant. A slot over one minute
