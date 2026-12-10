@@ -31,8 +31,8 @@ function output(value: unknown) {
 const queryInput = obj({ sql: str({ minLength: 1, maxLength: maxSqlBytes }) });
 const validQuery = compile(queryInput);
 
-export function accountsTools(dataDir: string, proposals: ReturnType<typeof classificationProposals>): ToolRegistration[] {
-  const query = accountsQuery(dataDir);
+export function accountsTools(databasePath: string, proposals: ReturnType<typeof classificationProposals>): ToolRegistration[] {
+  const query = accountsQuery(databasePath);
   return [
     defineTool({ name: "accounts_query_sql", parameters: queryInput, callers: ["model"], outputLimits: { maxBytes: maxQueryBytes + 1024 },
       description: `Advanced read-only Accounts SQL, only on direct request: one SQLite SELECT (CTEs, joins, aggregates and windows OK) on the actual ledger tables, including private fields and sqlite_schema. Its SQL and results can go to the model provider and chat history. Filter to only what's needed; never add amounts across currencies. No pragmas, virtual/table-valued sources, writes or attach. Returns column labels and typed row arrays, up to ${maxQueryRows} rows. For a count over a named CTE, select 1 AS n in the CTE and COUNT(n) instead of COUNT(*).`,

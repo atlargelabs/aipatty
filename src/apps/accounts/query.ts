@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AccountsError } from "./model.ts";
 import { maxQueryBytes, maxSqlBytes, queryDeadlineMs, queryErrors, type QueryFailure } from "./query-spec.ts";
@@ -33,8 +32,7 @@ function run(payload: string): Promise<string> {
   });
 }
 
-export function accountsQuery(dataDir: string) {
-  const path = resolve(dataDir, "accounts.sqlite");
+export function accountsQuery(path: string) {
   let running = false;
   return async (input: Record<string, unknown>) => {
     const { sql } = input;

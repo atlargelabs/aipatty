@@ -31,7 +31,7 @@ async function setup(t: TestContext, now?: () => number) {
   importRows(store, exampleRows);
   const proposals = classificationProposals(store, now);
   t.after(() => { proposals.clear(); store.close(); });
-  const query = accountsQuery(dir);
+  const query = accountsQuery(store.path);
   const run = async (sql: string) => JSON.parse(await query({ sql }));
   const selectIds = async () => (await run(`${proposalIdSelect} ORDER BY t.id LIMIT 10`)).rows.map(([id]: [string]) => id) as string[];
   const ids = await selectIds();
@@ -121,8 +121,9 @@ test("Accounts SQL rejects writes, external sources and multiple statements with
   assert.deepEqual(ledger(), before);
   assert.deepEqual(external.prepare("SELECT text FROM external_data").get()?.text, "Synthetic external data");
   await assert.rejects(stat(output), { code: "ENOENT" });
-  await assert.rejects(accountsQuery(join(dir, "missing"))({ sql: "SELECT 1" }), { message: queryErrors.unavailable });
-  await assert.rejects(stat(join(dir, "missing")), { code: "ENOENT" });
+  const missing = join(dir, "missing.sqlite");
+  await assert.rejects(accountsQuery(missing)({ sql: "SELECT 1" }), { message: queryErrors.unavailable });
+  await assert.rejects(stat(missing), { code: "ENOENT" });
 });
 
 test("Accounts SQL has typed, bounded results and no partial replies on output or work limits", { timeout: 15_000 }, async t => {
@@ -143,8 +144,9 @@ test("Accounts SQL has typed, bounded results and no partial replies on output o
   }
   assert.deepEqual((await run(`SELECT hex(value), CAST(9007199254740993 AS TEXT), NULL, 1.5, 7 FROM fixture_blob`)).rows,
     [["00FF42", "9007199254740993", null, 1.5, 7]]);
+  // Materialize real bytes in the temp b-tree; SQLite can represent zeroblob() without allocating its payload.
   await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 1000),
-    buffers AS MATERIALIZED (SELECT n, zeroblob(131072) AS b FROM seq)
+    buffers AS MATERIALIZED (SELECT n, randomblob(131072) AS b FROM seq)
     SELECT 'first row' UNION ALL SELECT sum(length(b)) FROM buffers` }), { message: queryErrors.work });
   await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq)
     SELECT 'first row' UNION ALL SELECT sum(n) FROM seq` }), { message: queryErrors.work });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
 import { AccountsError, categoryPair, classification, currency, key, maxLedger, missingCategory, name, needsReviewSQL, unassigned,
@@ -122,7 +122,8 @@ function scoped(value: Record<string, unknown>, requireCurrency = true) {
 }
 
 export function openAccountsStore(dir: string) {
-  const db = new DatabaseSync(join(dir, "accounts.sqlite"));
+  const path = resolve(dir, "accounts.sqlite");
+  const db = new DatabaseSync(path);
   try {
     db.exec("PRAGMA journal_mode = WAL;");
     atomic(() => {
@@ -546,7 +547,7 @@ export function openAccountsStore(dir: string) {
     });
   }
 
-  return { accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
+  return { path, accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
     ledger, reportRows, draftClassification, applyClassification,
     editPreview, edit, rules, rulePreview, editRule, pauseRule, reset,
     close: () => db.close() };
