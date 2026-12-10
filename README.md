@@ -347,8 +347,9 @@ disclosed model only after you opt in. Each PDF has a five-minute server deadlin
 limits. There is no bank connection or automatic upload. In a connected branch, `accounts_query_sql` reads the ledger on
 request without a second confirmation. SQL and results, including original bank descriptions, payment types, bank IDs and
 merchant fields, may reach the model provider and chat history. Use the private app for anything you don't want in chat.
-The separate classification tool can stage edits but cannot approve them. Review and approve or reject in **Accounts → Proposals**, using the
-existing private host access. See the [connected-chat privacy guidance](docs/ACCOUNTS-APP.md#in-accounts-connected-chat)
+Separate tools can stage individual classification edits or [batches of exact and regex rules](docs/ACCOUNTS-APP.md#propose-a-batch-of-rules),
+with independent options to apply to existing Unassigned matches and save for future imports. Review and approve or reject
+in **Accounts → Proposals**, using the existing private host access. Nothing is written through chat. See the [connected-chat privacy guidance](docs/ACCOUNTS-APP.md#in-accounts-connected-chat)
 for the separate statement attachment rules. The ledger is not in the `/upgrade` backup.
 
 ## Pages

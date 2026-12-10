@@ -6,7 +6,7 @@ import { maxBatchCsvBytes, maxBatchFiles, maxCsvBytes, maxImportRows } from "./c
 import { AccountsError, currencies, kinds, taxonomy } from "./model.ts";
 import { page } from "./page.ts";
 import { pdfImport } from "./pdf.ts";
-import { classificationProposals } from "./proposal.ts";
+import { accountsProposals } from "./proposal.ts";
 import { blocks, totals, trend } from "./report.ts";
 import { openAccountsStore } from "./store.ts";
 import { instructions, accountsTools } from "./tools.ts";
@@ -22,7 +22,7 @@ export const accountsApp: ConnectedApp = {
   instructions,
   open({ dataDir, chat }) {
     const store = openAccountsStore(dataDir);
-    const proposals = classificationProposals(store);
+    const proposals = accountsProposals(store);
     const extractPdf = pdfImport(chat, store.checkImportAccount);
     try {
       return {

@@ -3069,7 +3069,7 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   assert.deepEqual(browser.errors, []);
 });
 
-test("Accounts proposals show exact private before/after values and require an explicit browser decision", { skip: !chrome, timeout: 60_000 }, async t => {
+test("Accounts proposals show private individual edits and a mixed rule batch for explicit browser approval", { skip: !chrome, timeout: 60_000 }, async t => {
   const models = createModels(), faux = fauxProvider();
   models.setProvider(faux.provider);
   const dir = await fixture(t);
@@ -3097,7 +3097,7 @@ test("Accounts proposals show exact private before/after values and require an e
   });
   assert.equal(connected.status, 202);
   const turn = async (name: string, args: JsonObject, id: string) => {
-    const reply = name === "accounts_propose_classification" ? "Open [Accounts](/apps/accounts/) and select **Proposals**." : "Done.";
+    const reply = name.startsWith("accounts_propose_") ? "Open [Accounts](/apps/accounts/) and select **Proposals**." : "Done.";
     faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args, { id })], { stopReason: "toolUse" }), fauxAssistantMessage(reply)]);
     const submission = await host.submit(branch, { type: "input", content: "Synthetic Accounts chat request" });
     assert.equal((await submission.wait(ctx)).status, "done");
@@ -3144,6 +3144,67 @@ test("Accounts proposals show exact private before/after values and require an e
   const { row } = await request("transactions/1");
   assert.deepEqual([row.details, row.kind, row.category, row.subcategory, row.merchant, row.provenance, row.revision],
     ["Fixture statement text", "transfer", null, null, "<em>New example</em>", "approved", 2]);
+  async function importFixture(csvRows: string[]) {
+    const fixture = { ...file, csv: `date,details,amount,transaction_id\n${csvRows.join("\n")}` };
+    const { token } = await request("import/preview", "POST", fixture);
+    await request("import/commit", "POST", { ...fixture, token });
+  }
+  await importFixture([
+    "2026-02-01,<b>Fixture Market</b>,-5,market-anchor", "2026-02-01,Fixture Cafe 1,-7,cafe-anchor",
+    "2026-02-01,Fixture Payroll,10,payroll-anchor", "2026-02-02,<b>Fixture Market</b>,-6,market-protected",
+    ...Array.from({ length: 26 }, (_, i) => `2001-02-01,Fixture Cafe ${i + 10},-7,cafe-${i}`),
+  ]);
+  const protectedRow = await request("transactions/5");
+  await request("transactions/5", "PUT", { token: protectedRow.token, kind: "unassigned" });
+  const ids: string[] = accountsSqlAvailable
+    ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id BETWEEN 2 AND 4 ORDER BY t.id` }, "rule-ids")).rows.flat()
+    : [2, 3, 4].map(rowId => fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), rowId));
+  const fields = { kind: "expense", category: "Household", subcategory: "Groceries", merchant: "<em>Fixture Market</em>" };
+  const rules: JsonObject[] = [
+    { exampleId: ids[0], matchMode: "exact", classification: fields, applyExisting: true, saveForFuture: false },
+    { exampleId: ids[1], matchMode: "regex", pattern: "^Fixture Cafe [0-9]+$", classification: { ...fields, merchant: "Fixture Cafe" },
+      applyExisting: true, saveForFuture: true },
+    { exampleId: ids[2], matchMode: "exact", classification: { kind: "income", category: "Income", subcategory: "Salary & wages", merchant: null },
+      applyExisting: false, saveForFuture: true },
+  ];
+  assert.deepEqual(await turn("accounts_propose_rules", { rules }, "rule-proposal"), {
+    status: "pending_private_approval", review: "/apps/accounts/", tab: "Proposals", expiresInSeconds: 600,
+  });
+  const { proposal } = await request("proposals");
+  const invalidOrigin = await fetch(`${accounts}api/proposals`, { method: "POST", headers: {
+    Origin: "https://outside.example", "Content-Type": "application/json",
+  }, body: JSON.stringify({ token: proposal.token, action: "approve" }) });
+  assert.equal(invalidOrigin.status, 403);
+  assert.deepEqual((await request("rules?matchModes=all")).rows, []);
+  assert.equal((await request("transactions/2")).row.kind, "unassigned");
+
+  const { evaluate, hasText } = accountsEditorControls(browser);
+  await activate(browser, "#refresh-proposal");
+  await hasText("proposal-rows", "Existing rows to classify as Automatic: 28 · New active rules to save: 2");
+  const review = await evaluate<string>("document.getElementById('proposal-rows').innerText");
+  for (const expected of ["Example account · GBP · money out", "Exact match on normalized details", "<b>fixture market</b>",
+    "Category: Household", "Subcategory: Groceries", "Merchant: <em>Fixture Market</em>", "<b>Fixture Market</b>",
+    "Skips 1 operator-approved", "Do not save a future rule.", "Regex on original details", "^Fixture Cafe [0-9]+$",
+    "View 5 of 27 matching rows to be changed", "Save and enable for future imports.", "money in", "This example will not change.",
+    "Existing rows: not requested; 0 changes from this rule.", "oldest matching active regex"]) assert.ok(review.includes(expected), expected);
+  await activate(browser, ".proposal-card:first-of-type summary");
+  assert.equal(await evaluate("document.querySelector('details[open] li .bank-details').textContent"), "<b>Fixture Market</b>");
+  assert.equal(await evaluate("document.querySelector('#proposal-rows b, #proposal-rows em') === null"), true);
+  assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+
+  await importFixture(["2000-01-01,Fixture Cafe 99,-5,off-sample"]);
+  await activate(browser, "#approve-proposal");
+  await hasText("proposal-status", "This rule proposal is stale. No changes were made.");
+  assert.deepEqual((await request("rules?matchModes=all")).rows, []);
+  await turn("accounts_propose_rules", { rules }, "updated-rule-proposal");
+  await activate(browser, "#refresh-proposal");
+  await hasText("proposal-rows", "Existing rows to classify as Automatic: 29 · New active rules to save: 2");
+  await activate(browser, "#approve-proposal");
+  await hasText("proposal-status", "Proposal approved");
+  const actual = (await request("ledger")).rows;
+  assert.equal(actual.filter((row: { provenance: string }) => row.provenance === "automatic").length, 29);
+  assert.equal(actual.find((row: { sourceId: string }) => row.sourceId === "payroll-anchor").kind, "unassigned");
+  assert.equal((await request("rules?matchModes=all")).rows.length, 2);
   assert.ok(requests.filter(url => url.includes("/api/proposals")).every(url => url === `${accounts}api/proposals`));
   assert.deepEqual(browser.errors, []);
 });

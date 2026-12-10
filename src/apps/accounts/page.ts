@@ -134,7 +134,7 @@ export const page = `<!doctype html>
       <div id="rules-pages" class="actions pages"></div>
     </section>
     <section id="proposals" aria-labelledby="proposals-heading" hidden>
-      <div class="intro"><h2 id="proposals-heading">Classification proposals</h2><p>Review changes requested in Accounts chat. Nothing is saved unless you approve the whole proposal here. Approval never adds rules or affects other transactions.</p></div>
+      <div class="intro"><h2 id="proposals-heading">Accounts proposals</h2><p>Review classification edits or rule batches requested in Accounts chat. Nothing is saved unless you approve the whole proposal here.</p></div>
       <button id="refresh-proposal" type="button">Refresh proposals</button>
       <p id="proposal-status" class="notice" role="status"></p>
       <div id="proposal-rows" class="ledger-rows"></div>

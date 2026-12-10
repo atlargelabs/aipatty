@@ -305,7 +305,9 @@ After upgrading, a single `accounts_query_sql` tool taking only `sql` replaces c
 connected branches require no reconnect or data migration. Rewrite old examples using `ledger` or tool-level filters;
 [see the query guide](ACCOUNTS-APP.md#query-with-sql). Directly requested results can now contain original ledger fields
 and reach the model and chat history. Private browsing, reports, attachment rules and PDF consent are unchanged.
-Review chat-staged classification edits under **Accounts → Proposals**; pending edits do not survive a restart.
+Review chat-staged classification edits and [rule batches](ACCOUNTS-APP.md#propose-a-batch-of-rules) under
+**Accounts → Proposals**. Reload any Accounts browser tab that was open before the upgrade to load the new rule
+review pane. Neither proposal type can be approved through chat, and pending proposals do not survive a restart.
 There is no bank login, file watcher or arbitrary server file access.
 
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
