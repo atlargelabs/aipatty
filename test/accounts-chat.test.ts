@@ -115,11 +115,12 @@ test("Classification proposals validate typed patches, preserve omitted fields a
   assert.deepEqual(proposals.review(), { proposal: null });
   assert.deepEqual(ledger(), before);
   const input = { changes: [{ id: ids[0], merchant: null }, { id: ids[1], kind: "income", category: "Income", subcategory: "Other" }] };
-  assert.deepEqual(proposals.stage(input), { status: "pending_private_approval", expiresInSeconds: 600, review: "/apps/accounts/#proposals" });
+  assert.deepEqual(proposals.stage(input), { status: "pending_private_approval", expiresInSeconds: 600, review: "/apps/accounts/", tab: "Proposals" });
   assert.throws(() => proposals.stage(input), /already pending/);
   const view = proposals.review().proposal!;
-  assert.deepEqual(view.rows[0].before, classifications);
-  assert.deepEqual(view.rows[0].after, { ...classifications, merchant: null });
+  assert.equal(view.rows[0].details, "Original first fixture");
+  assert.deepEqual(view.rows[0].before, { ...classifications, provenance: "approved" });
+  assert.deepEqual(view.rows[0].after, { ...classifications, merchant: null, provenance: "approved" });
   assert.deepEqual(ledger(), before);
   assert.throws(() => proposals.decide({ token: view.token, action: "approve", changes: input.changes }), /Choose Approve or Reject/);
   assert.deepEqual(proposals.decide({ token: view.token, action: "approve" }), { status: "approved" });
@@ -131,7 +132,7 @@ test("Classification proposals validate typed patches, preserve omitted fields a
   assert.deepEqual([original(), history(), third], untouched);
   proposals.stage({ changes: [{ id: ids[0], kind: "transfer", category: null, subcategory: null }] });
   const next = proposals.review().proposal!;
-  assert.deepEqual(next.rows[0].after, { kind: "transfer", category: null, subcategory: null, merchant: null });
+  assert.deepEqual(next.rows[0].after, { kind: "transfer", category: null, subcategory: null, merchant: null, provenance: "approved" });
   assert.deepEqual(proposals.decide({ token: next.token, action: "reject" }), { status: "rejected" });
   assert.deepEqual(ledger(), [first, second, third]);
 });

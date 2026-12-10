@@ -263,7 +263,7 @@ Limits per call: 4 KiB UTF-8 SQL, 50,000 scoped ledger rows (the ledger limit) a
 rows, 24 columns, 1,200 cells, 4 KiB per cell/column label and 64 KiB of encoded JSON in total. Results have `columns`
 and ordered `rows` arrays, so repeated column names don't overwrite data. Cells can be text, null, finite numbers or
 integers safe for JSON/JavaScript; use `CAST(... AS TEXT)` for larger integers. One query runs at a time. The Node 26
-subprocess uses SQLite's authorizer, query-only mode and a 32 MiB SQLite heap cap, and is stopped after two seconds.
+subprocess uses SQLite's authorizer, query-only mode and a 32 MiB SQLite heap cap, and has a two-second deadline.
 No partial results are returned on a limit or error. Narrow the scope or the query and try again; to page, choose a stable
 `ORDER BY` and explicit `LIMIT`, with a new snapshot per call.
 
@@ -292,10 +292,12 @@ WHERE needs_review = 1 ORDER BY day DESC, id LIMIT 10`. IDs do not encode dates 
    Omitted fields stay exactly the same; explicit `null` clears category, subcategory or merchant. Kind cannot be null.
    The ledger's usual direction and taxonomy checks apply. If a new kind or category makes an existing value incompatible,
    include an explicit compatible replacement or clear it with `null`. A proposal never clears other fields for you.
-2. Open **Accounts → Proposals** (or [the private Proposals tab](/apps/accounts/#proposals)) and refresh if needed. Check the
-   row identities and the exact before/after kind, category, subcategory and merchant. Reject or leave the proposal alone if
-   you're unsure. Choose **Approve entire proposal** to apply every row, or **Reject proposal** to discard it. Chat cannot
-   approve, even if you tell it to confirm. The old merchant and private review response are not returned to chat.
+2. Open [Accounts](/apps/accounts/), select **Proposals**, and refresh if needed. Check the row identities and original
+   descriptions, and compare kind, category, subcategory, merchant and provenance before and after approval. Reject or
+   leave the proposal alone if you're unsure. Choose **Approve entire proposal** to apply every row, or **Reject proposal**
+   to discard it. No Accounts chat tool reads this private review or approves it, even if you tell it to confirm. The agent
+   must not open the review or submit a decision with generic tools. The app relies on the existing private host access
+   and same-origin protections; it does not distinguish the operator from other local clients with that access.
 
 One batch can be pending on the host at a time, for ten minutes. Staged edits are kept only in memory; a restart or reset
 clears them. Approval requires the same rows and revisions reviewed in the private app. A manual change after staging makes

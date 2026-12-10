@@ -9,6 +9,10 @@ class QueryError extends Error {
   constructor(reason: QueryFailure) { super(reason); this.reason = reason; }
 }
 
+function sqliteCode(error: unknown) {
+  return typeof error === "object" && error !== null && "errcode" in error ? error.errcode : undefined;
+}
+
 function execute({ sql, currency, minorDigits, snapshot }: {
   sql: string; currency: string; minorDigits: number; snapshot: SQLInputValue[][];
 }) {
@@ -38,6 +42,21 @@ function execute({ sql, currency, minorDigits, snapshot }: {
     return c.SQLITE_DENY;
   });
 
+  try { return read(db, sql, currency, minorDigits); }
+  catch (error) {
+    switch (sqliteCode(error)) {
+      case 1: // SQLITE_ERROR: syntax, unknown column/function, invalid arithmetic, etc.
+      case 20: // SQLITE_MISMATCH
+      case 23: // SQLITE_AUTH
+        throw new QueryError("invalid");
+      case 18: // SQLITE_TOOBIG
+        throw new QueryError("size");
+      default: throw error;
+    }
+  }
+}
+
+function read(db: DatabaseSync, sql: string, currency: string, minorDigits: number) {
   // The caller's SQL is never passed to exec(). Reject EXPLAIN and check SQLite's own parsed boundary for stacked SQL.
   if (!/^(?:SELECT|WITH)\b/iu.test(sql)) throw new QueryError("invalid");
   const stmt = db.prepare(sql);
@@ -76,7 +95,6 @@ try {
   process.stdout.write(execute(JSON.parse(readFileSync(0, "utf8"))));
 } catch (error) {
   // Do not propagate SQLite messages, SQL text, values, or paths.
-  const reason = error instanceof QueryError ? error.reason :
-    typeof error === "object" && error !== null && "errcode" in error && error.errcode === 7 /* SQLITE_NOMEM */ ? "work" : "invalid";
+  const reason = error instanceof QueryError ? error.reason : sqliteCode(error) === 7 /* SQLITE_NOMEM */ ? "work" : "unavailable";
   process.stdout.write(JSON.stringify({ error: reason }));
 }

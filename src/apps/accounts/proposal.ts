@@ -6,7 +6,7 @@ import type { AccountsStore } from "./store.ts";
 const transactionRef = /^tx_([a-f0-9]{32})_([1-9][0-9]{0,4})$/u;
 export const maxProposalRows = 10;
 export const proposalLifetimeSeconds = 10 * 60;
-export const proposalPath = "/apps/accounts/#proposals";
+export const proposalPath = "/apps/accounts/";
 export const proposalInput = obj({ changes: arr(obj({
   id: str({ pattern: transactionRef.source, description: "Copy the exact transaction id from accounts_query_sql." }),
   kind: opt(oneOf(Object.keys(kinds) as (keyof typeof kinds)[])),
@@ -70,7 +70,7 @@ export function classificationProposals(store: AccountsStore, now = () => perfor
     }
     pending = { token: randomUUID(), expires: now() + proposalLifetimeSeconds * 1000, draft };
     timer = setTimeout(clear, proposalLifetimeSeconds * 1000).unref();
-    return { status: "pending_private_approval", review: proposalPath, expiresInSeconds: proposalLifetimeSeconds };
+    return { status: "pending_private_approval", review: proposalPath, tab: "Proposals", expiresInSeconds: proposalLifetimeSeconds };
   }
   function review() {
     const proposal = current();

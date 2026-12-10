@@ -367,16 +367,17 @@ export function openAccountsStore(dir: string) {
   const generation = () => db.prepare("SELECT generation FROM ledger_identity WHERE singleton = 1").get()!.generation as string;
   function draftClassification(input: unknown) {
     const currentGeneration = generation();
-    const select = db.prepare(`SELECT t.id, t.datetime, a.name AS account, a.currency,
-      t.amount_in AS amountIn, t.amount_out AS amountOut, t.revision, t.kind, t.category, t.subcategory, t.merchant
+    // These details are held only for the private review; the staging tool returns a status, never the draft.
+    const select = db.prepare(`SELECT t.id, t.datetime, t.details, a.name AS account, a.currency,
+      t.amount_in AS amountIn, t.amount_out AS amountOut, t.revision, t.provenance, t.kind, t.category, t.subcategory, t.merchant
       ${accountsJoin} WHERE t.id = ?`);
+    type ReviewRow = Pick<LedgerRow, "id" | "datetime" | "details" | "account" | "currency" | "amountIn" | "amountOut" | "revision" | "provenance"> & Fields;
     const rows = proposalTargets(input).map(target => {
-      const row = target.generation === currentGeneration ? select.get(target.rowId) as
-        (Pick<LedgerRow, "id" | "datetime" | "account" | "currency" | "amountIn" | "amountOut" | "revision"> & Fields) | undefined : undefined;
+      const row = target.generation === currentGeneration ? select.get(target.rowId) as ReviewRow | undefined : undefined;
       if (!row) throw new AccountsError("A transaction ID is not in the current ledger. Query Accounts again for current IDs.");
-      const { kind, category, subcategory, merchant, ...identity } = row;
-      const before = { kind, category, subcategory, merchant };
-      const after = proposedFields(before, target.patch, row.amountIn);
+      const { kind, category, subcategory, merchant, provenance, ...identity } = row;
+      const before = { kind, category, subcategory, merchant, provenance };
+      const after = { ...proposedFields(before, target.patch, row.amountIn), provenance: "approved" as const };
       return { ...identity, before, after };
     });
     return { generation: currentGeneration, rows };

@@ -492,8 +492,9 @@ test("Accounts connects scoped reads and proposals, and only accepts decisions o
     fauxToolCall("accounts_propose_classification", proposalInput, { id: "proposal" }),
   ], { stopReason: "toolUse" }), reply]);
   await turn(conversation);
-  assert.deepEqual(await report("proposal"), { status: "pending_private_approval", review: "/apps/accounts/#proposals", expiresInSeconds: 600 });
+  assert.deepEqual(await report("proposal"), { status: "pending_private_approval", review: "/apps/accounts/", tab: "Proposals", expiresInSeconds: 600 });
   const proposal = await pending();
+  assert.equal(proposal.rows[0].details, example.details);
   assert.equal(proposal.rows[0].before.merchant, example.details);
   assert.equal(proposal.rows[0].after.merchant, null);
   assert.deepEqual((await (await fetch(editUrl)).json()).row, saved.row, "staging and reading the proposal do not mutate the ledger");

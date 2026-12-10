@@ -3094,7 +3094,8 @@ test("Accounts proposals show exact private before/after values and require an e
   });
   assert.equal(connected.status, 202);
   const turn = async (name: string, args: JsonObject, id: string) => {
-    faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args, { id })], { stopReason: "toolUse" }), fauxAssistantMessage("Done.")]);
+    const reply = name === "accounts_propose_classification" ? "Open [Accounts](/apps/accounts/) and select **Proposals**." : "Done.";
+    faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args, { id })], { stopReason: "toolUse" }), fauxAssistantMessage(reply)]);
     const submission = await host.submit(branch, { type: "input", content: "Synthetic Accounts chat request" });
     assert.equal((await submission.wait(ctx)).status, "done");
     const result = (await branch.entries({}, 30, undefined, ctx)).items.flatMap(entry => entry.model ?? [])
@@ -3108,13 +3109,18 @@ test("Accounts proposals show exact private before/after values and require an e
   const browser = await openBrowser(t);
   await browser.viewport(375, 780);
   const requests = await browser.watchRequests();
-  await browser.navigate(base + first.review);
+  await browser.navigate(`${base}/#${side.id}`);
+  const link = await until(() => browser.evaluate<string | undefined>(`document.querySelector('a[href="/apps/accounts/"][target="_blank"]')?.getAttribute('href')`));
+  assert.equal(link, first.review, "the private app root is a clickable link in chat");
+  await browser.navigate(base + link);
+  await activate(browser, ".accounts-header nav a[href='#proposals']");
   const checkReview = async () => {
     await until(() => browser.evaluate<boolean>(`document.querySelector('#proposal-rows').textContent.includes('After approval')
       && !document.querySelector('#proposal-actions').hidden`));
     const cells = await browser.evaluate<string[][]>("Array.from(document.querySelectorAll('.proposal-comparison > div'), cell => Array.from(cell.children, item => item.textContent))");
-    assert.deepEqual(cells, [["Before", "Kind: Expense", "Category: Household", "Subcategory: Other", "Merchant: <b>Old example</b>"],
-      ["After approval", "Kind: Transfer / card repayment", "Category: —", "Subcategory: —", "Merchant: <em>New example</em>"]]);
+    assert.deepEqual(cells, [["Before", "Kind: Expense", "Category: Household", "Subcategory: Other", "Merchant: <b>Old example</b>", "Provenance: Operator-approved"],
+      ["After approval", "Kind: Transfer / card repayment", "Category: —", "Subcategory: —", "Merchant: <em>New example</em>", "Provenance: Operator-approved"]]);
+    assert.equal(await browser.evaluate("document.querySelector('.proposal-card > .bank-details').textContent"), "Fixture statement text");
     assert.equal(await browser.evaluate("document.querySelector('#proposal-rows b, #proposal-rows em') === null"), true);
     assert.equal(await browser.evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
     assert.equal((await request("transactions/1")).row.merchant, "<b>Old example</b>");

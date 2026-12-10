@@ -582,13 +582,14 @@ const approveProposal = $("approve-proposal"), rejectProposal = $("reject-propos
 
 function proposalCard(row) {
   const card = node("article", undefined, "panel proposal-card");
-  card.append(node("h3", `Transaction #${row.id} · ${amount(row)}`), node("p", `${row.account} · ${row.datetime}`, "muted"));
+  card.append(node("h3", `Transaction #${row.id} · ${amount(row)}`), node("p", `${row.account} · ${row.datetime}`, "muted"),
+    node("p", "Original details", "muted"), node("p", row.details, "bank-details"));
   const comparison = node("div", undefined, "proposal-comparison");
   for (const [heading, fields] of [["Before", row.before], ["After approval", row.after]]) {
     const column = node("div");
     column.append(node("h4", heading), node("p", `Kind: ${setup.kinds[fields.kind]}`),
       node("p", `Category: ${fields.category ?? "—"}`), node("p", `Subcategory: ${fields.subcategory ?? "—"}`),
-      node("p", `Merchant: ${fields.merchant ?? "—"}`, "bank-details"));
+      node("p", `Merchant: ${fields.merchant ?? "—"}`, "bank-details"), node("p", `Provenance: ${provenance[fields.provenance]}`));
     comparison.append(column);
   }
   card.append(comparison);
@@ -610,7 +611,7 @@ async function loadProposal(note = "", failed = false) {
       proposalToken = proposal.token;
       proposalActions.hidden = false;
       const remaining = Math.max(1, Math.ceil(proposal.expiresInSeconds / 60));
-      setStatus("proposal-status", note || `Review every row before approving. Approximate time left: ${remaining} min.`, failed);
+      setStatus("proposal-status", `${note ? note + " " : ""}Review every row before approving. Approximate time left: ${remaining} min.`, failed);
     } else setStatus("proposal-status", note || "No pending classification proposal. Proposals expire and are lost on restart or reset.", failed);
   } catch (error) {
     if (sequence === proposalSequence) setStatus("proposal-status", error.message, true);
