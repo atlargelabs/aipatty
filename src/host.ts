@@ -28,7 +28,7 @@ import { appEntryKind, connectCommand, disconnectCommand, failureText, messageTe
 import { admitBranchInput, cancelBranchSchedules, cancelSchedule, cancelledSeries, confirmSchedule, listSchedules,
   proposeSchedule, scheduleChatList, scheduleTaskKind, scheduling, type ScheduleDispatch, type ScheduleTools,
 } from "./schedules.ts";
-import { treeExtension } from "./tools.ts";
+import { queued, treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
 import { Uploads, uploadsExtension } from "./uploads.ts";
 
@@ -350,6 +350,7 @@ async function openOwnedHost(config: Config, {
     const recovered: Conversation[] = [];
     let upgrading = false;
     let schedulesReady = !deferSchedules;
+    const scheduleActivation = Promise.withResolvers<void>();
 
     // The host line keeps busy checks/configuration, stale-model recovery and the all-idle upgrade gate atomic
     // with respect to admissions. Do not hold it while waiting for an ordinary branch abort to settle.
@@ -436,11 +437,13 @@ async function openOwnedHost(config: Config, {
     const latestMessage = latestMessageReader();
 
     dispatch = async (id, context, run) => {
+      // Candidate work can wake early, but must not consume a slot before commit. Wait outside both admission
+      // lines and recheck immediately on activation. Closing a failed candidate cancels the wait.
+      if (!schedulesReady) await queued(scheduleActivation.promise, context);
       const branch = await conversation(String(id));
       if (!branch) throw new Error(`Scheduled prompt branch ${id} is unavailable`);
       return onBranch(branch, () => exclusive(async () => {
-        const gate = !schedulesReady ? "deferred" : upgrading || blocked.size || (await status(branch)).modelStatus !== "available"
-          ? "unavailable" : "ready";
+        const gate = upgrading || blocked.size || (await status(branch)).modelStatus !== "available" ? "unavailable" : "ready";
         const admitted = await run(branch, gate);
         if (admitted !== undefined) {
           // Observe only a new, committed admission. Waiting on a submission can resume Durable.
@@ -641,6 +644,7 @@ async function openOwnedHost(config: Config, {
       enableSchedules() {
         if (schedulesReady) return;
         schedulesReady = true;
+        scheduleActivation.resolve();
         recoverCancelled();
       },
       listSchedules: target => listSchedules(target, now()),

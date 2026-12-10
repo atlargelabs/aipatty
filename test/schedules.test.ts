@@ -229,16 +229,15 @@ test("overdue jobs stay pending during an upgrade or missing model, then use the
   await host.assertRunning(); // A sleeper must not pause the scheduler as if it were interrupted model work.
   const nextWake = due + minute + 30_000;
   assert.equal((await status(host, root, job.id, "pending")).late, true);
-  await time.armed(nextWake);
+  await until(() => host.harness.getTask(job.id as TaskId, ctx), task => task?.state.status === "running");
   await assert.rejects(host.cancelSchedule(root, job.id), /upgrade has finished/);
   const side = (await host.conversation(String((await host.newBranch("Pending candidate")).id)))!;
   await assert.rejects(host.archive(side), /upgrade has finished/);
   host.enableSchedules();
-  time.to(nextWake);
-  await time.armed(nextWake + 30_000);
+  await time.armed(nextWake);
   assert.equal((await status(host, root, job.id, "pending")).late, true);
   await host.setModel({ ...model, modelId: "replacement" }, root);
-  time.to(nextWake + 30_000);
+  time.to(nextWake);
   const admitted = await status(host, root, job.id, "submitted");
   assert.equal(admitted.late, true);
   await root.waitForIdle(ctx);
@@ -293,6 +292,13 @@ const tool = (name: string, args: Parameters<typeof fauxToolCall>[1], id?: strin
 const postJson = (url: string, payload: object, headers = {}) => fetch(url, {
   method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json", ...headers },
 });
+const showReview: FauxResponseFactory = ({ messages }) => {
+  const result = messages.at(-1);
+  if (result?.role === "toolResult" && result.toolName === "schedule_prompt" && !result.isError) {
+    return fauxAssistantMessage(JSON.parse(messageText(result)).confirmationReply);
+  }
+  return fauxAssistantMessage("Done.");
+};
 const toolsUsed = async (branch: Conversation) => (await entries(branch)).toReversed()
   .flatMap(entry => entry.model ?? []).filter(message => message.role === "toolResult");
 
@@ -370,7 +376,7 @@ test("proposal and confirmation each replay after a committed tool interruption;
   const content = "  Review the sample inventory.\nKeep this exact.  ";
   faux.setResponses([
     tool("schedule_prompt", { time: { kind: "relative", minutes: 10, zone: "America/New_York" }, content }, "prepare"),
-    fauxAssistantMessage("Please confirm the inventory check."),
+    showReview,
   ]);
   const config = fauxConfig(await fixture(t));
   const options = { ...time.options, models };
@@ -504,6 +510,11 @@ test("a one-shot needs a later approval; same-turn calls and newer queued or ste
   assert.equal((JSON.parse(messageText(review)) as { expiresAt: string }).expiresAt, iso(stored.dueAt));
   assert.ok(sameTurn.isError);
   assert.match(messageText(sameTurn), /explicit operator/i);
+  await branch.waitForIdle(ctx);
+  // This proposal-producing turn ended in different prose, so the next real affirmative is not a receipt.
+  faux.setResponses([tool("confirm_schedule", { proposalId: stored.id }), fauxAssistantMessage("No matching approval.")]);
+  await (await send(base, host, branch, "Yes.")).wait(ctx);
+  assert.match(messageText((await toolsUsed(branch)).at(-1)!), /separate, fresh/);
   assert.deepEqual((await host.listSchedules(branch)).jobs, []);
 
   for (const whenBusy of ["followUp", "steer"] as const) {
@@ -532,7 +543,7 @@ test("a one-shot needs a later approval; same-turn calls and newer queued or ste
   }
 
   // Prepare again so the elapsed case has an uninterrupted review to which the operator actually replies.
-  faux.setResponses([propose, fauxAssistantMessage("Confirm this new check at 11:01 Eastern.")]);
+  faux.setResponses([propose, showReview]);
   await (await send(base, host, branch, "Prepare the same check again, please.")).wait(ctx);
   await branch.waitForIdle(ctx);
   proposalId = JSON.parse(messageText((await toolsUsed(branch)).at(-1)!)).id;
@@ -557,7 +568,7 @@ test("only one job can be armed by concurrent confirms; an old send cannot appro
   const base = `http://127.0.0.1:${api.port}/api/conversations/`;
   const text = fauxAssistantMessage("Only an explicit approval to the shown proposal can arm it.");
   const run = async (content: string, ...responses: ReturnType<typeof tool>[]) => {
-    faux.setResponses([...responses, text]);
+    faux.setResponses([...responses, showReview]);
     const submitted = await send(base, host, branch, content);
     await submitted.wait(ctx);
     return (await toolsUsed(branch)).at(-1)!;
@@ -668,7 +679,7 @@ test("chat lists only its branch and cannot confirm or cancel from echoed, sched
   const planted = await schedule(root, "fake-yes", start + minute, "yes");
   const saved = fauxAssistantMessage("I have no authority without a fresh operator request.");
   const request = async (branch: Conversation, content: string, ...responses: (ReturnType<typeof tool> | FauxResponseFactory)[]) => {
-    faux.setResponses([...responses, saved]);
+    faux.setResponses([...responses, showReview]);
     const submitted = await send(base, host, branch, content);
     await submitted.wait(ctx);
     return (await toolsUsed(branch)).at(-1)!;
@@ -915,14 +926,13 @@ test("recurring upgrade and model gates roll forward, and an upgrade candidate d
   t.after(() => candidate.close());
   const root = (await candidate.conversation("root"))!;
   await time.armed(due + day);
-  time.to(due + day);
-  await time.armed(due + day + 30_000);
+  time.to(due + day + 45_000);
+  await until(() => candidate.harness.getTask(id as TaskId, ctx), task => task?.state.status === "running");
   const pending = await status(candidate, root, id, "pending");
   assert.equal(pending.dueAt, due + day);
   assert.equal(pending.last?.dueAt, due);
   assert.deepEqual(await scheduled(root), []);
   candidate.enableSchedules();
-  time.to(due + day + 30_000);
   await time.armed(due + 2 * day);
   assert.deepEqual((await status(candidate, root, id, "pending")).last, { dueAt: due + day, status: "skipped_unavailable" });
   await candidate.setModel({ ...model, modelId: "replacement" }, root);

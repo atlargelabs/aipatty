@@ -2473,11 +2473,7 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
     if (last.role === "toolResult") {
       assert.equal(last.isError, false, text);
       const receipt = JSON.parse(text);
-      if (last.toolName === "schedule_prompt") return fauxAssistantMessage(
-        `I can queue this in **branch #${receipt.branchId} · Garden planning**.\n\n`
-        + `**${receipt.displayTime}**${receipt.recurrence ? `  \nFirst run: ${receipt.firstRun}` : ""}\n\n`
-        + "```text\n" + receipt.content + "\n```\n\n"
-        + "This is the time the prompt queues, not a reply deadline. Nothing is saved yet. Reply **confirm** to save it.");
+      if (last.toolName === "schedule_prompt") return fauxAssistantMessage(receipt.confirmationReply);
       if (last.toolName === "confirm_schedule") return fauxAssistantMessage(`Saved schedule #${receipt.id} in this branch.`);
     }
     return fauxAssistantMessage("Fixture complete.");

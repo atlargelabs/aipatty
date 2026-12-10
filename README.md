@@ -328,8 +328,9 @@ like “in 10 minutes at 4 p.m.”, the assistant should ask which time you mean
 one-time local clock reading, give the date and explicit UTC offset.
 
 The assistant first shows the exact prompt, numeric branch and due time with timezone, or recurrence and first run.
-After that reply finishes, send **yes** or **confirm** as the next plain chat message. If another turn intervenes,
-ask for a fresh review. The server resolves relative delays when preparing the proposal, not when confirming.
+After that reply finishes, send **yes** or **confirm** as the next plain chat message. The server verifies the
+assistant actually gave the matching review and not another question. If another turn intervenes, ask for a fresh
+review. Relative delays are resolved when preparing the proposal, not when confirming.
 A proposal expires after 15 minutes or when its first run is due, whichever is earlier. The assistant reports the
 schedule ID after saving.
 Scheduled turns, tool results and model-authored fork prompts cannot supply chat approval.
