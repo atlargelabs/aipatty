@@ -19,9 +19,11 @@ function sqliteCode(error) {
 function hasLinuxDataLimit() {
   if (process.platform !== "linux") return false;
   // Check the kernel's inherited soft and hard limits before relying on this fallback.
-  const match = /^Max data size[ \t]+(\d+)[ \t]+(\d+)[ \t]+bytes\b/mu.exec(readFileSync("/proc/self/limits", "utf8"));
-  const bytes = queryLinuxDataKiB * 1024;
-  return Number(match?.[1]) === bytes && Number(match?.[2]) === bytes;
+  try {
+    const match = /^Max data size[ \t]+(\d+)[ \t]+(\d+)[ \t]+bytes\b/mu.exec(readFileSync("/proc/self/limits", "utf8"));
+    const bytes = queryLinuxDataKiB * 1024;
+    return Number(match?.[1]) === bytes && Number(match?.[2]) === bytes;
+  } catch { return false; }
 }
 
 /** @param {{ sql: string, path: string }} input */
@@ -39,9 +41,9 @@ function execute({ sql, path }) {
   const options = db.prepare("PRAGMA compile_options").all().map(row => String(row.compile_options));
   // SQLite reports the configured hard_heap_limit even if memory accounting is disabled.
   // Only the Linux launcher has an independent native heap cap for those builds.
-  // Likewise, TEMP_STORE=0 ignores temp_store even when the readback says MEMORY.
-  if ((options.includes("DEFAULT_MEMSTATUS=0") && !hasLinuxDataLimit()) ||
-      !options.some(option => /^TEMP_STORE=[123]$/u.test(option)) ||
+  if (options.includes("DEFAULT_MEMSTATUS=0") && !hasLinuxDataLimit()) throw new QueryError("allocator");
+  // TEMP_STORE=0 ignores temp_store even when the readback says MEMORY.
+  if (!options.some(option => /^TEMP_STORE=[123]$/u.test(option)) ||
       db.prepare("PRAGMA temp_store").get()?.temp_store !== 2 ||
       db.prepare("PRAGMA trusted_schema").get()?.trusted_schema !== 0 ||
       db.prepare("PRAGMA query_only").get()?.query_only !== 1) throw new QueryError("unavailable");

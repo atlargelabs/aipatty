@@ -493,7 +493,7 @@ test("Accounts connects only SQL reads and proposals, and only accepts decisions
     for (const call of ["original", "sql"]) {
       const denied = await resultOf(call);
       assert.ok(denied?.role === "toolResult" && denied.isError);
-      assert.ok(messageText(denied).includes(queryErrors.unavailable));
+      assert.ok(messageText(denied).includes(queryErrors.allocator));
     }
     id = fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), example.id);
   }

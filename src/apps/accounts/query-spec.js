@@ -36,5 +36,6 @@ export const queryErrors = {
   value: "Accounts SQL results must be text, null, finite numbers or safe integers. Use hex(…) for BLOBs or CAST(… AS TEXT) for large integers.",
   memory: "Accounts SQL exceeded its memory limit. Try a narrower date or account scope or a simpler query. No partial results returned.",
   work: "Accounts SQL exceeded its time or memory limit. Try a narrower date or account scope or a simpler query. No partial results returned.",
+  allocator: "Accounts SQL is unavailable because this runtime cannot enforce its memory limit. Use the private Accounts app or see the Accounts setup in docs/INSTALL.md.",
   unavailable: "Accounts SQL could not run in the isolated executor. Try again or use the Accounts app.",
 };

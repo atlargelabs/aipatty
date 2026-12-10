@@ -43,7 +43,7 @@ async function setup(t: TestContext, now?: () => number) {
 
 test("Accounts SQL fails closed when no allocator limit is enforceable", { skip: accountsSqlAvailable }, async t => {
   const { query } = await setup(t);
-  await assert.rejects(query({ sql: "SELECT 1" }), { message: queryErrors.unavailable });
+  await assert.rejects(query({ sql: "SELECT 1" }), { message: queryErrors.allocator });
 });
 
 test("Accounts SQL reads the private fields, rules and schema from the actual ledger", sqlTests, async t => {
