@@ -3,7 +3,7 @@ import { defineDocFamily, defineExtension, defineSignal, defineTask, defineTool,
   type Conversation, type ConversationId, type InputSubmissionDraft, type SubmissionId, type SubmissionRecord, type TaskId,
   type TaskRecord, type ToolTaskInput, type Tx,
 } from "@earendil-works/pi-durable";
-import { bool, int, obj, str } from "@earendil-works/pi-schema";
+import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { BranchDoc, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
@@ -18,6 +18,7 @@ const requestId = (id: TaskId, occurrence?: number) => `${scheduleRequestPrefix}
 const branchLimit = 20;
 const totalLimit = 100;
 const recentLimit = 20;
+const chatListBytes = 50 * 1024;
 const retryMs = 30_000;
 const lateGraceMs = 1_000;
 const recurringWindowMs = 60_000;
@@ -207,15 +208,18 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
     parameters: obj({ proposalId: str({ minLength: 64, maxLength: 64 }) }), callers: ["model"], replay: "safe",
     async execute({ proposalId }, api, context) {
       const saved = await queued(tools().confirmSchedule(api, proposalId, context), context);
-      return output({ ...saved, nextRun: saved.recurrence ? displayInstant(saved.dueAt, saved.recurrence.zone) : saved.displayTime });
+      return output(saved.status === "pending"
+        ? { ...saved, nextRun: saved.recurrence ? displayInstant(saved.dueAt, saved.recurrence.zone) : saved.displayTime }
+        : saved);
     },
   });
   const list = defineTool({
     name: "list_schedules",
-    description: "Read pending schedules and recent queue/skip outcomes in the current branch, with each numeric ID, exact prompt and time/pattern. Never changes a schedule. The server clock is returned for reference.",
-    parameters: obj({}), callers: ["model"], replay: "safe",
-    async execute(_args, api, context) {
-      return output(await queued(tools().listBranchSchedules(api.conversationId, context), context));
+    description: "Read pending schedules and recent outcomes in the current branch, with each numeric ID, exact prompt and time/pattern. Never changes a schedule. The server clock is returned for reference. "
+      + "Large lists are paged by numeric ID. If a result has nextAfterId, pass it as afterId to continue.",
+    parameters: obj({ afterId: opt(int({ minimum: 1 })) }), callers: ["model"], replay: "safe", outputLimits: { maxBytes: chatListBytes },
+    async execute({ afterId }, api, context) {
+      return output(scheduleChatPage(await queued(tools().listBranchSchedules(api.conversationId, context), context), afterId));
     },
   });
   const cancel = defineTool({
@@ -509,4 +513,18 @@ export function scheduleChatList(jobs: Schedule[], now: number) {
   return { serverTime: new Date(now).toISOString(), jobs: jobs.map(job => ({ ...job,
     ...(job.recurrence ? { nextRun: job.status === "pending" ? displayInstant(job.dueAt, job.recurrence.zone) : null } : {}),
   })) };
+}
+
+function scheduleChatPage(list: ReturnType<typeof scheduleChatList>, afterId?: number) {
+  if (afterId === undefined && Buffer.byteLength(JSON.stringify(list)) <= chatListBytes) return list;
+  const { serverTime, jobs } = list;
+  const page: typeof jobs = [];
+  // Budget the continuation field and JSON escapes as well as the literal prompt bytes.
+  let bytes = Buffer.byteLength(JSON.stringify({ serverTime, jobs: [], nextAfterId: Number.MAX_SAFE_INTEGER }));
+  for (const job of jobs.filter(job => job.id > (afterId ?? 0)).sort((a, b) => a.id - b.id)) {
+    bytes += Buffer.byteLength(JSON.stringify(job)) + (page.length ? 1 : 0);
+    if (bytes > chatListBytes && page.length) return { serverTime, jobs: page, nextAfterId: page.at(-1)!.id };
+    page.push(job);
+  }
+  return { serverTime, jobs: page };
 }

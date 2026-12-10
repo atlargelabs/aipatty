@@ -8,8 +8,8 @@ import { BranchDoc } from "../src/branches.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { agentForkEntryKind, messageText } from "../src/protocol.ts";
 import { nextOccurrence, resolveScheduleTime, type ScheduleTime } from "../src/schedule-time.ts";
-import { createScheduleTask, scheduleRequestPrefix, scheduling } from "../src/schedules.ts";
-import { scheduledEntryKind, type Schedule } from "../src/web/shared.ts";
+import { cancelSchedule, createScheduleTask, scheduleRequestPrefix, scheduling } from "../src/schedules.ts";
+import { scheduledEntryKind, scheduledPromptBytes, type Schedule } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fixture, fauxConfig, until } from "./helpers.ts";
 
@@ -458,6 +458,43 @@ test("proposal and confirmation each replay after a committed tool interruption;
   assert.deepEqual((await scheduled(target)).map(entry => entry.data), [{ scheduleId: job.id, dueAt: job.dueAt }]);
 });
 
+test("confirmation replay of a cancelled series does not report a next run", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const config = fauxConfig(await fixture(t));
+  const options = { ...time.options, models };
+  faux.setResponses([tool("schedule_prompt", { content: "Check seedlings", time: { kind: "recurring", ...daily } }), showReview]);
+  const first = await openHost(config, options);
+  const root = (await first.conversation("root"))!;
+  const paused = pauseAfterCommit<Schedule>(t, root, jobPayload);
+  let approval!: SubmissionId, saved!: Schedule;
+  try {
+    const requested = await first.submit(root, { type: "input", content: "Schedule a daily check at 16:01 UTC" }, ctx, undefined, true);
+    await requested.wait(ctx);
+    await root.waitForIdle(ctx);
+    const { id: proposalId } = JSON.parse(messageText((await toolsUsed(root)).at(-1)!));
+    faux.setResponses([tool("confirm_schedule", { proposalId }), fauxAssistantMessage("Finished saving the schedule.")]);
+    const approved = await first.submit(root, { type: "input", content: "Yes." }, ctx, undefined, true);
+    approval = approved.id;
+    saved = await Promise.race([paused.published, approved.wait(ctx).then(() => assert.fail("Confirmation did not commit"))]);
+    // The paused wrapper still holds the host line. Commit the cancellation directly into this fixture.
+    assert.equal((await cancelSchedule(root, saved.id, start)).status, "cancelled");
+  } finally { await first.close(); paused.restore(); }
+  const second = await openHost(config, options);
+  t.after(() => second.close());
+  await (await second.harness.submission(approval, ctx))!.wait(ctx);
+  const reopened = (await second.conversation("root"))!;
+  const result = (await toolsUsed(reopened)).at(-1)!;
+  assert.equal(result.isError, false, messageText(result));
+  const receipt = JSON.parse(messageText(result));
+  assert.equal(receipt.status, "cancelled");
+  assert.equal(receipt.id, saved.id);
+  assert.equal(receipt.dueAt, saved.dueAt);
+  assert.equal(receipt.nextRun, undefined);
+});
+
 test("a committed chat cancellation replays after the approval window closes", { timeout: 25_000 }, async t => {
   const time = clock();
   const faux = fauxProvider();
@@ -739,6 +776,37 @@ test("chat lists only its branch and cannot confirm or cancel from echoed, sched
   assert.equal(JSON.parse(messageText(cancelled)).status, "cancelled");
   assert.equal((await status(host, other, foreign.id, "pending")).content, "Foreign job");
   assert.equal((await host.listSchedules(root)).jobs.length, 2);
+});
+
+test("chat retrieves exact prompts and cancellation IDs across size-bounded pages", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models, ...time.options });
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const jobs = [];
+  for (let i = 0; i < 8; i++) {
+    // JSON escaping can be much larger than the original prompt, even within its validated byte limit.
+    const content = (i ? '"' : "\u0001").repeat(scheduledPromptBytes);
+    jobs.push(await schedule(root, `large-${i}`, start + (8 - i) * minute, content));
+  }
+  const seen: Schedule[] = [];
+  let afterId: number | undefined;
+  do {
+    faux.setResponses([tool("list_schedules", afterId === undefined ? {} : { afterId }), fauxAssistantMessage("Got the page.")]);
+    const submission = await host.submit(root, { type: "input", content: "List my schedules" });
+    await submission.wait(ctx);
+    const result = (await toolsUsed(root)).at(-1)!;
+    assert.equal(result.isError, false);
+    const page = JSON.parse(messageText(result)) as { jobs: Schedule[]; nextAfterId?: number };
+    assert.ok(page.jobs.length > 0 && page.jobs.length < jobs.length);
+    assert.ok(seen.length + page.jobs.length <= jobs.length);
+    seen.push(...page.jobs);
+    afterId = page.nextAfterId;
+  } while (afterId !== undefined);
+  assert.deepEqual(seen, jobs);
 });
 
 test("calendar schedules preserve wall time; gaps skip, repeats happen once, weekdays and weekly stay local", () => {
