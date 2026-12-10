@@ -3,13 +3,15 @@ import { defineDoc, type ModelRef, type SubmissionId, type TaskId } from "@earen
 
 export const thinkingLevels: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/** aipatty's own per-branch state. A fork's `init` writes its title and copies its parent's app list. */
-export const BranchDoc = defineDoc<{
-  title: string; apps: string[]; archived?: boolean; recentSchedules?: TaskId[];
+export type BranchState = {
+  title: string; apps: string[]; archived?: boolean; recentSchedules?: TaskId[]; outstandingSchedules?: TaskId[];
   // Admission order, not transcript entry order: queued input may be placed much later.
   lastInput?: { id: SubmissionId; operator: boolean };
   scheduleReview?: { id: string; from: SubmissionId };
-}>({
+};
+
+/** aipatty's own per-branch state. A fork's `init` writes its title and copies its parent's app list. */
+export const BranchDoc = defineDoc<BranchState>({
   kind: "aipatty.branch",
   version: 1,
   scope: "conversation",

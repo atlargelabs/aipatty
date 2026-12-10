@@ -5,7 +5,7 @@ import { defineDocFamily, defineExtension, defineSignal, defineTask, defineTool,
 } from "@earendil-works/pi-durable";
 import { bool, int, obj, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
-import { BranchDoc } from "./branches.ts";
+import { BranchDoc, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
 import { appCommand, isUpgradeCommand, messageText } from "./protocol.ts";
 import { displayInstant, displayPattern, nextOccurrence, resolveScheduleTime, scheduleTimeSchema, type ResolvedTime, type ScheduleTime } from "./schedule-time.ts";
@@ -55,10 +55,41 @@ export type ScheduleTools = {
   cancelScheduleInChat(call: ScheduleCall, id: number, context: Context): Promise<Schedule>;
 };
 
-async function rememberOutcome(tx: Tx, branch: ConversationId, id: TaskId) {
-  // Task scans sort by creation ID, not when a long-dated job last ran or was cancelled.
-  const doc = await tx.doc(BranchDoc, branch);
-  doc.recentSchedules = [id, ...(doc.recentSchedules ?? []).filter(known => known !== id)].slice(0, recentLimit);
+type Outcome = { id: TaskId; at: number };
+const newestOutcome = (a: Outcome, b: Outcome) => b.at - a.at || b.id - a.id;
+
+async function rememberOutcomes(tx: Tx, doc: BranchState, settled: Outcome[]) {
+  if (!settled.length) return;
+  const ids = new Set(settled.map(({ id }) => id));
+  if (doc.outstandingSchedules?.some(id => ids.has(id))) {
+    doc.outstandingSchedules = doc.outstandingSchedules.filter(id => !ids.has(id));
+  }
+  const previous = (doc.recentSchedules ?? []).filter(id => !ids.has(id));
+  if (previous.length + settled.length <= recentLimit) {
+    doc.recentSchedules = [...ids, ...previous];
+    return;
+  }
+  // Match the displayed chronology when trimming, even if a fault was discovered late or the clock moved back.
+  const outcomes = await Promise.all(previous.map(async id => {
+    const job = await tx.task(id) as Job | undefined;
+    if (!job) return undefined;
+    const source = await tx.doc(Source, job.input.key, null);
+    return { id, at: source.cancelledAt ?? job.state.outcome?.result?.admittedAt ?? job.endedAt ?? 0 };
+  }));
+  doc.recentSchedules = [...settled, ...outcomes.filter(outcome => outcome !== undefined)]
+    .sort(newestOutcome).slice(0, recentLimit).map(({ id }) => id);
+}
+
+async function reconcileOutcomes(tx: Tx, doc: BranchState) {
+  const outstanding = doc.outstandingSchedules ?? [];
+  if (!outstanding.length) return;
+  const tasks = await Promise.all(outstanding.map(id => tx.task(id)));
+  // Durable can terminate a task without running its phase. Do not promote abort-marked or completing tasks yet.
+  const active = tasks.flatMap(task => task && task.state.status !== "terminal" ? [task.id] : []);
+  if (active.length === outstanding.length) return;
+  doc.outstandingSchedules = active;
+  await rememberOutcomes(tx, doc, tasks.flatMap(task => task?.state.status === "terminal"
+    ? [{ id: task.id, at: task.endedAt ?? 0 }] : []));
 }
 
 function terminal(admittedAt?: number) {
@@ -87,13 +118,17 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
             }
             const key = requestId(id, rule && dueAt);
             const existing = await tx.submissionByRequest(conversationId, key);
+            const doc = await tx.doc(BranchDoc, conversationId);
             // One-shot admission wins over cancellation, even if its turn was aborted or never posted.
             if (!rule && existing) {
-              await rememberOutcome(tx, conversationId, id);
+              await rememberOutcomes(tx, doc, [{ id, at: now }]);
               return terminal();
             }
-            const doc = await tx.doc(BranchDoc, conversationId);
-            if ((await tx.doc(Source, input.key, null)).cancelledAt !== undefined || doc.archived) return terminal();
+            if ((await tx.doc(Source, input.key, null)).cancelledAt !== undefined) return terminal();
+            if (doc.archived) {
+              await rememberOutcomes(tx, doc, [{ id, at: now }]);
+              return terminal();
+            }
             const sleep = (until: number, saved = checkpoint) => {
               // Recurring tasks use timer-only sleeps so expired signal memos don't accumulate on a live series.
               // Cancellation for those jobs first commits its decision, then marks the task for abort to clean it up.
@@ -113,8 +148,8 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               return submitted;
             }
             if (!rule) {
+              await rememberOutcomes(tx, doc, [{ id, at: now }]);
               await admit();
-              await rememberOutcome(tx, conversationId, id);
               return terminal(now);
             }
             let skipped: Skip | undefined;
@@ -194,6 +229,14 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
 }
 
 type ScheduleTask = ReturnType<typeof scheduling>["task"];
+
+export async function createScheduleTask(tx: Tx, task: ScheduleTask, branch: ConversationId, input: Input) {
+  const doc = await tx.doc(BranchDoc, branch);
+  await reconcileOutcomes(tx, doc);
+  const id = await tx.createTask(task, input, { ownership: { kind: "conversation" }, background: true });
+  doc.outstandingSchedules = [...(doc.outstandingSchedules ?? []), id];
+  return id;
+}
 
 async function liveJobs(tx: Tx, conversationId?: ConversationId): Promise<Job[]> {
   // Bounded by confirmation limits, with no history walk even for a long-lived series.
@@ -387,7 +430,7 @@ export function confirmSchedule(task: ScheduleTask, branch: Conversation, call: 
     }
     const job: Input = { key: id, content: review.content, dueAt: review.dueAt, displayTime: review.displayTime,
       ...(review.recurrence ? { recurrence: { ...review.recurrence } } : {}) };
-    const jobId = await tx.createTask(task, job, { ownership: { kind: "conversation" }, background: true });
+    const jobId = await createScheduleTask(tx, task, branch.id, job);
     proposal.confirmed = { id: jobId, by: submission.id };
     const { key: _key, ...saved } = job;
     return { ...saved, branchId: branch.id, id: jobId, status: "pending", late: false } satisfies Schedule;
@@ -397,19 +440,20 @@ export function confirmSchedule(task: ScheduleTask, branch: Conversation, call: 
 export function listSchedules(branch: Conversation, now: number, context = ctx) {
   return branch.commit(async tx => {
     const live = await liveJobs(tx, branch.id);
-    const recent = (await tx.doc(BranchDoc, branch.id)).recentSchedules ?? [];
-    const indexed = (await Promise.all(recent.map(id => tx.task(id)))) as (Job | undefined)[];
-    // Include tasks that faulted in Durable before they wrote to the display index.
+    const doc = await tx.doc(BranchDoc, branch.id);
+    await reconcileOutcomes(tx, doc);
+    const indexed = (await Promise.all((doc.recentSchedules ?? []).map(id => tx.task(id)))) as (Job | undefined)[];
+    // Keep the bounded legacy fallback for tasks created before outstanding IDs were tracked.
     const terminal = (await tx.scanTasks({ kind: scheduleTaskKind, conversationId: branch.id, status: "terminal", order: "descending" }, recentLimit)).items as Job[];
     const jobs = new Map([...live, ...terminal, ...indexed.filter(job => job !== undefined)].map(job => [job.id, job]));
     const items = await Promise.all([...jobs.values()].map(async job => {
       const item = await view(tx, job, now);
-      return { item, at: item.cancelledAt ?? item.admittedAt ?? job.endedAt ?? 0 };
+      return { item, id: job.id, at: item.cancelledAt ?? item.admittedAt ?? job.endedAt ?? 0 };
     }));
     const pending = items.filter(({ item }) => item.status === "pending").map(({ item }) => item)
       .sort((a, b) => a.dueAt - b.dueAt || a.id - b.id);
     const history = items.filter(({ item }) => item.status !== "pending")
-      .sort((a, b) => b.at - a.at || b.item.id - a.item.id).slice(0, recentLimit).map(({ item }) => item);
+      .sort(newestOutcome).slice(0, recentLimit).map(({ item }) => item);
     return { jobs: [...pending, ...history] };
   }, context);
 }
@@ -426,7 +470,7 @@ async function markCancelled(tx: Tx, job: Job, now: number, authorizePending?: (
     const last = job.state.checkpoint?.last;
     if (last) source.last = last;
   }
-  await rememberOutcome(tx, job.conversationId, job.id);
+  await rememberOutcomes(tx, await tx.doc(BranchDoc, job.conversationId), [{ id: job.id, at: now }]);
   return { ...current, status: "cancelled", late: false, cancelledAt: now };
 }
 

@@ -4,10 +4,11 @@ import { type Conversation, type SetTimer, type SubmissionId, type TaskId } from
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
+import { BranchDoc } from "../src/branches.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { agentForkEntryKind, messageText } from "../src/protocol.ts";
 import { nextOccurrence, resolveScheduleTime, type ScheduleTime } from "../src/schedule-time.ts";
-import { scheduleRequestPrefix, scheduling } from "../src/schedules.ts";
+import { createScheduleTask, scheduleRequestPrefix, scheduling } from "../src/schedules.ts";
 import { scheduledEntryKind, type Schedule } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fixture, fauxConfig, until } from "./helpers.ts";
@@ -44,8 +45,8 @@ function clock() {
 // Lifecycle fixtures start with persisted tasks. Separate HTTP/Faux tests below exercise all of chat admission.
 const fixtureTask = scheduling(async () => { throw new Error("Fixture definition must not be installed"); }, () => { throw new Error(); }).task;
 async function schedule(branch: Conversation, key: string, dueAt: number, content = key, recurrence?: Schedule["recurrence"]) {
-  const id = await branch.commit(tx => tx.createTask(fixtureTask, { key: `${branch.id}:fixture:${key}`, content, dueAt,
-    ...(recurrence ? { recurrence } : {}) }, { ownership: { kind: "conversation" }, background: true }), ctx);
+  const id = await branch.commit(tx => createScheduleTask(tx, fixtureTask, branch.id, { key: `${branch.id}:fixture:${key}`, content, dueAt,
+    ...(recurrence ? { recurrence } : {}) }), ctx);
   return { id, branchId: branch.id, content, dueAt, status: "pending" as const, late: false };
 }
 const day = 24 * 60 * minute;
@@ -962,6 +963,75 @@ test("idle wall-clock catch-up observes scheduled run failure like an ordinary a
   const submitted = await status(host, root, job.id, "submitted");
   assert.match(String(reported?.arguments[0]), new RegExp(`^Run failed \\(submission ${submitted.submissionId}\\)`));
   assert.equal(submitted.unanswered, true);
+});
+
+test("a scheduled submission lookup failure is logged without replaying admission or logging private detail", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const host = await openHost(fauxConfig(await fixture(t)), time.options);
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const job = await schedule(root, "observe", start + minute, "A synthetic private prompt");
+  await time.armed(job.dueAt);
+  const log = t.mock.method(console, "error", () => {});
+  const lookup = t.mock.method(host.harness, "submission", async () => {
+    throw new TypeError(job.content);
+  }, { times: 1 });
+  time.to(job.dueAt);
+  const admitted = await status(host, root, job.id, "submitted");
+  await root.waitForIdle(ctx);
+  const diagnostic = await until(() => log.mock.calls.find(call => String(call.arguments[0]).includes("Could not observe scheduled submission")));
+  assert.deepEqual(diagnostic?.arguments, [`Could not observe scheduled submission ${admitted.submissionId}: TypeError`]);
+  assert.equal(lookup.mock.callCount(), 1);
+  assert.deepEqual((await scheduled(root)).map(entry => entry.data), [{ scheduleId: job.id, dueAt: job.dueAt }]);
+  const settled = await host.harness.waitForTask(job.id, ctx);
+  assert.equal(settled.state.outcome?.status, "completed");
+});
+
+test("recent outcomes retain old tasks that fault at their due time before dispatch writes an outcome", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const host = await openHost(fauxConfig(await fixture(t)), time.options);
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const old = await schedule(root, "later-fault", start + 60 * minute);
+  const second = await schedule(root, "latest-fault", old.dueAt + minute);
+  for (let i = 0; i < 21; i++) {
+    const newer = await schedule(root, `newer-${i}`, start + minute);
+    await host.cancelSchedule(root, newer.id);
+    await host.harness.waitForTask(newer.id, ctx);
+  }
+  const snapshot = () => host.harness.snapshot(BranchDoc, root.id, ctx);
+  const faultAtDue = async (job: typeof old) => {
+    await time.armed(job.dueAt);
+    // Only the due task resolves a conversation at this point. Throw before it enters its admission commit.
+    t.mock.method(host.harness, "conversation", async () => { throw new Error("Synthetic dispatch lookup failure"); }, { times: 1 });
+    time.to(job.dueAt);
+    const settled = await host.harness.waitForTask(job.id, ctx);
+    assert.equal(settled.state.outcome?.status, "faulted");
+    assert.equal((await host.harness.getTask(job.id, ctx))?.endedAt, job.dueAt);
+  };
+  await faultAtDue(old);
+  assert.deepEqual((await snapshot())?.outstandingSchedules, [old.id, second.id]);
+  assert.ok(!(await snapshot())?.recentSchedules?.includes(old.id));
+  const series = await schedule(root, "pending-series", start + day + minute, "Review plants", daily);
+  await until(() => host.harness.getTask(series.id, ctx), task => task?.state.status === "sleeping");
+  assert.deepEqual((await snapshot())?.outstandingSchedules, [second.id, series.id], "creation reclaims the terminal slot before tracking a new job");
+  await faultAtDue(second);
+  const { jobs } = await host.listSchedules(root);
+  assert.deepEqual(jobs.slice(0, 3).map(job => [job.id, job.status]), [[series.id, "pending"], [second.id, "failed"], [old.id, "failed"]]);
+  assert.deepEqual((await snapshot())?.outstandingSchedules, [series.id], "listing also reconciles faults");
+  assert.equal(jobs.length, 21);
+  assert.equal(new Set(jobs.map(job => job.id)).size, 21);
+
+  // A full window of cancellations after a backwards clock jump must not evict the more recent failures.
+  time.to(start + 1_000);
+  let lastCancelled;
+  for (let i = 0; i < 20; i++) {
+    lastCancelled = await schedule(root, `after-clock-jump-${i}`, start + day);
+    await host.cancelSchedule(root, lastCancelled.id);
+    await host.harness.waitForTask(lastCancelled.id, ctx);
+  }
+  assert.deepEqual((await host.listSchedules(root)).jobs.slice(0, 4).map(job => job.id), [series.id, second.id, old.id, lastCancelled?.id]);
+  assert.deepEqual(await scheduled(root), []);
 });
 
 test("recent outcomes include older jobs that have just been admitted", { timeout: 25_000 }, async t => {

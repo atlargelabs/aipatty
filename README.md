@@ -336,10 +336,11 @@ schedule ID after saving.
 Scheduled turns, tool results and model-authored fork prompts cannot supply chat approval.
 
 Ask “List my schedules” or “Cancel schedule #123” in the branch. You can also open **⋯ → Schedules** to list or
-cancel without the model, even while the branch is busy. The list shows next due times and recent queue or skip
-outcomes, not reply completion. Cancelling a series or archiving a branch stops future occurrences; already queued
-prompts follow normal **Abort** rules. Delivered text is literal and labelled **Scheduled prompt**. Forks can inherit
-existing messages, not schedules or approvals.
+cancel without the model, even while the branch is busy. The list shows next due times and recent outcomes, including
+queue, skip and failure states, not reply completion. If the browser cannot format the schedule's time zone, it shows
+the instant in UTC. Cancelling a series or archiving a branch stops future occurrences; already queued prompts follow
+normal **Abort** rules. Delivered text is literal and labelled **Scheduled prompt**. Forks can inherit existing messages,
+not schedules or approvals.
 
 One-shots queue once when possible, even if late. Recurrences keep local wall time in the chosen IANA zone: a
 spring-forward gap is skipped and a repeated fall-back hour runs once at the earlier instant. A slot over one minute

@@ -8,10 +8,16 @@ function time(at: number, zone?: string, displayTime?: string): HTMLTimeElement 
   const node = document.createElement("time");
   node.dateTime = new Date(at).toISOString();
   node.title = node.dateTime;
-  node.textContent = displayTime ?? new Intl.DateTimeFormat(undefined, {
-    year: "numeric", month: "short", day: "numeric",
-    hour: "numeric", minute: "2-digit", timeZoneName: "shortOffset", timeZone: zone,
-  }).format(at);
+  try {
+    node.textContent = displayTime ?? new Intl.DateTimeFormat(undefined, {
+      year: "numeric", month: "short", day: "numeric",
+      hour: "numeric", minute: "2-digit", timeZoneName: "shortOffset", timeZone: zone,
+    }).format(at);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    // An older browser may not know the server's zone. Show the same instant, explicitly in UTC.
+    node.textContent = `${node.dateTime.slice(0, 16).replace("T", " ")} UTC`;
+  }
   return node;
 }
 
@@ -97,7 +103,6 @@ export function scheduleControls({ api, current }: {
   function draw(jobs: Schedule[], opened: View) {
     const encoded = JSON.stringify(jobs);
     if (opened.rendered === encoded) return;
-    opened.rendered = encoded;
     const focused = list.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.job : undefined;
     list.replaceChildren(...jobs.map(job => {
       const row = document.createElement("li");
@@ -139,6 +144,7 @@ export function scheduleControls({ api, current }: {
       return row;
     }));
     if (focused) (list.querySelector<HTMLElement>(`[data-job="${focused}"]`) ?? close).focus({ preventScroll: true });
+    opened.rendered = encoded;
   }
 
   async function refresh(opened: View, result?: string) {

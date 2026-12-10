@@ -2522,6 +2522,22 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   const [, oneShot] = await until(() => host.listSchedules(branch).then(result => result.jobs), jobs => jobs.length === 2);
   await waitFor(browser, "saved one-shot ID", state => state.messages.some(text => text.includes(`Saved schedule #${oneShot.id}`)));
 
+  // Fail the first render, then let the poll retry the same data with a browser that doesn't know the zone.
+  await browser.evaluate(`(() => {
+    const list = document.querySelector('#schedule-jobs');
+    list.replaceChildren = function (...rows) {
+      if (!rows.length) return Element.prototype.replaceChildren.call(this);
+      delete this.replaceChildren;
+      throw new Error('Synthetic render failure');
+    };
+    window.scheduleTestDateTimeFormat = Intl.DateTimeFormat;
+    Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
+      construct(target, args) {
+        if (args[1]?.timeZone === ${JSON.stringify(zone)}) throw new RangeError('Synthetic unknown time zone');
+        return Reflect.construct(target, args);
+      },
+    });
+  })()`);
   // Keyboard-only disclosure and dialog, including focus return and branch-scoped reads.
   await browser.evaluate("document.querySelector('#branch-more').focus()");
   await browser.key("Enter");
@@ -2533,7 +2549,12 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   await browser.key("Enter");
   assert.equal(await focus(), "schedules-close");
   const jobs = () => browser.evaluate<string>(`document.querySelector('#schedule-jobs').textContent`);
-  await until(jobs, text => text.includes(once));
+  const scheduleStatus = () => browser.evaluate<string>(`document.querySelector('#schedules-status').textContent`);
+  await until(scheduleStatus, text => text.includes("Could not refresh schedules: Synthetic render failure"));
+  assert.equal(await jobs(), "");
+  assert.match(await until(jobs, text => text.includes(once), 15_000), /Next: 2030-11-04 14:00 UTC/);
+  assert.equal(await scheduleStatus(), "");
+  await browser.evaluate(`Intl.DateTimeFormat = window.scheduleTestDateTimeFormat; delete window.scheduleTestDateTimeFormat;`);
   assert.equal(await browser.evaluate(`document.querySelector('#schedule-jobs sample')`), null);
   await browser.key("Escape");
   assert.equal(await focus(), "branch-more");

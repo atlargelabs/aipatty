@@ -349,6 +349,7 @@ async function openOwnedHost(config: Config, {
     // Branches recovered while others were still blocked: their aborted work settles once scheduling resumes.
     const recovered: Conversation[] = [];
     let upgrading = false;
+    let harnessClosing = false;
     let schedulesReady = !deferSchedules;
     const scheduleActivation = Promise.withResolvers<void>();
 
@@ -446,8 +447,14 @@ async function openOwnedHost(config: Config, {
         const gate = upgrading || blocked.size || (await status(branch)).modelStatus !== "available" ? "unavailable" : "ready";
         const admitted = await run(branch, gate);
         if (admitted !== undefined) {
-          // Observe only a new, committed admission. Waiting on a submission can resume Durable.
-          void harness.submission(admitted, ctx).then(submission => { if (submission) logFailure(submission); }, () => {});
+          // Observe only a new, committed admission. A monitoring failure must not retry it.
+          void harness.submission(admitted, ctx).then(submission => {
+            if (submission) logFailure(submission);
+            else if (!harnessClosing) console.error(`Could not observe scheduled submission ${admitted}: not found`);
+          }, (error: unknown) => {
+            // Log the error type, not its message, stack or cause, which can include local data.
+            if (!harnessClosing) console.error(`Could not observe scheduled submission ${admitted}: ${error instanceof Error ? error.name : typeof error}`);
+          });
         }
       }, context));
     };
@@ -466,7 +473,6 @@ async function openOwnedHost(config: Config, {
         return write(await scheduleBranch(id));
       }, context);
     }
-    let harnessClosing = false;
     const logCleanup = (error: unknown) => {
       if (!harnessClosing) console.error("Could not release cancelled schedules:", error);
     };
