@@ -246,7 +246,7 @@ across currencies or across calls in different currencies. Raw SQL does not appl
 
 Start with `SELECT` or `WITH` (no leading comments). Use one statement with quoted literals instead of bind parameters.
 A final semicolon is optional; only whitespace may follow it. Joins, subqueries, set operations, aggregates, window
-functions and bounded recursive CTEs are supported. The executor allows [reviewed built-in functions](../src/apps/accounts/query-spec.ts)
+functions and bounded recursive CTEs are supported. The executor allows [reviewed built-in functions](../src/apps/accounts/query-spec.js)
 such as `lower`, `strftime`, `round`, `hex`, `json_extract`, `sum` and `row_number`; some depend on the SQLite build.
 A columnless read of a named CTE can look like a virtual-table read to SQLite's authorizer. For example, if
 `COUNT(*) FROM filtered` is rejected, have the CTE select `1 AS n` and count `n` instead. No `EXPLAIN`, PRAGMAs, writes,

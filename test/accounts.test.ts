@@ -10,10 +10,12 @@ import { startApi } from "../src/api.ts";
 import { maxBatchCsvBytes, maxCsvBytes, maxImportRows, parseCsv } from "../src/apps/accounts/csv.ts";
 import { maxLedger, taxonomy, type Fields } from "../src/apps/accounts/model.ts";
 import { proposalIdSelect } from "../src/apps/accounts/proposal.ts";
+import { queryErrors } from "../src/apps/accounts/query-spec.js";
 import { blocks, totals, trend } from "../src/apps/accounts/report.ts";
 import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
 import { openHost } from "../src/host.ts";
 import { messageText } from "../src/protocol.ts";
+import { accountsSqlAvailable, fixtureProposalId } from "./fixtures/accounts-sql.ts";
 import { fauxConfig, fixture } from "./helpers.ts";
 
 const header = "date,details,payment_type,amount,transaction_id\n";
@@ -477,14 +479,24 @@ test("Accounts connects only SQL reads and proposals, and only accepts decisions
     if (id !== "original") assert.doesNotMatch(text, /Original details|Payment marker|bank-private/);
     return JSON.parse(text);
   };
-  assert.deepEqual(await report("original"), {
-    columns: ["details", "payment_type", "merchant", "source_id"],
-    rows: [[saved.row.details, saved.row.paymentType, saved.row.merchant, saved.row.sourceId]],
-  });
   const badArgs = await resultOf("invalid-sql-args");
   assert.ok(badArgs?.role === "toolResult" && badArgs.isError);
   assert.doesNotMatch(messageText(badArgs), /not-a-ledger\.sqlite/);
-  const { rows: [[id]] } = await report("sql");
+  let id: string;
+  if (accountsSqlAvailable) {
+    assert.deepEqual(await report("original"), {
+      columns: ["details", "payment_type", "merchant", "source_id"],
+      rows: [[saved.row.details, saved.row.paymentType, saved.row.merchant, saved.row.sourceId]],
+    });
+    ({ rows: [[id]] } = await report("sql"));
+  } else {
+    for (const call of ["original", "sql"]) {
+      const denied = await resultOf(call);
+      assert.ok(denied?.role === "toolResult" && denied.isError);
+      assert.ok(messageText(denied).includes(queryErrors.unavailable));
+    }
+    id = fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), example.id);
+  }
   const proposalsUrl = `${base}/apps/accounts/api/proposals`;
   const proposalInput = { changes: [{ id, merchant: null, kind: "transfer" }] };
   const pending = async () => {

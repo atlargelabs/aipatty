@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { AccountsError } from "./model.ts";
-import { maxQueryBytes, maxSqlBytes, queryDeadlineMs, queryErrors, queryLinuxDataKiB, type QueryFailure } from "./query-spec.ts";
+import { maxQueryBytes, maxSqlBytes, queryDeadlineMs, queryErrors, queryLinuxDataKiB } from "./query-spec.js";
 
-const executor = fileURLToPath(new URL("./query-executor.ts", import.meta.url));
+type QueryFailure = keyof typeof queryErrors;
+const executor = fileURLToPath(new URL("./query-executor.js", import.meta.url));
 // Stock Node can disable SQLite memory accounting. On supported Linux kernels RLIMIT_DATA also
 // caps native heap allocations made with mmap, without counting V8's reserved address space.
 const linuxLimit = process.platform === "linux" ? `ulimit -d ${queryLinuxDataKiB} && ` : "";
@@ -12,8 +13,9 @@ function run(payload: string): Promise<string> {
   return new Promise((resolve, reject) => {
     // The OS CPU limit also covers a child whose server dies. Disable core files.
     // The fixed POSIX wrapper sees no SQL or database path; the payload travels only on stdin.
+    // This worker doesn't need JIT code space, which can exceed the Linux data limit at startup.
     const child = execFile("/bin/sh", ["-c", `${linuxLimit}ulimit -c 0 && ulimit -t "$1" && shift && exec "$@"`, "accounts-sql",
-      String(Math.ceil(queryDeadlineMs / 1000)), process.execPath, "--max-old-space-size=96", executor], {
+      String(Math.ceil(queryDeadlineMs / 1000)), process.execPath, "--jitless", "--max-old-space-size=96", executor], {
       // Don't inherit credentials, loader settings or the host's timezone.
       env: { TZ: "UTC0" }, timeout: queryDeadlineMs, killSignal: "SIGKILL", maxBuffer: maxQueryBytes,
     }, (error, stdout) => {

@@ -6,9 +6,12 @@ import { test, type TestContext } from "node:test";
 import { classificationProposals, maxProposalRows, proposalIdSelect, proposalLifetimeSeconds } from "../src/apps/accounts/proposal.ts";
 import { accountsQuery } from "../src/apps/accounts/query.ts";
 import { maxQueryColumns, maxQueryRows, maxSqlBytes, maxSqliteValueBytes, queryErrors,
-  queryLinuxDataKiB, queryMemoryBytes } from "../src/apps/accounts/query-spec.ts";
+  queryLinuxDataKiB, queryMemoryBytes } from "../src/apps/accounts/query-spec.js";
 import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
+import { accountsSqlAvailable, fixtureProposalId, sqliteMemoryAccounting } from "./fixtures/accounts-sql.ts";
 import { fixture } from "./helpers.ts";
+
+const sqlTests = { skip: accountsSqlAvailable ? false : "This build has no enforceable chat SQL allocator limit" };
 
 function importRows(store: AccountsStore, rows: string[], account = "Example account", currency = "GBP") {
   const input = { account, currency, csv: "date,details,payment_type,amount,transaction_id\n" + rows.join("\n") };
@@ -34,13 +37,17 @@ async function setup(t: TestContext, now?: () => number) {
   t.after(() => { proposals.clear(); store.close(); });
   const query = accountsQuery(store.path);
   const run = async (sql: string) => JSON.parse(await query({ sql }));
-  const selectIds = async () => (await run(`${proposalIdSelect} ORDER BY t.id LIMIT 10`)).rows.map(([id]: [string]) => id) as string[];
-  const ids = await selectIds();
-  return { dir, store, proposals, query, run, ids, selectIds, ledger: () => store.ledger({}).rows.sort((a, b) => a.id - b.id) };
+  const ids = [1, 2, 3].map(id => fixtureProposalId(store.path, id));
+  return { dir, store, proposals, query, run, ids, ledger: () => store.ledger({}).rows.sort((a, b) => a.id - b.id) };
 }
 
-test("Accounts SQL reads the private fields, rules and schema from the actual ledger", async t => {
-  const { store, run, ledger } = await setup(t);
+test("Accounts SQL fails closed when no allocator limit is enforceable", { skip: accountsSqlAvailable }, async t => {
+  const { query } = await setup(t);
+  await assert.rejects(query({ sql: "SELECT 1" }), { message: queryErrors.unavailable });
+});
+
+test("Accounts SQL reads the private fields, rules and schema from the actual ledger", sqlTests, async t => {
+  const { store, run, ids, ledger } = await setup(t);
   save(store, 1, { ...classifications, merchant: "Example saved merchant" }, { saveRule: true });
   save(store, 3, classifications, { saveRule: true, matchMode: "regex", pattern: "^Original third fixture$" });
   const before = ledger();
@@ -60,10 +67,11 @@ test("Accounts SQL reads the private fields, rules and schema from the actual le
   const columns = await run("SELECT * FROM transactions LIMIT 0");
   assert.ok(columns.columns.includes("statement_time") && columns.columns.includes("revision"));
   assert.deepEqual(columns.rows, []);
+  assert.deepEqual((await run(`${proposalIdSelect} ORDER BY t.id LIMIT 10`)).rows.flat(), ids);
   assert.deepEqual(ledger(), before);
 });
 
-test("Accounts SQL supports joins, aggregates, CTEs, windows, subqueries, set operations and built-ins", async t => {
+test("Accounts SQL supports joins, aggregates, CTEs, windows, subqueries, set operations and built-ins", sqlTests, async t => {
   const { store, run } = await setup(t);
   importRows(store, ["2026-01-01,Euro fixture,Card fixture,-9.00,fixture-eur"], "Example EUR", "EUR");
   importRows(store, ["2026-01-01,Other account fixture,Card fixture,-0.05,fixture-other"], "Other example");
@@ -82,7 +90,7 @@ test("Accounts SQL supports joins, aggregates, CTEs, windows, subqueries, set op
     SELECT sum(n) FROM series`)).rows, [[15]]);
 });
 
-test("Accounts SQL sees committed WAL changes, not an uncommitted writer or an immutable copy", async t => {
+test("Accounts SQL sees committed WAL changes, not an uncommitted writer or an immutable copy", sqlTests, async t => {
   const { dir, run } = await setup(t);
   const path = join(dir, "accounts.sqlite");
   assert.ok((await stat(path + "-wal")).size > 0);
@@ -93,7 +101,7 @@ test("Accounts SQL sees committed WAL changes, not an uncommitted writer or an i
   assert.deepEqual((await run("SELECT merchant FROM transactions WHERE id = 1")).rows, [["Fixture pending"]]);
 });
 
-test("Accounts SQL rejects writes, external sources and multiple statements without SQLite diagnostics", async t => {
+test("Accounts SQL rejects writes, external sources and multiple statements without SQLite diagnostics", sqlTests, async t => {
   const { dir, query, ledger } = await setup(t);
   const other = join(dir, "external-fixture.sqlite");
   const output = join(dir, "no-output.sqlite");
@@ -127,7 +135,7 @@ test("Accounts SQL rejects writes, external sources and multiple statements with
   await assert.rejects(stat(missing), { code: "ENOENT" });
 });
 
-test("Accounts SQL has typed, bounded results and no partial replies on output or work limits", { timeout: 15_000 }, async t => {
+test("Accounts SQL has typed, bounded results and no partial replies on output or work limits", { ...sqlTests, timeout: 15_000 }, async t => {
   const { dir, store, query, run } = await setup(t);
   const account = "例".repeat(80);
   importRows(store, Array.from({ length: maxQueryRows + 1 }, (_, i) => `2026-01-01,Example item,Card fixture,-0.01,bound-${i}`), account);
@@ -146,11 +154,11 @@ test("Accounts SQL has typed, bounded results and no partial replies on output o
   assert.deepEqual((await run(`SELECT hex(value), CAST(9007199254740993 AS TEXT), NULL, 1.5, 7 FROM fixture_blob`)).rows,
     [["00FF42", "9007199254740993", null, 1.5, 7]]);
   // Store real bytes (not lazy zero BLOBs) in memory above the applicable SQLite or Linux allocator ceiling.
-  const heapLimit = process.platform === "linux" ? queryLinuxDataKiB * 1024 : queryMemoryBytes;
-  const blobBytes = 128 * 1024;
-  await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < ${2 * heapLimit / blobBytes}),
-    buffers AS MATERIALIZED (SELECT n, randomblob(${blobBytes}) AS b FROM seq)
-    SELECT 'first row' UNION ALL SELECT sum(length(b)) FROM buffers` }), { message: queryErrors.work });
+  const heapLimit = sqliteMemoryAccounting ? queryMemoryBytes : queryLinuxDataKiB * 1024;
+  const cellBytes = 128 * 1024;
+  await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < ${2 * heapLimit / cellBytes}),
+    buffers AS MATERIALIZED (SELECT n, hex(zeroblob(${cellBytes / 2})) AS text FROM seq)
+    SELECT 'first row' UNION ALL SELECT sum(length(text)) FROM buffers` }), { message: queryErrors.memory });
   await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq)
     SELECT 'first row' UNION ALL SELECT sum(n) FROM seq` }), { message: queryErrors.work });
   assert.equal((await run(`SELECT id FROM transactions ORDER BY id LIMIT ${maxQueryRows}`)).rows.length, maxQueryRows);
@@ -221,7 +229,7 @@ test("Classification approval rolls back the entire batch on a revision conflict
 
 test("Classification proposals expire and cannot retarget reused IDs after reset or replay", async t => {
   let time = 0;
-  const { dir, ids, selectIds, run, store, proposals, ledger } = await setup(t, () => time);
+  const { dir, ids, store, proposals, ledger } = await setup(t, () => time);
   const patch = (id: string) => ({ changes: [{ id, kind: "transfer" }] });
   const stage = (id: string) => { proposals.stage(patch(id)); return proposals.review().proposal!.token; };
   const first = stage(ids[0]);
@@ -233,14 +241,14 @@ test("Classification proposals expire and cannot retarget reused IDs after reset
   assert.equal(ledger()[0].id, 1);
   assert.throws(() => proposals.decide({ token: second, action: "approve" }), /stale/);
   assert.throws(() => stage(ids[0]), /not in the current ledger/);
-  const [fresh] = await selectIds();
+  const fresh = fixtureProposalId(store.path, 1);
   stage(fresh);
   assert.throws(() => proposals.decide({ token: first, action: "reject" }), /no longer pending/);
   assert.ok(proposals.review().proposal);
   // Open a new app session on the same fixture: IDs persist, proposals are only in process memory.
   const reopened = openAccountsStore(dir);
   try {
-    assert.equal((await run(`${proposalIdSelect} AND t.id = 1`)).rows[0][0], fresh);
+    assert.equal(fixtureProposalId(reopened.path, 1), fresh);
     assert.deepEqual(classificationProposals(reopened).review(), { proposal: null });
   } finally { reopened.close(); }
   assert.ok(ledger().every(row => row.revision === 0 && row.kind === "unassigned"));

@@ -1,19 +1,31 @@
-// Disposable process. stdin carries SQL and the database path chosen by the Accounts app, not the model.
+// @ts-check
+// Disposable process. Plain JS lets it run without V8's JIT (Node's TS loader requires WebAssembly).
+// stdin carries SQL and the database path chosen by the Accounts app, not the model.
 import { readFileSync } from "node:fs";
-import { DatabaseSync, constants as c, type SQLOutputValue } from "node:sqlite";
+import { DatabaseSync, constants as c } from "node:sqlite";
 import { maxQueryBytes, maxQueryCellBytes, maxQueryCells, maxQueryColumns, maxQueryRows, maxSqliteValueBytes,
-  queryFunctions, queryMemoryBytes, type QueryFailure } from "./query-spec.ts";
+  queryFunctions, queryLinuxDataKiB, queryMemoryBytes } from "./query-spec.js";
 
 class QueryError extends Error {
-  readonly reason: QueryFailure;
-  constructor(reason: QueryFailure) { super(reason); this.reason = reason; }
+  /** @param {keyof typeof import("./query-spec.js").queryErrors} reason */
+  constructor(reason) { super(reason); this.reason = reason; }
 }
 
-function sqliteCode(error: unknown) {
+/** @param {unknown} error */
+function sqliteCode(error) {
   return typeof error === "object" && error !== null && "errcode" in error ? error.errcode : undefined;
 }
 
-function execute({ sql, path }: { sql: string; path: string }) {
+function hasLinuxDataLimit() {
+  if (process.platform !== "linux") return false;
+  // Check the kernel's inherited soft and hard limits before relying on this fallback.
+  const match = /^Max data size[ \t]+(\d+)[ \t]+(\d+)[ \t]+bytes\b/mu.exec(readFileSync("/proc/self/limits", "utf8"));
+  const bytes = queryLinuxDataKiB * 1024;
+  return Number(match?.[1]) === bytes && Number(match?.[2]) === bytes;
+}
+
+/** @param {{ sql: string, path: string }} input */
+function execute({ sql, path }) {
   using db = new DatabaseSync(path, {
     readOnly: true, defensive: true, allowExtension: false, enableDoubleQuotedStringLiterals: false,
     limits: { length: maxSqliteValueBytes, attach: 0, variableNumber: 0 },
@@ -28,7 +40,7 @@ function execute({ sql, path }: { sql: string; path: string }) {
   // SQLite reports the configured hard_heap_limit even if memory accounting is disabled.
   // Only the Linux launcher has an independent native heap cap for those builds.
   // Likewise, TEMP_STORE=0 ignores temp_store even when the readback says MEMORY.
-  if ((process.platform !== "linux" && options.includes("DEFAULT_MEMSTATUS=0")) ||
+  if ((options.includes("DEFAULT_MEMSTATUS=0") && !hasLinuxDataLimit()) ||
       !options.some(option => /^TEMP_STORE=[123]$/u.test(option)) ||
       db.prepare("PRAGMA temp_store").get()?.temp_store !== 2 ||
       db.prepare("PRAGMA trusted_schema").get()?.trusted_schema !== 0 ||
@@ -67,7 +79,8 @@ function execute({ sql, path }: { sql: string; path: string }) {
   }
 }
 
-function read(db: DatabaseSync, sql: string) {
+/** @param {DatabaseSync} db @param {string} sql */
+function read(db, sql) {
   // The caller's SQL is never passed to exec(). Reject EXPLAIN and check SQLite's own parsed boundary for stacked SQL.
   if (!/^(?:SELECT|WITH)\b/iu.test(sql)) throw new QueryError("invalid");
   const stmt = db.prepare(sql);
@@ -82,8 +95,9 @@ function read(db: DatabaseSync, sql: string) {
   const header = JSON.stringify({ columns: labels }).slice(0, -1) + ',"rows":[';
   let bytes = Buffer.byteLength(header) + 2;
   if (bytes > maxQueryBytes) throw new QueryError("size");
-  const lines: string[] = [];
-  for (const row of stmt.iterate() as unknown as Iterable<SQLOutputValue[]>) {
+  const lines = [];
+  const rows = /** @type {Iterable<import("node:sqlite").SQLOutputValue[]>} */ (/** @type {unknown} */ (stmt.iterate()));
+  for (const row of rows) {
     if (lines.length >= maxQueryRows || (lines.length + 1) * labels.length > maxQueryCells) throw new QueryError("size");
     const line = JSON.stringify(row.map(value => {
       if (typeof value === "string") {
@@ -106,6 +120,6 @@ try {
   process.stdout.write(execute(JSON.parse(readFileSync(0, "utf8"))));
 } catch (error) {
   // Do not propagate SQLite messages, SQL text, values, or paths.
-  const reason = error instanceof QueryError ? error.reason : sqliteCode(error) === 7 /* SQLITE_NOMEM */ ? "work" : "unavailable";
+  const reason = error instanceof QueryError ? error.reason : sqliteCode(error) === 7 /* SQLITE_NOMEM */ ? "memory" : "unavailable";
   process.stdout.write(JSON.stringify({ error: reason }));
 }

@@ -34,7 +34,7 @@ export const queryErrors = {
   invalid: "Use one SQLite SELECT or WITH … SELECT on Accounts tables, with supported functions, no bind parameters and no statements after the query.",
   size: "Accounts SQL exceeds a value, row, column, cell or byte limit. Select fewer columns, narrow the filters or add an explicit LIMIT. No partial results returned.",
   value: "Accounts SQL results must be text, null, finite numbers or safe integers. Use hex(…) for BLOBs or CAST(… AS TEXT) for large integers.",
+  memory: "Accounts SQL exceeded its memory limit. Try a narrower date or account scope or a simpler query. No partial results returned.",
   work: "Accounts SQL exceeded its time or memory limit. Try a narrower date or account scope or a simpler query. No partial results returned.",
   unavailable: "Accounts SQL could not run in the isolated executor. Try again or use the Accounts app.",
-} as const;
-export type QueryFailure = keyof typeof queryErrors;
+};
