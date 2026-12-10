@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startApi } from "../src/api.ts";
+import { proposalIdSelect } from "../src/apps/accounts/proposal.ts";
 import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
@@ -17,6 +18,7 @@ import { runInspector } from "../src/pi-run-inspect.ts";
 import { messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
 import { brandStylePath } from "../src/web/brand.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
+import { accountsSqlAvailable, fixtureProposalId } from "./fixtures/accounts-sql.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fauxPages, pagesBrowserFixture } from "./fixtures/pages.ts";
 import { endTool, jsonLine, jsonLines, proseEvent, startTool, toolResultEvent, viewChild, viewJob, viewRun } from "./fixtures/pi-run-view.ts";
@@ -3070,7 +3072,8 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
 test("Accounts proposals show exact private before/after values and require an explicit browser decision", { skip: !chrome, timeout: 60_000 }, async t => {
   const models = createModels(), faux = fauxProvider();
   models.setProvider(faux.provider);
-  const host = await openHost(fauxConfig(await fixture(t)), { models });
+  const dir = await fixture(t);
+  const host = await openHost(fauxConfig(dir), { models });
   const api = await startApi(host, health, 0);
   t.after(async () => { await api.close(); await host.close(); });
   const base = `http://127.0.0.1:${api.port}`;
@@ -3103,7 +3106,9 @@ test("Accounts proposals show exact private before/after values and require an e
     assert.ok(result?.role === "toolResult" && !result.isError);
     return JSON.parse(messageText(result));
   };
-  const { rows: [[id]] } = await turn("accounts_query_sql", { currency: "GBP", sql: "SELECT id FROM ledger" }, "demo-sql");
+  const id = accountsSqlAvailable
+    ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id = 1` }, "demo-sql")).rows[0][0] as string
+    : fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), 1);
   const changes = [{ id, kind: "transfer", category: null, subcategory: null, merchant: "<em>New example</em>" }];
   const first = await turn("accounts_propose_classification", { changes }, "demo-first");
   const browser = await openBrowser(t);

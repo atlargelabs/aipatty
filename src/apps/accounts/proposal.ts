@@ -7,8 +7,9 @@ const transactionRef = /^tx_([a-f0-9]{32})_([1-9][0-9]{0,4})$/u;
 export const maxProposalRows = 10;
 export const proposalLifetimeSeconds = 10 * 60;
 export const proposalPath = "/apps/accounts/";
+export const proposalIdSelect = "SELECT 'tx_' || i.generation || '_' || t.id AS id FROM transactions AS t CROSS JOIN ledger_identity AS i WHERE i.singleton = 1";
 export const proposalInput = obj({ changes: arr(obj({
-  id: str({ pattern: transactionRef.source, description: "Copy the exact transaction id from accounts_query_sql." }),
+  id: str({ pattern: transactionRef.source, description: "Copy the exact generation-bound id from the Accounts proposal ID SELECT, not transactions.id or source_id." }),
   kind: opt(oneOf(Object.keys(kinds) as (keyof typeof kinds)[])),
   category: opt(nullable(oneOf(Object.keys(taxonomy) as (keyof typeof taxonomy)[]))),
   subcategory: opt(nullable(str({ minLength: 1, maxLength: maxName }))),
