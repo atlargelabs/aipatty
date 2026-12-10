@@ -34,7 +34,7 @@ export function branchLine(branch: BranchInfo): string {
  * call to end, and cancels `context`: that ends the wait here, and the host, given the same context, then drops the
  * queued call instead of running it after the abort.
  */
-function queued<T>(call: Promise<T>, context: Context): Promise<T> {
+export function queued<T>(call: Promise<T>, context: Context): Promise<T> {
   // awaitWithContext() does not observe the call when the context is already cancelled; its rejection is expected.
   call.catch(() => {});
   return awaitWithContext(call, context);

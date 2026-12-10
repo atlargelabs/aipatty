@@ -279,9 +279,10 @@ overdue prompt is waiting for a missing model, restore it or select an available
 (up to about 30 seconds after recovery while the service is running). Do not send the prompt manually if you still
 want its pending job to run. Cancel it first in **Upcoming**, then send it yourself if needed.
 
-An upgrade candidate does not dispatch schedules until the upgrade has committed. A manual downgrade that keeps
-the current database but runs a release without scheduling does not support dispatching jobs. Cancel pending jobs
-before such a downgrade if you do not want them to dispatch when you return to a release that supports scheduling.
+An upgrade candidate does not dispatch schedules or accept schedule changes until the upgrade has committed.
+A manual downgrade that keeps the current database but runs a release without scheduling cannot manage those jobs.
+An old release can count live schedule tasks as busy and refuse `/upgrade`. If you downgrade with live schedules,
+plan to return to a scheduling-capable release manually, and expect any jobs still pending to run when due.
 
 ## Gym pilot
 

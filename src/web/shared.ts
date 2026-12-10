@@ -13,14 +13,16 @@ export const scheduledEntryKind = "aipatty.scheduled-prompt";
 export const scheduledPromptBytes = 8 * 1024;
 export const scheduleHorizonMs = 366 * 24 * 60 * 60 * 1000;
 
+export const scheduleStatuses = ["pending", "queued", "submitted", "not_posted", "cancelled", "failed"] as const;
 export type Schedule = {
   id: number;
   branchId: number;
   content: string;
   dueAt: number;
-  status: "pending" | "queued" | "submitted" | "not_posted" | "cancelled" | "failed";
+  status: typeof scheduleStatuses[number];
   late: boolean;
   admittedAt?: number;
+  cancelledAt?: number;
   submissionId?: number;
   entryId?: number;
   unanswered?: boolean;

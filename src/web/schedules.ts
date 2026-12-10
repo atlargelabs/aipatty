@@ -38,6 +38,7 @@ export function scheduleControls({ composer, api, current, notice }: {
   const listStatus = $("upcoming-status");
   let generation = 0;
   let request = 0;
+  let polling: number | undefined;
   let rendered = "";
   let draft: ReturnType<Composer["scheduleDraft"]> | undefined;
   let cancelling = false;
@@ -82,9 +83,7 @@ export function scheduleControls({ composer, api, current, notice }: {
         : `Schedule #${job.id} already exists in branch #${job.branchId}: ${label(job)}. Check Upcoming for details.`);
     } catch (problem) {
       if (!still(sendDialog, opened)) return;
-      error.textContent = problem instanceof TypeError || (problem instanceof DOMException && problem.name === "TimeoutError")
-        ? "No save confirmation. Check Upcoming or retry the same draft and time."
-        : (problem as Error).message;
+      error.textContent = (problem as Error).message;
     } finally {
       if (still(sendDialog, opened)) when.disabled = save.disabled = false;
     }
@@ -145,6 +144,7 @@ export function scheduleControls({ composer, api, current, notice }: {
 
   async function refresh(branch: number, opened: number) {
     const seq = ++request;
+    polling = seq;
     try {
       const { jobs } = await api<{ jobs: Schedule[] }>(schedulesPath(branch), { signal: AbortSignal.timeout(8_000) });
       if (!still(upcoming, opened) || seq !== request) return;
@@ -153,6 +153,8 @@ export function scheduleControls({ composer, api, current, notice }: {
       if (listStatus.textContent !== text) listStatus.textContent = text;
     } catch (problem) {
       if (still(upcoming, opened) && seq === request) listStatus.textContent = `Could not refresh schedules: ${(problem as Error).message}`;
+    } finally {
+      if (polling === seq) polling = undefined;
     }
   }
   $("upcoming").addEventListener("click", () => {
@@ -169,7 +171,7 @@ export function scheduleControls({ composer, api, current, notice }: {
   });
   setInterval(() => {
     const branch = current();
-    if (upcoming.open && branch && !cancelling) void refresh(branch.id, generation);
+    if (upcoming.open && branch && !cancelling && polling === undefined) void refresh(branch.id, generation);
   }, 5_000);
 
   return { select() {

@@ -41,6 +41,7 @@ interface HostOptions {
   models?: Models;
   now?: () => number;
   setTimer?: SetTimer;
+  scheduleClockCheckMs?: number;
   // An upgrade candidate must not post scheduled inputs before the upgrade is committed.
   deferSchedules?: boolean;
 }
@@ -173,7 +174,8 @@ async function forkPoint(from: Conversation, at: number | undefined, before: num
 }
 
 async function openOwnedHost(config: Config, {
-  apps: modules = connectedApps, models: scriptedModels, now = Date.now, setTimer, deferSchedules = false,
+  apps: modules = connectedApps, models: scriptedModels, now = Date.now, setTimer, scheduleClockCheckMs = 30_000,
+  deferSchedules = false,
 }: HostOptions): Promise<AgentHost> {
   const models = scriptedModels ?? await openModels(config);
   // Before any conversation resumes: stop and clean up runs the previous process left behind.
@@ -441,6 +443,9 @@ async function openOwnedHost(config: Config, {
         await run(branch, allowed);
       }, context));
     };
+    function assertScheduleWrites() {
+      if (!schedulesReady) throw new HttpError(409, "Try again after the upgrade has finished");
+    }
     host = {
       harness,
       runs,
@@ -490,6 +495,7 @@ async function openOwnedHost(config: Config, {
         }));
       },
       async close() {
+        clearInterval(clockCheck);
         // First, so interrupted runs are left for the next start to report, not settled as aborts.
         await runs.close();
         await uploads.stop();
@@ -578,15 +584,19 @@ async function openOwnedHost(config: Config, {
       },
       async archive(target) {
         if (target.id === ROOT_CONVERSATION_ID) throw new HttpError(400, "The root branch cannot be archived");
-        await exclusive(() => target.commit(async tx => {
-          (await tx.doc(BranchDoc, target.id)).archived = true;
-          await cancelBranchSchedules(tx, target, now());
-        }, ctx));
+        await exclusive(async () => {
+          assertScheduleWrites();
+          await target.commit(async tx => {
+            (await tx.doc(BranchDoc, target.id)).archived = true;
+            await cancelBranchSchedules(tx, target, now());
+          }, ctx);
+        });
         uploads.kick();
       },
       createSchedule(id, source, key, body, context = ctx) {
         return exclusive(async () => {
-          if (upgrading || !schedulesReady) throw new HttpError(409, "Try scheduling again after the upgrade has finished");
+          assertScheduleWrites();
+          if (upgrading) throw new HttpError(409, "Try scheduling again after the upgrade has finished");
           const target = await conversation(id);
           if (!target) throw new HttpError(404, "Conversation not found");
           return createSchedule(schedules.task, target, source, key, body, now(), context);
@@ -594,7 +604,10 @@ async function openOwnedHost(config: Config, {
       },
       enableSchedules() { schedulesReady = true; },
       listSchedules: target => listSchedules(target, now()),
-      cancelSchedule: (target, id) => exclusive(() => cancelSchedule(target, id, now())),
+      cancelSchedule: (target, id) => exclusive(() => {
+        assertScheduleWrites();
+        return cancelSchedule(target, id, now());
+      }),
       async fork(from, { title, at, before }, context = ctx) {
         context.abortSignal?.throwIfAborted();
         const name = validTitle(title);
@@ -676,6 +689,14 @@ async function openOwnedHost(config: Config, {
       conversation,
     };
     if (!blocked.size) harness.resume();
+    // Durable owns the persisted deadlines and normal timers. A relative OS timer can lag a wall-clock jump;
+    // periodically ask Durable whether work is due. Never re-enable its deliberately paused recovery scheduler.
+    const clockCheck = setInterval(() => {
+      if (blocked.size || !schedulesReady) return;
+      try { if (harness.wake().active) harness.resume(); }
+      catch { /* The Harness can be closing; its closed promise clears the check. */ }
+    }, scheduleClockCheckMs).unref();
+    void harness.closed.then(() => clearInterval(clockCheck));
     return host;
   } catch (error) {
     await harness.close(ctx);

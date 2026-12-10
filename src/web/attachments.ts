@@ -1,5 +1,5 @@
 import {
-  attachmentHeader, attachmentId, attachmentLimits, attachmentNameHeader, attachmentTimeoutMs, isAttachment, scheduledPromptBytes,
+  attachmentHeader, attachmentId, attachmentLimits, attachmentNameHeader, attachmentTimeoutMs, isAttachment, scheduledPromptBytes, scheduleStatuses,
   type Attachment, type Schedule,
 } from "./shared.ts";
 
@@ -37,6 +37,12 @@ export async function downloadAttachment(branch: number, entry: number, file: At
 type Pending = { name: string; size: number; cancel: AbortController } | Attachment;
 type Send = { content: string; requestId: string; attachments?: string[] };
 export type ScheduleSend = { content: string; sourceId: string; dueAt: string };
+const noScheduleConfirmation = "No save confirmation. Check Upcoming or retry the same draft and time.";
+
+function confirmedSchedule(saved: Schedule, branch: number, sent: ScheduleSend): boolean {
+  return !!saved && Number.isSafeInteger(saved.id) && saved.id > 0 && saved.branchId === branch && saved.content === sent.content
+    && saved.dueAt === Date.parse(sent.dueAt) && scheduleStatuses.includes(saved.status) && typeof saved.late === "boolean";
+}
 type Draft = {
   files: Pending[];
   text: string;
@@ -336,6 +342,7 @@ export function attachmentComposer({ input, picker, attach, send, later, chips, 
           render();
           try {
             const saved = await schedule(id, value);
+            if (!confirmedSchedule(saved, id, value)) throw new TypeError("Missing or invalid schedule receipt");
             draft.scheduleRetry = undefined;
             if (revision === draft.revision && draft.text === content) {
               draft.text = "";
@@ -343,6 +350,10 @@ export function attachmentComposer({ input, picker, attach, send, later, chips, 
             }
             draft.keepText = !!draft.text;
             return saved;
+          } catch (error) {
+            draft.error = error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")
+              ? noScheduleConfirmation : (error as Error).message;
+            throw new Error(draft.error, { cause: error });
           } finally {
             draft.sending = false;
             save(id, draft);

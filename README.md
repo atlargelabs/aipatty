@@ -325,7 +325,8 @@ In a branch, write a text draft and choose **Send later**. Check the destination
 the dialog also shows the corresponding time and offset in your browser's zone. Saving keeps the exact text without
 asking the model to interpret it. Remove any attachments before scheduling; they are never sent or discarded by **Send later**.
 You can also explicitly ask the assistant in that branch to schedule a prompt: give a date, time and timezone. The
-`schedule_prompt` tool saves on the current branch only and reports the saved instant and schedule ID.
+`schedule_prompt` tool saves on the current branch only and reports the saved instant and schedule ID. A turn
+with a scheduled input cannot use the tool to schedule another prompt; ask in a new chat message or use **Send later**.
 
 Open **Upcoming** in the same branch for pending prompts and recent outcomes, even during a turn. It shows when a due
 prompt is overdue or was queued late. Cancel only while pending; archiving a branch cancels its pending jobs. Once queued,
@@ -473,7 +474,7 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   (1–128 letters, digits, `_` or `-`). `201` returns the saved job; repeat the same source ID and payload to retry.
   Reusing it with a different payload returns `409`. Up to 20 live jobs per branch, 100 total.
   `GET` returns `{ jobs }` with pending prompts and up to 20 recent outcomes. Each job has numeric `id`, `branchId`,
-  `content`, `dueAt` (epoch milliseconds), `status`, `late`, and, when known, `admittedAt`, `submissionId` and `entryId`.
+  `content`, `dueAt` (epoch milliseconds), `status`, `late`, and, when known, `admittedAt`, `cancelledAt`, `submissionId` and `entryId`.
   `DELETE /api/conversations/:id/schedules/:jobId` cancels a pending job and returns its updated record. Already admitted
   jobs return `409`; a job on another branch is not found. Scheduled dispatch request IDs are reserved, not usable with `/messages`.
 - `/api/conversations/:id/attachments` requires `X-Aipatty-Attachment: 1` and does not enable CORS.

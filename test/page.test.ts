@@ -2459,7 +2459,7 @@ test("Send later and Upcoming keep exact text, separate drafts, and manage pendi
     return fauxAssistantMessage("The notes are ready for your next check-in.");
   }, fauxAssistantMessage("Here are your next steps.")]);
   let now = Date.parse("2030-11-02T18:00:00Z");
-  const host = await openHost(fauxConfig(dir), { models, now: () => now });
+  const host = await openHost(fauxConfig(dir), { models, now: () => now, scheduleClockCheckMs: 25 });
   const api = await startApi(host, health, 0);
   t.after(async () => { finish.resolve(); await api.close(); await host.close(); });
   const garden = await host.newBranch("Garden planning");
@@ -2500,7 +2500,7 @@ test("Send later and Upcoming keep exact text, separate drafts, and manage pendi
       if (String(url).endsWith('/schedules') && init?.method === 'POST' && window.schedulePosts.length < 2) {
         window.schedulePosts.push(JSON.parse(init.body));
         await new Promise(resolve => { window.releaseSchedule = resolve; });
-        if (window.schedulePosts.length === 1) throw new TypeError('fixture lost acknowledgement');
+        if (window.schedulePosts.length === 1) return new Response('truncated fixture receipt', { status: response.status });
       }
       return response;
     };
@@ -2523,10 +2523,11 @@ test("Send later and Upcoming keep exact text, separate drafts, and manage pendi
   }
   await browser.evaluate(`${click("#schedule-save")}; ${click("#schedule-save")}`);
   await until(() => browser.evaluate(`window.schedulePosts.length === 1 && typeof window.releaseSchedule === 'function'`));
-  await browser.evaluate("window.releaseSchedule(); window.releaseSchedule = undefined;");
-  await until(() => browser.evaluate(`document.querySelector('#schedule-error').textContent.includes('No save confirmation')`));
   await browser.key("Escape");
   assert.equal(await browser.evaluate(`document.querySelector('#schedule-dialog').open`), false);
+  await browser.evaluate("window.releaseSchedule(); window.releaseSchedule = undefined;");
+  await until(() => browser.evaluate(`document.querySelector('#draft-status').textContent.includes('No save confirmation')`));
+  assert.equal(await draftValue(), content, "an unreadable success receipt cannot clear the draft");
   const [original] = (await host.listSchedules(branch)).jobs;
   assert.equal(original.content, content);
   assert.equal(original.dueAt, Date.parse(utc + "Z"));
@@ -2574,8 +2575,7 @@ test("Send later and Upcoming keep exact text, separate drafts, and manage pendi
     await browser.screenshot(join(process.env.SCHEDULE_SCREENSHOTS, "scheduled-prompt-upcoming.png"));
   }
 
-  now = original.dueAt + 5_000;
-  host.harness.resume();
+  now = original.dueAt + 5_000; // Simulate a wall-clock jump without triggering or re-arming the Durable timer.
   await until(async () => (await host.listSchedules(branch)).jobs.some(job => job.id === original.id && job.status === "queued"));
   assert.equal(faux.state.callCount, 1);
   await until(jobs, text => text.includes("Queued · waiting for the next turn") && text.includes("queued late"));

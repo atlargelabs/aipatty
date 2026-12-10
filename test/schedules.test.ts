@@ -223,6 +223,9 @@ test("overdue jobs stay pending during an upgrade or missing model, then use the
   const nextWake = due + minute + 30_000;
   assert.equal((await status(host, root, job.id, "pending")).late, true);
   await time.armed(nextWake);
+  await assert.rejects(host.cancelSchedule(root, job.id), /upgrade has finished/);
+  const side = (await host.conversation(String((await host.newBranch("Pending candidate")).id)))!;
+  await assert.rejects(host.archive(side), /upgrade has finished/);
   host.enableSchedules();
   time.to(nextWake);
   await time.armed(nextWake + 30_000);
@@ -256,7 +259,7 @@ test("startup leaves overdue jobs intact while a different branch's interrupted 
     await before.submit((await before.conversation(String(sideId)))!, { type: "input", content: "Do not replay this." });
     await interrupted.entered;
     job = await schedule(before, root, "while-away", due);
-    await time.armed(start + 14 * day); // The native timer never needs to chain beyond its maximum delay.
+    await time.armed(due);
   } finally { await before.close(); }
   time.to(due + 5_000);
   const faux = fauxProvider({ models: [{ id: replacement.modelId }] });
@@ -378,4 +381,50 @@ test("the model tool replays one receipt after interruption and never dispatches
   assert.deepEqual((await host.listSchedules(root)).jobs, []);
   assert.deepEqual(await scheduled(branch), []);
   assert.equal(faux.state.callCount, 2);
+});
+
+test("a scheduled turn is not fresh authorization for the model to schedule again", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("schedule_prompt", { dueAt: iso(start + 2 * minute), content: "repeat me" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("A new chat message is needed."),
+  ]);
+  const host = await openHost(fauxConfig(await fixture(t)), { models, ...time.options });
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const job = await schedule(host, root, "one-shot", start + minute, "Try to schedule another copy of this prompt.");
+  await time.armed(job.dueAt);
+  time.to(job.dueAt);
+  await status(host, root, job.id, "submitted");
+  await root.waitForIdle(ctx);
+  assert.deepEqual((await host.listSchedules(root)).jobs.map(item => item.id), [job.id]);
+  const result = (await entries(root)).flatMap(entry => entry.model ?? []).find(message => message.role === "toolResult");
+  assert.ok(result?.isError);
+  assert.match(messageText(result), /a scheduled prompt cannot create another schedule/);
+});
+
+test("recent outcomes include older jobs that have just been admitted", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const host = await openHost(fauxConfig(await fixture(t)), time.options);
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const old = await schedule(host, root, "first-created-last-due", start + 60 * minute);
+  for (let i = 0; i < 21; i++) {
+    const newer = await schedule(host, root, `newer-${i}`, start + minute);
+    await host.cancelSchedule(root, newer.id);
+    await host.harness.waitForTask(newer.id as TaskId, ctx);
+  }
+  const { jobs } = await host.listSchedules(root);
+  assert.equal(jobs.length, 21, "all pending, plus 20 recent outcomes");
+  assert.equal(jobs[0].id, old.id);
+  await time.armed(old.dueAt);
+  time.to(old.dueAt + 5_000);
+  await status(host, root, old.id, "submitted");
+  const history = (await host.listSchedules(root)).jobs;
+  assert.equal(history.length, 20);
+  assert.equal(history[0].id, old.id);
+  assert.equal(history[0].late, true);
 });
