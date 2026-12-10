@@ -440,7 +440,11 @@ async function openOwnedHost(config: Config, {
       if (!branch) throw new Error(`Scheduled prompt branch ${id} is unavailable`);
       return onBranch(branch, () => exclusive(async () => {
         const allowed = schedulesReady && !upgrading && !blocked.size && (await status(branch)).modelStatus === "available";
-        await run(branch, allowed);
+        const admitted = await run(branch, allowed);
+        if (admitted !== undefined) {
+          // Observe only a new, committed admission. Waiting on a submission can resume Durable.
+          void harness.submission(admitted, ctx).then(submission => { if (submission) logFailure(submission); }, () => {});
+        }
       }, context));
     };
     function assertScheduleWrites() {
@@ -599,7 +603,7 @@ async function openOwnedHost(config: Config, {
           if (upgrading) throw new HttpError(409, "Try scheduling again after the upgrade has finished");
           const target = await conversation(id);
           if (!target) throw new HttpError(404, "Conversation not found");
-          return createSchedule(schedules.task, target, source, key, body, now(), context);
+          return createSchedule(schedules.task, target, source, key, body, now(), context, blocked.values().next().value);
         }, context);
       },
       enableSchedules() { schedulesReady = true; },

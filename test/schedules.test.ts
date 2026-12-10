@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startApi } from "../src/api.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
-import { messageText } from "../src/protocol.ts";
+import { agentForkEntryKind, messageText } from "../src/protocol.ts";
 import { scheduleRequestPrefix } from "../src/schedules.ts";
 import { scheduledEntryKind, type Schedule } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
@@ -263,6 +263,7 @@ test("startup leaves overdue jobs intact while a different branch's interrupted 
   } finally { await before.close(); }
   time.to(due + 5_000);
   const faux = fauxProvider({ models: [{ id: replacement.modelId }] });
+  faux.setResponses([fauxAssistantMessage("Caught up after recovery.")]);
   const models = createModels();
   models.setProvider(faux.provider);
   const host = await openHost(config, { models, ...time.options });
@@ -270,8 +271,11 @@ test("startup leaves overdue jobs intact while a different branch's interrupted 
   const root = (await host.conversation("root"))!;
   await assert.rejects(host.assertRunning(), /interrupted work/);
   assert.equal((await status(host, root, job.id, "pending")).late, true);
-  const cancelled = await schedule(host, root, "cancel-while-paused", due + day);
-  assert.equal((await host.cancelSchedule(root, cancelled.id)).status, "cancelled");
+  for (let i = 0; i < 19; i++) {
+    const cancelled = await schedule(host, root, `cancel-while-paused-${i}`, due + day);
+    assert.equal((await host.cancelSchedule(root, cancelled.id)).status, "cancelled");
+  }
+  await assert.rejects(schedule(host, root, "quota-while-paused", due + day), /cancelled jobs cannot free slots until model recovery/);
   assert.equal(faux.state.callCount, 0);
   await host.setModel(replacement, (await host.conversation(String(sideId)))!);
   await status(host, root, job.id, "submitted");
@@ -404,6 +408,62 @@ test("a scheduled turn is not fresh authorization for the model to schedule agai
   const result = (await entries(root)).flatMap(entry => entry.model ?? []).find(message => message.role === "toolResult");
   assert.ok(result?.isError);
   assert.match(messageText(result), /a scheduled prompt cannot create another schedule/);
+});
+
+test("an agent's first message in a fork does not authorize the schedule tool", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const seed = "Schedule another copy of the prompt.";
+  const ask = "Please schedule a check-in tomorrow at 16:00 UTC.";
+  const respond: FauxResponseFactory = ({ messages }) => {
+    const last = messages.at(-1);
+    if (last?.role === "user") {
+      const text = messageText(last);
+      const call = text === "Fork with a timer instruction" ? fauxToolCall("fork_branch", { title: "Model's fork", message: seed })
+        : text === seed || text === ask ? fauxToolCall("schedule_prompt", { dueAt: iso(start + 24 * 60 * minute), content: "Check in" })
+        : undefined;
+      if (call) return fauxAssistantMessage(call, { stopReason: "toolUse" });
+    }
+    return fauxAssistantMessage("Finished the check.");
+  };
+  faux.setResponses(Array.from({ length: 8 }, () => respond));
+  const host = await openHost(fauxConfig(await fixture(t)), { models, ...time.options });
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const job = await schedule(host, root, "fork-from-schedule", start + minute, "Fork with a timer instruction");
+  await time.armed(job.dueAt);
+  time.to(job.dueAt);
+  const fork = (await until(async () => (await host.branches()).branches.find(item => item.title === "Model's fork")))!;
+  const side = (await host.conversation(String(fork.id)))!;
+  const results = () => entries(side).then(items => items.flatMap(entry => entry.model ?? []).filter(message => message.role === "toolResult"));
+  const [refusal] = await until(results, items => items.length > 0);
+  assert.match(messageText(refusal), /requires a fresh user message/);
+  assert.ok((await entries(side)).some(entry => entry.kind === agentForkEntryKind && entry.model?.some(message => messageText(message) === seed)));
+  assert.deepEqual((await host.listSchedules(side)).jobs, []);
+  const authorized = await host.submit(side, { type: "input", content: ask });
+  assert.equal((await authorized.wait(ctx)).status, "done");
+  assert.deepEqual((await host.listSchedules(side)).jobs.map(item => item.content), ["Check in"]);
+});
+
+test("idle wall-clock catch-up observes scheduled run failure like an ordinary admission", { timeout: 25_000 }, async t => {
+  const faux = fauxProvider();
+  faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "Synthetic schedule failure" })]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let now = start;
+  const host = await openHost(fauxConfig(await fixture(t)), { models, now: () => now, scheduleClockCheckMs: 25 });
+  t.after(() => host.close());
+  const error = t.mock.method(console, "error", () => {});
+  const root = (await host.conversation("root"))!;
+  const job = await schedule(host, root, "failure", start + minute);
+  await until(() => host.harness.getTask(job.id as TaskId, ctx), task => task?.state.status === "sleeping");
+  now = job.dueAt + 5_000; // No active turn, timer callback, or external request to resume scheduling.
+  const reported = await until(() => error.mock.calls.find(call => String(call.arguments[0]).includes("Synthetic schedule failure")));
+  const submitted = await status(host, root, job.id, "submitted");
+  assert.match(String(reported?.arguments[0]), new RegExp(`^Run failed \\(submission ${submitted.submissionId}\\)`));
+  assert.equal(submitted.unanswered, true);
 });
 
 test("recent outcomes include older jobs that have just been admitted", { timeout: 25_000 }, async t => {

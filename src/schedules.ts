@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, LiveDoc,
-  type Conversation, type ConversationId, type TaskId, type TaskRecord, type Tx,
+  type Conversation, type ConversationId, type SubmissionId, type TaskId, type TaskRecord, type Tx,
 } from "@earendil-works/pi-durable";
 import { bool, obj, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
@@ -8,7 +8,7 @@ import { BranchDoc } from "./branches.ts";
 import { HttpError } from "./http.ts";
 import { appCommand, isUpgradeCommand } from "./protocol.ts";
 import { queued } from "./tools.ts";
-import { scheduleHorizonMs, scheduledEntryKind, scheduledPromptBytes, type Schedule } from "./web/shared.ts";
+import { attachmentEntryKind, scheduleHorizonMs, scheduledEntryKind, scheduledPromptBytes, type Schedule } from "./web/shared.ts";
 
 export const scheduleTaskKind = "aipatty.schedule-dispatch";
 export const scheduleRequestPrefix = "aipatty:schedule:";
@@ -33,7 +33,7 @@ type Job = TaskRecord<Input, Checkpoint, Receipt>;
 
 /** Same host line as abort, model/app changes and upgrade; `allowed` only gates new admissions. */
 export type ScheduleDispatch = (id: ConversationId, context: Context,
-  run: (branch: Conversation, allowed: boolean) => Promise<void>) => Promise<void>;
+  run: (branch: Conversation, allowed: boolean) => Promise<SubmissionId | undefined>) => Promise<void>;
 export type ScheduleCreate = (branch: string, source: "browser" | "tool", key: unknown,
   body: Record<string, unknown>, context?: Context) => Promise<Schedule>;
 
@@ -54,28 +54,32 @@ export function scheduling(dispatch: ScheduleDispatch, create: ScheduleCreate) {
     initial: () => ({ phase: "wake", park: 0 }),
     phases: {
       async wake({ id, conversationId, input, state }, runtime, context) {
-        await queued(dispatch(conversationId, context, (branch, allowed) => runtime.commit(async tx => {
-          // Use the durable submission as the admission authority even if its turn was aborted or never posted.
-          const key = requestId(id);
-          if (await tx.submissionByRequest(conversationId, key)) {
+        await queued(dispatch(conversationId, context, async (branch, allowed) => {
+          let submitted: SubmissionId | undefined;
+          await runtime.commit(async tx => {
+            // Use the durable submission as the admission authority even if its turn was aborted or never posted.
+            const key = requestId(id);
+            if (await tx.submissionByRequest(conversationId, key)) {
+              await rememberOutcome(tx, conversationId, id);
+              return terminal();
+            }
+            const source = await tx.doc(Source, input.key, null);
+            if (source.cancelledAt !== undefined || (await tx.doc(BranchDoc, conversationId)).archived) return terminal();
+            const now = runtime.now();
+            if (now < input.dueAt) {
+              // Durable expires the key when its timer wins; use a fresh key if a backward clock change re-parks.
+              const park = state.checkpoint.park + 1;
+              return { status: "sleeping", until: input.dueAt, checkpoint: { phase: "wake", park }, signals: [Cancel.key(String(park))] };
+            }
+            if (!allowed) return { status: "sleeping", until: now + retryMs, checkpoint: state.checkpoint };
+            // Normal follow-up placement and the job receipt publish atomically in the same SQLite transaction.
+            submitted = await branch.submit(tx, { type: "input", content: input.content, requestId: key, whenBusy: "followUp",
+              entry: { kind: scheduledEntryKind, data: { scheduleId: id, dueAt: input.dueAt } } });
             await rememberOutcome(tx, conversationId, id);
-            return terminal();
-          }
-          const source = await tx.doc(Source, input.key, null);
-          if (source.cancelledAt !== undefined || (await tx.doc(BranchDoc, conversationId)).archived) return terminal();
-          const now = runtime.now();
-          if (now < input.dueAt) {
-            // Durable expires the key when its timer wins; use a fresh key if a backward clock change re-parks.
-            const park = state.checkpoint.park + 1;
-            return { status: "sleeping", until: input.dueAt, checkpoint: { phase: "wake", park }, signals: [Cancel.key(String(park))] };
-          }
-          if (!allowed) return { status: "sleeping", until: now + retryMs, checkpoint: state.checkpoint };
-          // Normal follow-up placement and the job receipt publish atomically in the same SQLite transaction.
-          await branch.submit(tx, { type: "input", content: input.content, requestId: key, whenBusy: "followUp",
-            entry: { kind: scheduledEntryKind, data: { scheduleId: id, dueAt: input.dueAt } } });
-          await rememberOutcome(tx, conversationId, id);
-          return terminal(now);
-        }, context)), context);
+            return terminal(now);
+          }, context);
+          return submitted;
+        }), context);
       },
     },
     async abort(_task, runtime, context) {
@@ -156,13 +160,16 @@ async function requireFreshInput(tx: Tx, branch: ConversationId) {
     if (input.requestId?.startsWith(scheduleRequestPrefix)) {
       throw new HttpError(409, "A turn with a scheduled prompt cannot create another schedule. Ask in a new chat message or use Send later.");
     }
-    user = true;
+    // Ordinary client messages use pi.user or the attachment kind. A model can seed a fork with user-role
+    // text, but its application entry kind doesn't qualify as an operator message.
+    const kind = (await tx.entry(input.entry))?.kind;
+    if (kind === "pi.user" || kind === attachmentEntryKind) user = true;
   }
   if (!user) throw new HttpError(409, "Scheduling with this tool requires a fresh user message in this branch");
 }
 
 export async function createSchedule(task: ScheduleTask, branch: Conversation, source: "browser" | "tool", id: unknown,
-  body: Record<string, unknown>, now: number, context: Context): Promise<Schedule> {
+  body: Record<string, unknown>, now: number, context: Context, pausedOn?: ConversationId): Promise<Schedule> {
   if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new HttpError(400, "Expected a stable schedule source ID");
   if (Object.keys(body).some(key => key !== "content" && key !== "dueAt" && key !== "sourceId")) {
     throw new HttpError(400, "Schedules only accept text, a due time and a source ID. Remove any attachments to schedule a draft.");
@@ -188,7 +195,9 @@ export async function createSchedule(task: ScheduleTask, branch: Conversation, s
     if (source === "tool") await requireFreshInput(tx, branch.id);
     const jobs = await liveJobs(tx);
     if (jobs.length >= totalLimit || jobs.filter(job => job.conversationId === branch.id).length >= branchLimit) {
-      throw new HttpError(409, `Schedule limit reached (${branchLimit} per branch, ${totalLimit} total); cancel a pending job or wait for it to be processed`);
+      const action = pausedOn === undefined ? "cancel a pending job or wait for it to be processed"
+        : `restore the missing model or run 'aipatty model set --branch ${pausedOn} <modelId>'; cancelled jobs cannot free slots until model recovery`;
+      throw new HttpError(409, `Schedule limit reached (${branchLimit} per branch, ${totalLimit} total); ${action}`);
     }
     doc.id = await tx.createTask(task, { key, content, dueAt }, { ownership: { kind: "conversation" }, background: true });
     return { id: doc.id, branchId: branch.id, content, dueAt, status: "pending", late: false };

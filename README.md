@@ -325,8 +325,8 @@ In a branch, write a text draft and choose **Send later**. Check the destination
 the dialog also shows the corresponding time and offset in your browser's zone. Saving keeps the exact text without
 asking the model to interpret it. Remove any attachments before scheduling; they are never sent or discarded by **Send later**.
 You can also explicitly ask the assistant in that branch to schedule a prompt: give a date, time and timezone. The
-`schedule_prompt` tool saves on the current branch only and reports the saved instant and schedule ID. A turn
-with a scheduled input cannot use the tool to schedule another prompt; ask in a new chat message or use **Send later**.
+`schedule_prompt` tool saves on the current branch only and reports the saved instant and schedule ID. A scheduled
+turn or a model-authored fork message cannot authorize another schedule; ask in a new chat message or use **Send later**.
 
 Open **Upcoming** in the same branch for pending prompts and recent outcomes, even during a turn. It shows when a due
 prompt is overdue or was queued late. Cancel only while pending; archiving a branch cancels its pending jobs. Once queued,

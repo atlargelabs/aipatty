@@ -6,6 +6,9 @@ import type { RunOutcome } from "./pi-run.ts";
 // Shared with the page's own modules, which cannot import this file.
 export { appEntryKind, isOwnMessage, operatorNotice, piChildLog, piChildLogs, piRunApiPath, piRunId, piRunInspectionHeader, upgradeEntryKind } from "./web/shared.ts";
 
+/** A user-role message supplied by the model as a fork's first prompt, not an operator submission. */
+export const agentForkEntryKind = "aipatty.agent-fork-prompt";
+
 /** Non-safelisted marker: an ordinary browser form cannot send it. */
 export const shutdownHeader = "x-aipatty-shutdown";
 
