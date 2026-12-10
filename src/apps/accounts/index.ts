@@ -26,7 +26,7 @@ export const accountsApp: ConnectedApp = {
     const extractPdf = pdfImport(chat, store.checkImportAccount);
     try {
       return {
-        tools: accountsTools(store, proposals),
+        tools: accountsTools(dataDir, proposals),
         web: new URL("./web.ts", import.meta.url),
         close() { proposals.clear(); store.close(); },
         async handle(req, res, path) {

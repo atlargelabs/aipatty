@@ -1,7 +1,7 @@
-// Entry point for a disposable process. stdin contains a scoped, sanitized snapshot, never a file path.
+// Disposable process. stdin carries SQL and the database path chosen by the Accounts app, not the model.
 import { readFileSync } from "node:fs";
-import { DatabaseSync, constants as c, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
-import { maxQueryBytes, maxQueryCellBytes, maxQueryCells, maxQueryColumns, maxQueryRows, projection,
+import { DatabaseSync, constants as c, type SQLOutputValue } from "node:sqlite";
+import { maxQueryBytes, maxQueryCellBytes, maxQueryCells, maxQueryColumns, maxQueryRows, maxSqliteValueBytes,
   queryFunctions, queryMemoryBytes, type QueryFailure } from "./query-spec.ts";
 
 class QueryError extends Error {
@@ -13,40 +13,47 @@ function sqliteCode(error: unknown) {
   return typeof error === "object" && error !== null && "errcode" in error ? error.errcode : undefined;
 }
 
-function execute({ sql, currency, minorDigits, snapshot }: {
-  sql: string; currency: string; minorDigits: number; snapshot: SQLInputValue[][];
-}) {
-  using db = new DatabaseSync(":memory:", { allowExtension: false, enableDoubleQuotedStringLiterals: false });
+function execute({ sql, path }: { sql: string; path: string }) {
+  using db = new DatabaseSync(path, {
+    readOnly: true, defensive: true, allowExtension: false, enableDoubleQuotedStringLiterals: false,
+    limits: { length: maxSqliteValueBytes, attach: 0, variableNumber: 0 },
+  });
   if (typeof db.setAuthorizer !== "function") throw new QueryError("unavailable");
   // SQLite's process-wide native allocator limit must not affect the ledger connection in the server.
   if (db.prepare(`PRAGMA hard_heap_limit = ${queryMemoryBytes}`).get()?.hard_heap_limit !== queryMemoryBytes) {
     throw new QueryError("unavailable");
   }
-  db.exec("PRAGMA temp_store = MEMORY; PRAGMA trusted_schema = OFF;");
-  if (db.prepare("PRAGMA temp_store").get()?.temp_store !== 2) throw new QueryError("unavailable");
-  const columns = Object.entries(projection);
-  db.exec(`CREATE TABLE ledger (${columns.map(([name, [, type]]) => `${name} ${type}`).join(", ")}) STRICT, WITHOUT ROWID;
-    BEGIN;`);
-  const insert = db.prepare(`INSERT INTO ledger VALUES (${columns.map(() => "?").join(", ")})`);
-  for (const row of snapshot) insert.run(...row);
-  db.exec("COMMIT; PRAGMA query_only = ON;");
-  if (db.prepare("PRAGMA query_only").get()?.query_only !== 1) throw new QueryError("unavailable");
+  db.exec("PRAGMA temp_store = MEMORY; PRAGMA trusted_schema = OFF; PRAGMA mmap_size = 0; PRAGMA threads = 0; PRAGMA query_only = ON;");
+  // A build with TEMP_STORE=0 ignores temp_store even if the readback says MEMORY.
+  if (!db.prepare("PRAGMA compile_options").all().some(row => /^TEMP_STORE=[123]$/u.test(String(row.compile_options))) ||
+      db.prepare("PRAGMA temp_store").get()?.temp_store !== 2 ||
+      db.prepare("PRAGMA trusted_schema").get()?.trusted_schema !== 0 ||
+      db.prepare("PRAGMA query_only").get()?.query_only !== 1) throw new QueryError("unavailable");
 
-  const functions = new Set<string>(queryFunctions);
+  // The authorizer also reports eponymous virtual tables (including table-valued PRAGMAs) as READ on main.
+  // Use SQLite's catalog to identify *all* ordinary tables, not an Accounts table/column policy. Keep that
+  // catalog and the model's query in one WAL read snapshot. No temp schema or attached databases are allowed.
+  db.exec("BEGIN");
+  const tables = new Set(db.prepare("PRAGMA main.table_list").all()
+    .filter(row => row.schema === "main" && row.type === "table").map(row => row.name));
+  if (!tables.has("sqlite_schema")) throw new QueryError("unavailable");
+  tables.add("sqlite_master"); // SQLite can report this alias in READ actions on sqlite_schema.
   db.setAuthorizer((action, table, column, database) => {
-    if (action === c.SQLITE_SELECT) return c.SQLITE_OK;
-    if (action === c.SQLITE_FUNCTION && column !== null && functions.has(column)) return c.SQLITE_OK;
-    if (action === c.SQLITE_READ && table === "ledger" &&
-      ((database === "main" && column !== null && Object.hasOwn(projection, column)) ||
-        ((database === null || database === "main") && column === ""))) return c.SQLITE_OK; // count(*) can read no column.
+    if (action === c.SQLITE_SELECT || action === c.SQLITE_RECURSIVE) return c.SQLITE_OK;
+    if (action === c.SQLITE_FUNCTION && column !== null && queryFunctions.has(column)) return c.SQLITE_OK;
+    // A bare count(*) (or SELECT 1 FROM a table) can omit the database name in the callback.
+    if (action === c.SQLITE_READ && tables.has(table) && column !== null &&
+      (database === "main" || (database === null && column === ""))) return c.SQLITE_OK;
     return c.SQLITE_DENY;
   });
 
-  try { return read(db, sql, currency, minorDigits); }
+  try { return read(db, sql); }
   catch (error) {
     switch (sqliteCode(error)) {
       case 1: // SQLITE_ERROR: syntax, unknown column/function, invalid arithmetic, etc.
+      case 8: // SQLITE_READONLY
       case 20: // SQLITE_MISMATCH
+      case 25: // SQLITE_RANGE
       case 23: // SQLITE_AUTH
         throw new QueryError("invalid");
       case 18: // SQLITE_TOOBIG
@@ -56,7 +63,7 @@ function execute({ sql, currency, minorDigits, snapshot }: {
   }
 }
 
-function read(db: DatabaseSync, sql: string, currency: string, minorDigits: number) {
+function read(db: DatabaseSync, sql: string) {
   // The caller's SQL is never passed to exec(). Reject EXPLAIN and check SQLite's own parsed boundary for stacked SQL.
   if (!/^(?:SELECT|WITH)\b/iu.test(sql)) throw new QueryError("invalid");
   const stmt = db.prepare(sql);
@@ -68,7 +75,7 @@ function read(db: DatabaseSync, sql: string, currency: string, minorDigits: numb
   stmt.setReturnArrays(true);
   stmt.setReadBigInts(true);
   // Encode only bounded rows, then send the complete JSON on success. Never stream partial SQL results.
-  const header = JSON.stringify({ currency, minorDigits, columns: labels }).slice(0, -1) + ',"rows":[';
+  const header = JSON.stringify({ columns: labels }).slice(0, -1) + ',"rows":[';
   let bytes = Buffer.byteLength(header) + 2;
   if (bytes > maxQueryBytes) throw new QueryError("size");
   const lines: string[] = [];

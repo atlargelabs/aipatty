@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startApi } from "../src/api.ts";
+import { proposalIdSelect } from "../src/apps/accounts/proposal.ts";
 import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
@@ -3103,7 +3104,7 @@ test("Accounts proposals show exact private before/after values and require an e
     assert.ok(result?.role === "toolResult" && !result.isError);
     return JSON.parse(messageText(result));
   };
-  const { rows: [[id]] } = await turn("accounts_query_sql", { currency: "GBP", sql: "SELECT id FROM ledger" }, "demo-sql");
+  const { rows: [[id]] } = await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id = 1` }, "demo-sql");
   const changes = [{ id, kind: "transfer", category: null, subcategory: null, merchant: "<em>New example</em>" }];
   const first = await turn("accounts_propose_classification", { changes }, "demo-first");
   const browser = await openBrowser(t);

@@ -5,7 +5,6 @@ import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type O
 import { AccountsError, categoryPair, classification, currency, key, maxLedger, missingCategory, name, needsReviewSQL, unassigned,
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
 import { proposedFields, proposalTargets } from "./proposal.ts";
-import { projection } from "./query-spec.ts";
 import { compileRulePattern, regexBudget } from "./rule-pattern.ts";
 
 const exactRulesSchema = `CREATE TABLE IF NOT EXISTS rules (
@@ -345,25 +344,6 @@ export function openAccountsStore(dir: string) {
       ${accountsJoin} ${where}`).all(...args) as ReportRow[];
   }
 
-  function transactionSummaries(input: Record<string, unknown>) {
-    const { where, args } = scoped(input);
-    // Merchant stays private too: it can contain the original bank description (e.g. from editor prefill).
-    const rows = db.prepare(`SELECT a.name AS account, t.datetime, t.amount_in AS amountIn, t.amount_out AS amountOut,
-      t.kind, t.category, t.subcategory, t.provenance, ${needsReviewSQL} AS needsReview
-      ${accountsJoin} ${where} ${recentFirst} LIMIT 11`).all(...args);
-    return { currency: currency(input.currency), transactions: rows.slice(0, 10), more: rows.length > 10 };
-  }
-
-  function querySnapshot({ currency: code, from, to, account }: Record<string, unknown>) {
-    const { where, args } = scoped({ currency: code, from, to, account });
-    const columns = Object.values(projection).map(([expression]) => expression).join(", ");
-    const stmt = db.prepare(`SELECT ${columns} ${accountsJoin} CROSS JOIN ledger_identity identity ${where} LIMIT ?`);
-    stmt.setReturnArrays(true);
-    const rows = stmt.all(...args, maxLedger + 1) as unknown as SQLInputValue[][];
-    if (rows.length > maxLedger) throw new AccountsError("The Accounts SQL scope is too large. Choose a narrower date or account scope.");
-    return rows;
-  }
-
   const generation = () => db.prepare("SELECT generation FROM ledger_identity WHERE singleton = 1").get()!.generation as string;
   function draftClassification(input: unknown) {
     const currentGeneration = generation();
@@ -567,7 +547,7 @@ export function openAccountsStore(dir: string) {
   }
 
   return { accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
-    ledger, reportRows, transactionSummaries, querySnapshot, draftClassification, applyClassification,
+    ledger, reportRows, draftClassification, applyClassification,
     editPreview, edit, rules, rulePreview, editRule, pauseRule, reset,
     close: () => db.close() };
 }

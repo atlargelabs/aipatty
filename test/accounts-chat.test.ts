@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { classificationProposals, maxProposalRows, proposalLifetimeSeconds } from "../src/apps/accounts/proposal.ts";
+import { classificationProposals, maxProposalRows, proposalIdSelect, proposalLifetimeSeconds } from "../src/apps/accounts/proposal.ts";
 import { accountsQuery } from "../src/apps/accounts/query.ts";
-import { maxQueryColumns, maxQueryRows, maxSqlBytes } from "../src/apps/accounts/query-spec.ts";
+import { maxQueryColumns, maxQueryRows, maxSqlBytes, maxSqliteValueBytes, queryErrors } from "../src/apps/accounts/query-spec.ts";
 import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
 import { fixture } from "./helpers.ts";
 
@@ -21,7 +22,8 @@ const exampleRows = [
 ];
 const classifications = { kind: "expense", category: "Household", subcategory: "Groceries", merchant: "Original first fixture" } as const;
 function save(store: AccountsStore, id: number, fields: object, extra = {}) {
-  store.edit(id, { ...fields, token: store.editPreview(id).token, ...extra });
+  const input = { ...fields, ...extra };
+  store.edit(id, { ...input, token: store.editPreview(id, input).token });
 }
 async function setup(t: TestContext, now?: () => number) {
   const dir = await fixture(t);
@@ -29,68 +31,124 @@ async function setup(t: TestContext, now?: () => number) {
   importRows(store, exampleRows);
   const proposals = classificationProposals(store, now);
   t.after(() => { proposals.clear(); store.close(); });
-  // The first column is the SQL tool's opaque ID, not the existing editor's integer ID.
-  const ids = store.querySnapshot({ currency: "GBP" }).map(row => row[0] as string).sort();
-  return { dir, store, proposals, ids, ledger: () => store.ledger({}).rows.sort((a, b) => a.id - b.id) };
+  const query = accountsQuery(dir);
+  const run = async (sql: string) => JSON.parse(await query({ sql }));
+  const selectIds = async () => (await run(`${proposalIdSelect} ORDER BY t.id LIMIT 10`)).rows.map(([id]: [string]) => id) as string[];
+  const ids = await selectIds();
+  return { dir, store, proposals, query, run, ids, selectIds, ledger: () => store.ledger({}).rows.sort((a, b) => a.id - b.id) };
 }
 
-test("Accounts SQL runs real aggregates, filters and nonrecursive CTEs on a scoped projection", async t => {
-  const { store, ids, ledger } = await setup(t);
+test("Accounts SQL reads the private fields, rules and schema from the actual ledger", async t => {
+  const { store, run, ledger } = await setup(t);
+  save(store, 1, { ...classifications, merchant: "Example saved merchant" }, { saveRule: true });
+  save(store, 3, classifications, { saveRule: true, matchMode: "regex", pattern: "^Original third fixture$" });
+  const before = ledger();
+  assert.deepEqual(await run(`SELECT t.details, t.payment_type, t.merchant, t.source_id, t.descriptor_key, t.revision, a.name, a.currency
+    FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = 1`), {
+    columns: ["details", "payment_type", "merchant", "source_id", "descriptor_key", "revision", "name", "currency"],
+    rows: [["Original first fixture", "Card fixture", "Example saved merchant", "Bank fixture one", "original first fixture", 1, "Example account", "GBP"]],
+  });
+  assert.deepEqual((await run(`SELECT r.descriptor_key, r.merchant, t.details, a.currency
+    FROM rules r JOIN transactions t ON r.example_id = t.id JOIN accounts a ON r.account_id = a.id`)).rows,
+    [["original first fixture", "Example saved merchant", "Original first fixture", "GBP"]]);
+  assert.deepEqual((await run("SELECT pattern, paused FROM regex_rules")).rows, [["^Original third fixture$", 0]]);
+  assert.deepEqual((await run("SELECT length(digest) FROM batches")).rows, [[64]]);
+  assert.deepEqual((await run("SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY name")).rows.flat(),
+    ["accounts", "batches", "ledger_identity", "regex_rules", "rules", "sqlite_sequence", "transactions"]);
+  assert.match((await run("SELECT sql FROM sqlite_schema WHERE name = 'transactions'")).rows[0][0], /source_id TEXT/);
+  const columns = await run("SELECT * FROM transactions LIMIT 0");
+  assert.ok(columns.columns.includes("statement_time") && columns.columns.includes("revision"));
+  assert.deepEqual(columns.rows, []);
+  assert.deepEqual(ledger(), before);
+});
+
+test("Accounts SQL supports joins, aggregates, CTEs, windows, subqueries, set operations and built-ins", async t => {
+  const { store, run } = await setup(t);
   importRows(store, ["2026-01-01,Euro fixture,Card fixture,-9.00,fixture-eur"], "Example EUR", "EUR");
   importRows(store, ["2026-01-01,Other account fixture,Card fixture,-0.05,fixture-other"], "Other example");
-  save(store, 1, classifications);
-  const query = accountsQuery(store);
-  const before = ledger();
-  const scope = { currency: "GBP", from: "2026-01-01", to: "2026-01-02", account: "  example  ACCOUNT " };
-  const result = JSON.parse(await query({ ...scope, sql: `WITH scoped AS (
-    SELECT kind, amount_net_minor, currency FROM ledger WHERE currency = 'GBP' AND day < '2026-01-03'
-  ) SELECT kind, SUM(amount_net_minor) AS net, COUNT(*) AS n FROM scoped GROUP BY kind ORDER BY net DESC;` }));
-  assert.deepEqual(result, { currency: "GBP", minorDigits: 2, columns: ["kind", "net", "n"], rows: [["unassigned", 725, 1], ["expense", -210, 1]] });
-  const text = await query({ ...scope, sql: "SELECT * FROM ledger ORDER BY day LIMIT 1;" });
-  assert.doesNotMatch(text, /Original first|Card fixture|Bank fixture|merchant|details|payment_type|source_id|descriptor|digest/);
-  assert.deepEqual(JSON.parse(text), { currency: "GBP", minorDigits: 2,
-    columns: ["id", "datetime", "day", "account", "currency", "amount_in_minor", "amount_out_minor", "amount_net_minor",
-      "kind", "category", "subcategory", "provenance", "needs_review"],
-    rows: [[ids[0], "2026-01-01T10:00:00+00:00", "2026-01-01", "Example account", "GBP", 0, 210, -210,
-      "expense", "Household", "Groceries", "approved", 0]],
-  });
-  assert.deepEqual(JSON.parse(await query({ currency: "GBP", sql: "SELECT COUNT(*) AS n, SUM(amount_out_minor) AS n FROM ledger" })).rows, [[4, 324]]);
-  assert.deepEqual(JSON.parse(await query({ currency: "KWD", sql: "SELECT * FROM ledger" })).rows, []);
-  assert.deepEqual(ledger(), before);
+  const result = await run(`WITH flows AS (
+    SELECT a.currency, t.amount_in - t.amount_out AS net FROM transactions t JOIN accounts a ON a.id = t.account_id
+  ) SELECT currency, SUM(net) AS value, COUNT(net) AS value FROM flows GROUP BY currency ORDER BY currency;`);
+  assert.deepEqual(result, { columns: ["currency", "value", "value"], rows: [["EUR", -900, 1], ["GBP", 401, 4]] });
+  assert.deepEqual((await run(`SELECT strftime('%Y-%m', day) AS month, lower(substr(details, 1, 8)) AS prefix,
+    json_extract(json_object('type', payment_type), '$.type'), row_number() OVER (ORDER BY id) AS n
+    FROM transactions WHERE account_id IN (SELECT id FROM accounts WHERE name = 'Example account') ORDER BY id LIMIT 2`)).rows,
+    [["2026-01", "original", "Card fixture", 1], ["2026-01", "original", "Credit fixture", 2]]);
+  assert.deepEqual((await run("SELECT name FROM accounts WHERE currency = 'EUR' UNION SELECT 'Other example' ORDER BY name")).rows,
+    [["Example EUR"], ["Other example"]]);
+  assert.deepEqual((await run("SELECT count(*) FROM transactions")).rows, [[5]]);
+  assert.deepEqual((await run(`WITH RECURSIVE series(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM series WHERE n < 5)
+    SELECT sum(n) FROM series`)).rows, [[15]]);
 });
 
-test("Accounts SQL rejects reads outside the projection and non-read operations without SQLite diagnostics", async t => {
-  const { store, ledger } = await setup(t);
-  const query = accountsQuery(store);
+test("Accounts SQL sees committed WAL changes, not an uncommitted writer or an immutable copy", async t => {
+  const { dir, run } = await setup(t);
+  const path = join(dir, "accounts.sqlite");
+  assert.ok((await stat(path + "-wal")).size > 0);
+  using writer = new DatabaseSync(path);
+  writer.exec("BEGIN IMMEDIATE; UPDATE transactions SET merchant = 'Fixture pending' WHERE id = 1;");
+  assert.deepEqual((await run("SELECT merchant FROM transactions WHERE id = 1")).rows, [[null]]);
+  writer.exec("COMMIT");
+  assert.deepEqual((await run("SELECT merchant FROM transactions WHERE id = 1")).rows, [["Fixture pending"]]);
+});
+
+test("Accounts SQL rejects writes, external sources and multiple statements without SQLite diagnostics", async t => {
+  const { dir, query, ledger } = await setup(t);
+  const other = join(dir, "external-fixture.sqlite");
+  const output = join(dir, "no-output.sqlite");
+  using external = new DatabaseSync(other);
+  external.exec("CREATE TABLE external_data (text); INSERT INTO external_data VALUES ('Synthetic external data');");
+  using schema = new DatabaseSync(join(dir, "accounts.sqlite"));
+  schema.exec("CREATE VIRTUAL TABLE fixture_search USING fts5(body); CREATE VIEW fixture_view AS SELECT id FROM transactions;");
   const before = ledger();
   for (const sql of [
-    "SELECT merchant FROM ledger", "SELECT details FROM ledger", "SELECT rowid FROM ledger", "SELECT * FROM accounts",
-    "SELECT name FROM sqlite_schema", "SELECT count(*) FROM pragma_table_info('ledger')", "SELECT * FROM json_each('[1]')",
-    "SELECT sqlite_version()", "SELECT load_extension('fixture')", "PRAGMA query_only", "ATTACH DATABASE ':memory:' AS example",
-    "EXPLAIN SELECT * FROM ledger", "WITH r(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM r WHERE x < 2) SELECT * FROM r",
-    "WITH ids AS (SELECT id FROM ledger) DELETE FROM ledger WHERE id IN ids RETURNING id",
-    "SELECT id FROM ledger; SELECT 2", "SELECT id FROM ledger; /* trailing comment is unsupported */", "SELECT ? FROM ledger",
-  ]) await assert.rejects(query({ currency: "GBP", sql }), { message: /^Use one SQLite SELECT/ }, sql);
-  await assert.rejects(query({ currency: "GBP", sql: "SELECT 1\0; SELECT 2" }), /without NUL/);
-  await assert.rejects(query({ sql: "SELECT * FROM ledger" }), /supported currency/);
-  const valid = query({ currency: "GBP", sql: "SELECT 'fixture; text' AS sample /* before semicolon */;" });
-  await assert.rejects(query({ currency: "GBP", sql: "SELECT 2" }), /Another Accounts SQL query/);
+    "UPDATE transactions SET merchant = NULL", "CREATE TEMP TABLE scratch (id)", "INSERT INTO accounts VALUES (42, 'Q', 'q', 'GBP')",
+    "WITH ids AS (SELECT id FROM transactions) DELETE FROM transactions WHERE id IN ids RETURNING id",
+    `ATTACH DATABASE '${other}' AS external`, "DETACH DATABASE main", `VACUUM INTO '${output}'`,
+    "SELECT * FROM temp.sqlite_schema", "SELECT * FROM external.external_data", "SELECT * FROM fixture_view",
+    "SELECT count(*) FROM fixture_search", "SELECT * FROM fixture_search_data", "SELECT * FROM dbstat", "SELECT count(*) FROM dbstat",
+    "PRAGMA query_only = OFF", "SELECT * FROM pragma_table_info('transactions')", "SELECT count(*) FROM pragma_database_list()",
+    "SELECT * FROM json_each('[1]')", "SELECT count(*) FROM json_each('[1]')",
+    `SELECT readfile('${other}')`, `SELECT writefile('${output}', 'fixture')`, "SELECT load_extension('fixture')",
+    "EXPLAIN SELECT * FROM transactions", "SELECT id FROM transactions; SELECT 2", "SELECT 1; UPDATE transactions SET revision = 9",
+    "SELECT id FROM transactions; /* trailing comment is unsupported */", "SELECT ? FROM transactions",
+  ]) await assert.rejects(query({ sql }), { message: queryErrors.invalid }, sql);
+  await assert.rejects(query({ sql: "SELECT 1\0; SELECT 2" }), /without NUL/);
+  await assert.rejects(query({}), /Supply SQLite SQL text/);
+  const valid = query({ sql: "SELECT 'fixture; text' AS sample /* before semicolon */;" });
+  await assert.rejects(query({ sql: "SELECT 2" }), /Another Accounts SQL query/);
   assert.deepEqual(JSON.parse(await valid).rows, [["fixture; text"]]);
   assert.deepEqual(ledger(), before);
+  assert.deepEqual(external.prepare("SELECT text FROM external_data").get()?.text, "Synthetic external data");
+  await assert.rejects(stat(output), { code: "ENOENT" });
+  await assert.rejects(accountsQuery(join(dir, "missing"))({ sql: "SELECT 1" }), { message: queryErrors.unavailable });
+  await assert.rejects(stat(join(dir, "missing")), { code: "ENOENT" });
 });
 
-test("Accounts SQL rejects oversized input, rows, cells and encoded results instead of returning a prefix", async t => {
-  const { store } = await setup(t);
+test("Accounts SQL has typed, bounded results and no partial replies on output or work limits", { timeout: 15_000 }, async t => {
+  const { dir, store, query, run } = await setup(t);
   const account = "例".repeat(80);
   importRows(store, Array.from({ length: maxQueryRows + 1 }, (_, i) => `2026-01-01,Example item,Card fixture,-0.01,bound-${i}`), account);
-  const query = accountsQuery(store);
-  const run = (sql: string) => query({ currency: "GBP", account, sql });
-  await assert.rejects(run(`SELECT '${"例".repeat(maxSqlBytes / 2)}'`), /UTF-8 bytes/);
-  for (const sql of ["SELECT id FROM ledger", `SELECT ${Array(maxQueryColumns + 1).fill("day").join(",")} FROM ledger LIMIT 1`,
-    `SELECT * FROM ledger LIMIT ${maxQueryRows}`, `SELECT ${Array(6).fill("account").join(",")} FROM ledger LIMIT ${maxQueryRows}`,
-    `SELECT ${Array(18).fill("account").join(" || ")} FROM ledger LIMIT 1`,
-  ]) await assert.rejects(run(sql), /No partial results returned/, sql);
-  assert.equal(JSON.parse(await run(`SELECT id FROM ledger ORDER BY id LIMIT ${maxQueryRows}`)).rows.length, maxQueryRows);
+  using db = new DatabaseSync(join(dir, "accounts.sqlite"));
+  db.exec("CREATE TABLE fixture_blob (value BLOB) STRICT; INSERT INTO fixture_blob VALUES (x'00FF42');");
+  await assert.rejects(query({ sql: `SELECT '${"例".repeat(maxSqlBytes / 2)}'` }), /UTF-8 bytes/);
+  for (const sql of ["SELECT id FROM transactions", `SELECT ${Array(maxQueryColumns + 1).fill("day").join(",")} FROM transactions LIMIT 1`,
+    `SELECT * FROM transactions LIMIT ${maxQueryRows}`,
+    `SELECT ${Array(6).fill("a.name").join(",")} FROM transactions t JOIN accounts a ON a.id = t.account_id LIMIT ${maxQueryRows}`,
+    `SELECT ${Array(18).fill("name").join(" || ")} FROM accounts ORDER BY length(name) DESC LIMIT 1`,
+    `SELECT 'first row' UNION ALL SELECT hex(zeroblob(${maxSqliteValueBytes + 1}))`,
+  ]) await assert.rejects(query({ sql }), { message: queryErrors.size }, sql);
+  for (const sql of ["SELECT 'first row' UNION ALL SELECT value FROM fixture_blob", "SELECT 9007199254740993", "SELECT 1e999"]) {
+    await assert.rejects(query({ sql }), { message: queryErrors.value }, sql);
+  }
+  assert.deepEqual((await run(`SELECT hex(value), CAST(9007199254740993 AS TEXT), NULL, 1.5, 7 FROM fixture_blob`)).rows,
+    [["00FF42", "9007199254740993", null, 1.5, 7]]);
+  await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 1000),
+    buffers AS MATERIALIZED (SELECT n, zeroblob(131072) AS b FROM seq)
+    SELECT 'first row' UNION ALL SELECT sum(length(b)) FROM buffers` }), { message: queryErrors.work });
+  await assert.rejects(query({ sql: `WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq)
+    SELECT 'first row' UNION ALL SELECT sum(n) FROM seq` }), { message: queryErrors.work });
+  assert.equal((await run(`SELECT id FROM transactions ORDER BY id LIMIT ${maxQueryRows}`)).rows.length, maxQueryRows);
 });
 
 test("Classification proposals validate typed patches, preserve omitted fields and only change approved rows", async t => {
@@ -158,7 +216,7 @@ test("Classification approval rolls back the entire batch on a revision conflict
 
 test("Classification proposals expire and cannot retarget reused IDs after reset or replay", async t => {
   let time = 0;
-  const { dir, ids, store, proposals, ledger } = await setup(t, () => time);
+  const { dir, ids, selectIds, run, store, proposals, ledger } = await setup(t, () => time);
   const patch = (id: string) => ({ changes: [{ id, kind: "transfer" }] });
   const stage = (id: string) => { proposals.stage(patch(id)); return proposals.review().proposal!.token; };
   const first = stage(ids[0]);
@@ -170,14 +228,14 @@ test("Classification proposals expire and cannot retarget reused IDs after reset
   assert.equal(ledger()[0].id, 1);
   assert.throws(() => proposals.decide({ token: second, action: "approve" }), /stale/);
   assert.throws(() => stage(ids[0]), /not in the current ledger/);
-  const fresh = store.querySnapshot({ currency: "GBP" })[0][0] as string;
+  const [fresh] = await selectIds();
   stage(fresh);
   assert.throws(() => proposals.decide({ token: first, action: "reject" }), /no longer pending/);
   assert.ok(proposals.review().proposal);
   // Open a new app session on the same fixture: IDs persist, proposals are only in process memory.
   const reopened = openAccountsStore(dir);
   try {
-    assert.equal(reopened.querySnapshot({ currency: "GBP" })[0][0], fresh);
+    assert.equal((await run(`${proposalIdSelect} AND t.id = 1`)).rows[0][0], fresh);
     assert.deepEqual(classificationProposals(reopened).review(), { proposal: null });
   } finally { reopened.close(); }
   assert.ok(ledger().every(row => row.revision === 0 && row.kind === "unassigned"));
