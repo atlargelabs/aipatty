@@ -19,7 +19,7 @@ const temporal = (globalThis as typeof globalThis & { Temporal: {
 
 const minuteMs = 60_000;
 const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
-const zoneInput = str({ maxLength: 100, description: "IANA time zone, e.g. America/New_York, or UTC; not an abbreviation" });
+const zoneInput = str({ maxLength: 100, description: "IANA time zone with an Area/Location name, e.g. America/New_York, or UTC" });
 export const scheduleTimeSchema = union([
   obj({ kind: lit("absolute"), at: str({ description: "Exact ISO date/time with Z or explicit UTC offset, e.g. 2027-01-05T09:00:00-05:00" }), zone: opt(zoneInput) }),
   obj({ kind: lit("relative"), minutes: int({ minimum: 1, maximum: scheduleHorizonMs / minuteMs,

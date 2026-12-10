@@ -830,7 +830,7 @@ $("search").addEventListener("click", guard(async () => {
   const q = prompt("Search this branch for");
   if (!q) return;
   const { matches } = await api("/api/conversations/" + app.branch + "/search?q=" + encodeURIComponent(q));
-  notice(matches.length ? matches.map(m => "[" + m.entryId + "] " + m.role + ": " + m.excerpt).join("\\n") : "No matches");
+  notice(matches.length ? matches.map(m => "[" + m.entryId + "] " + (m.label ?? m.role) + ": " + m.excerpt).join("\\n") : "No matches");
 }));
 $("model").addEventListener("change", guard(async event => {
   const [provider, ...rest] = event.target.value.split("/");

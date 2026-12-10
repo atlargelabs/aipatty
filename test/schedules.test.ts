@@ -466,7 +466,7 @@ test("a worst-case escaped prompt survives the model's full proposal, approval a
   const host = await openHost(fauxConfig(await fixture(t)), { models, ...time.options });
   t.after(() => host.close());
   const root = (await host.conversation("root"))!;
-  const content = "\u0001".repeat(scheduledPromptBytes);
+  const content = "\u0001".repeat(scheduledPromptBytes - 1) + "\u0000";
   const run = async (request: string, response: ReturnType<typeof tool>) => {
     faux.setResponses([response, showReview]);
     const submission = await host.submit(root, { type: "input", content: request }, ctx, undefined, true);
@@ -480,9 +480,11 @@ test("a worst-case escaped prompt survives the model's full proposal, approval a
   const proposed = await run("Schedule this synthetic control-character prompt daily", tool("schedule_prompt", {
     content, time: { kind: "recurring", pattern: "daily", time: "11:10", zone: "America/New_York", startDate: "2030-01-05" },
   }));
+  const json = `"${"\\u0001".repeat(scheduledPromptBytes - 1)}\\u0000"`;
   const canonical = `I can queue this exact prompt in **branch #${root.id}**.\n\n**Daily at 11:10 (America/New_York), starting 2030-01-05**`
     + "\n\nFirst run: 2030-01-05 11:10:00 UTC-05:00 (America/New_York)"
-    + `\n\n\`\`\`text\n${content}\n\`\`\`\n\n`
+    + "\n\nExact prompt as a JSON string (control characters are escaped):"
+    + `\n\n\`\`\`json\n${json}\n\`\`\`\n\n`
     + "This is the time the prompt queues, not a reply deadline. Nothing is saved yet. Reply **confirm** or **yes** to save it.";
   assert.equal(proposed.receipt.confirmationReply, canonical);
   assert.equal(proposed.receipt.content, undefined, "do not serialize a second copy of the prompt");
@@ -660,6 +662,24 @@ test("a one-shot needs a later approval; same-turn calls and newer queued or ste
     assert.match(messageText((await toolsUsed(branch)).at(-1)!), /separate, fresh/);
     assert.deepEqual((await host.listSchedules(branch)).jobs, []);
   }
+
+  // The raw blocks concatenate to the canonical reply, but the browser inserts a newline inside the prompt.
+  faux.setResponses([propose, ({ messages }) => {
+    const reply: string = JSON.parse(messageText(messages.at(-1)!)).confirmationReply;
+    const split = reply.indexOf("the calendar");
+    assert.ok(split > 0);
+    return fauxAssistantMessage([
+      { type: "text", text: reply.slice(0, split) }, { type: "text", text: reply.slice(split) },
+    ]);
+  }]);
+  await (await send(base, host, branch, "Prepare the check again.")).wait(ctx);
+  await branch.waitForIdle(ctx);
+  proposalId = JSON.parse(messageText((await toolsUsed(branch)).at(-1)!)).id;
+  faux.setResponses([tool("confirm_schedule", { proposalId }), fauxAssistantMessage("Request not saved.")]);
+  await (await send(base, host, branch, "Yes.")).wait(ctx);
+  assert.match(messageText((await toolsUsed(branch)).at(-1)!), /separate, fresh/);
+  assert.deepEqual((await host.listSchedules(branch)).jobs, []);
+  await branch.waitForIdle(ctx);
 
   // Prepare again so the elapsed case has an uninterrupted review to which the operator actually replies.
   faux.setResponses([propose, showReview]);

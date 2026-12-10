@@ -277,6 +277,8 @@ backup; no browser, cron, launchd or wake configuration is needed. The **⋯ →
 overdue, admitted and skipped work. A one-shot waits for recovery if its model is unavailable (the scheduler checks
 again about every 30 seconds while running). Cancel a still-pending one-shot first if you want to send it manually.
 A recurring series skips slots more than one minute late, rather than replaying work missed during downtime.
+If a schedule is marked **Failed**, it will not run again. Look up its task ID in server stderr (`$ROOT/upgrade/server.log`
+for a supervisor-started server), then make a fresh request in chat if needed.
 
 An upgrade candidate does not dispatch or advance schedules, or accept schedule changes, until the upgrade commits.
 A manual downgrade that keeps the current database but runs a release without scheduling cannot manage pending jobs;

@@ -131,6 +131,12 @@ export function scheduleControls({ api, current }: {
         next.append("Next: ", time(job.dueAt, job.recurrence.zone));
         row.append(next);
       }
+      if (job.status === "failed") {
+        const action = document.createElement("p");
+        action.className = "schedule-state";
+        action.textContent = `No future runs. Check the server log for task #${job.id}, then schedule it again in chat if needed.`;
+        row.append(action);
+      }
       if (job.last) {
         const last = document.createElement("p");
         last.className = "schedule-state";

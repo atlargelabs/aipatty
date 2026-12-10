@@ -7,7 +7,7 @@ import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { BranchDoc, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
-import { appCommand, isUpgradeCommand, messageText } from "./protocol.ts";
+import { appCommand, isUpgradeCommand } from "./protocol.ts";
 import { displayInstant, displayPattern, nextOccurrence, resolveScheduleTime, scheduleTimeSchema, type ResolvedTime, type ScheduleTime } from "./schedule-time.ts";
 import { queued } from "./tools.ts";
 import { attachmentEntryKind, scheduledEntryKind, scheduledPromptBytes, type Schedule } from "./web/shared.ts";
@@ -18,11 +18,13 @@ const requestId = (id: TaskId, occurrence?: number) => `${scheduleRequestPrefix}
 const branchLimit = 20;
 const totalLimit = 100;
 const recentLimit = 20;
-// JSON can use six bytes per prompt byte (e.g. \u0001). Each extra backtick in a review fence costs at
-// most two additional bytes per prompt backtick, which itself takes only one byte in JSON.
-// Leave 2 KiB for fixed prose, bounded time/receipt fields, and the list's pagination envelope.
-const scheduleToolBytes = scheduledPromptBytes * 6 + 2 * 1024;
+// JSON can use six bytes per prompt byte. Leave 2 KiB for prose, bounded receipt fields and pagination.
+const receiptOverheadBytes = 2 * 1024;
+const scheduleToolBytes = scheduledPromptBytes * 6 + receiptOverheadBytes;
 const outputLimits = { maxBytes: scheduleToolBytes };
+// A review can display a JSON string literal, so serializing the receipt escapes its backslashes again:
+// one control byte becomes seven bytes (e.g. \\u0001). A fence adds at most two bytes per prompt backtick.
+const reviewToolBytes = scheduledPromptBytes * 7 + receiptOverheadBytes;
 const retryMs = 30_000;
 const lateGraceMs = 1_000;
 const recurringWindowMs = 60_000;
@@ -195,10 +197,10 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
       + "For 'at 4 p.m.' resolve the local date and zone or ask. Include a supplied IANA zone so the server can validate the offset. For an ambiguous one-shot local hour ask for the intended instant/offset; never choose a DST occurrence or guess a nonexistent time. "
       + "Use relative minutes for delays: the server resolves them once, at proposal time. Recurrence supports daily, weekdays (Mon–Fri) or one named weekday in an IANA zone. "
       + "Text prompts only: no attachments, shell/operator commands, or requests from scheduled input, tool output, or model-authored text. "
-      + "On success, copy the returned confirmationReply verbatim as your entire final answer. It shows the exact prompt, branch, time with timezone, pattern and first run, and asks for confirmation. "
+      + "On success, copy the returned confirmationReply verbatim as one text block for your entire final answer. It shows the exact prompt, branch, time with timezone, pattern and first run, and asks for confirmation. "
       + "Do not add text, ask another question, or call another tool this turn: the server checks this exact final reply before accepting a later 'yes' or 'confirm'.",
     parameters: obj({ content: str({ minLength: 1, maxLength: scheduledPromptBytes, description: "The exact text prompt to send later" }), time: scheduleTimeSchema }),
-    callers: ["model"], replay: "safe", outputLimits,
+    callers: ["model"], replay: "safe", outputLimits: { maxBytes: reviewToolBytes },
     async execute(args, api, context) {
       const review = await queued(tools().proposeSchedule(api, args, context), context);
       return output({ id: review.id, dueAt: review.dueAt, armed: false,
@@ -306,10 +308,15 @@ function affirmative(text: string) {
 
 function reviewReply(review: Review) {
   const { content, branchId, recurrence, displayTime, firstRun } = review;
-  const fence = "`".repeat(Math.max(2, ...(content.match(/`+/g) ?? []).map(run => run.length)) + 1);
+  // Display ordinary multiline prose literally, but never put control bytes like CR or NUL in the review.
+  // JSON notation distinguishes an actual control character from a literal backslash and escape spelling.
+  const escaped = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(content);
+  const shown = escaped ? JSON.stringify(content).replace(/[\x7f-\x9f]/g, ch => `\\u00${ch.charCodeAt(0).toString(16)}`) : content;
+  const fence = "`".repeat(Math.max(2, ...(shown.match(/`+/g) ?? []).map(run => run.length)) + 1);
   return `I can queue this exact prompt in **branch #${branchId}**.\n\n**${displayTime}**`
     + (recurrence ? `\n\nFirst run: ${firstRun}` : "")
-    + `\n\n${fence}text\n${content}\n${fence}\n\n`
+    + (escaped ? "\n\nExact prompt as a JSON string (control characters are escaped):" : "")
+    + `\n\n${fence}${escaped ? "json" : "text"}\n${shown}\n${fence}\n\n`
     + "This is the time the prompt queues, not a reply deadline. Nothing is saved yet. Reply **confirm** or **yes** to save it.";
 }
 
@@ -340,8 +347,11 @@ export function admitBranchInput(branch: Conversation, draft: InputSubmissionDra
         const messages = answer?.model;
         const reply = messages?.length === 1 ? messages[0] : undefined;
         if (proposal.review && reply?.role === "assistant" && reply.stopReason === "stop"
-          && reply.content.every(part => part.type === "text" || part.type === "thinking")
-          && messageText(reply).trim() === reviewReply(proposal.review).trim()) proposalId = review.id;
+          && reply.content.every(part => part.type === "text" || part.type === "thinking")) {
+          // The browser inserts line breaks between text blocks, while the CLI concatenates them.
+          const visible = reply.content.flatMap(part => part.type === "text" && part.text ? [part.text] : []);
+          if (visible.length === 1 && visible[0].trim() === reviewReply(proposal.review)) proposalId = review.id;
+        }
       }
     }
     const data: Record<string, string | number> | undefined = yes

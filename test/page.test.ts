@@ -2608,6 +2608,17 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   await browser.navigate("about:blank");
   await browser.navigate(url);
   assert.deepEqual(await until(card), { label: "Scheduled prompt", body: content, markup: 0 });
+  await browser.evaluate(`window.prompt = () => 'autumn garden plan'; document.querySelector('#search').click()`);
+  await until(() => browser.evaluate<string>(`document.querySelector('#notice').textContent`),
+    text => /Scheduled prompt:\s+Review the autumn garden plan\./.test(text));
+
+  // Project a failed series into the dialog; the schedule integration tests cover actual dispatch faults.
+  const series = (await host.listSchedules(branch)).jobs.find(job => job.id === seriesId)!;
+  t.mock.method(host, "listSchedules", async () => ({ jobs: [{ ...series, status: "failed" }] }));
+  await activate(browser, "#branch-more");
+  await activate(browser, "#schedules");
+  await until(jobs, text => text.includes(`Failed · not posted · #${seriesId}`)
+    && text.includes(`No future runs. Check the server log for task #${seriesId}, then schedule it again in chat if needed.`));
   assert.deepEqual(browser.errors, []);
 });
 
