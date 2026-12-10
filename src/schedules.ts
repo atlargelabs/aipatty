@@ -7,7 +7,7 @@ import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { BranchDoc, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
-import { appCommand, escapedControlText, isUpgradeCommand } from "./protocol.ts";
+import { appCommand, escapedControlText, isUpgradeCommand, jsonWithEscapedControls } from "./protocol.ts";
 import { displayInstant, displayPattern, nextOccurrence, resolveScheduleTime, scheduleTimeSchema, type ResolvedTime, type ScheduleTime } from "./schedule-time.ts";
 import { queued } from "./tools.ts";
 import { attachmentEntryKind, scheduledEntryKind, scheduledPromptBytes, type Schedule } from "./web/shared.ts";
@@ -188,7 +188,7 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
       await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
     },
   });
-  const output = (value: unknown) => ({ output: [{ type: "text" as const, text: JSON.stringify(value) }] });
+  const output = (value: object) => ({ output: [{ type: "text" as const, text: jsonWithEscapedControls(value) }] });
   const propose = defineTool({
     name: "schedule_prompt",
     description: "Prepare a review only; this does NOT arm a schedule. Use only for a fresh, explicit operator request in the destination branch. "
@@ -531,13 +531,13 @@ export function scheduleChatList(jobs: Schedule[], now: number) {
 }
 
 function scheduleChatPage(list: ReturnType<typeof scheduleChatList>, afterId?: number) {
-  if (afterId === undefined && Buffer.byteLength(JSON.stringify(list)) <= scheduleToolBytes) return list;
+  if (afterId === undefined && Buffer.byteLength(jsonWithEscapedControls(list)) <= scheduleToolBytes) return list;
   const { serverTime, jobs } = list;
   const page: typeof jobs = [];
-  // Budget the continuation field and JSON escapes as well as the literal prompt bytes.
-  let bytes = Buffer.byteLength(JSON.stringify({ serverTime, jobs: [], nextAfterId: Number.MAX_SAFE_INTEGER }));
+  // Budget the continuation field and use the exact tool serialization when counting escapes.
+  let bytes = Buffer.byteLength(jsonWithEscapedControls({ serverTime, jobs: [], nextAfterId: Number.MAX_SAFE_INTEGER }));
   for (const job of jobs.filter(job => job.id > (afterId ?? 0)).sort((a, b) => a.id - b.id)) {
-    bytes += Buffer.byteLength(JSON.stringify(job)) + (page.length ? 1 : 0);
+    bytes += Buffer.byteLength(jsonWithEscapedControls(job)) + (page.length ? 1 : 0);
     if (bytes > scheduleToolBytes && page.length) return { serverTime, jobs: page, nextAfterId: page.at(-1)!.id };
     page.push(job);
   }

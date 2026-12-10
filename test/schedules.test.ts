@@ -878,8 +878,9 @@ test("chat retrieves exact prompts and cancellation IDs across size-bounded page
   const root = (await host.conversation("root"))!;
   const jobs = [];
   for (let i = 0; i < 8; i++) {
-    // JSON escaping can be much larger than the original prompt, even within its validated byte limit.
-    const content = (i ? '"' : "\u0001").repeat(scheduledPromptBytes);
+    // JSON escaping can be much larger than the original prompt, including C1 terminal controls.
+    const ch = i === 0 ? "\u0001" : i === 1 ? "\u009b" : '"';
+    const content = ch.repeat(scheduledPromptBytes / Buffer.byteLength(ch));
     jobs.push(await schedule(root, `large-${i}`, start + (8 - i) * minute, content));
   }
   const seen: Schedule[] = [];
@@ -890,7 +891,9 @@ test("chat retrieves exact prompts and cancellation IDs across size-bounded page
     await submission.wait(ctx);
     const result = (await toolsUsed(root)).at(-1)!;
     assert.equal(result.isError, false);
-    const page = JSON.parse(messageText(result)) as { jobs: Schedule[]; nextAfterId?: number };
+    const text = messageText(result);
+    assert.ok(!text.includes("\u009b"), "C1 controls must be escaped in the serialized tool result");
+    const page = JSON.parse(text) as { jobs: Schedule[]; nextAfterId?: number };
     assert.ok(page.jobs.length > 0 && page.jobs.length < jobs.length);
     assert.ok(seen.length + page.jobs.length <= jobs.length);
     seen.push(...page.jobs);
