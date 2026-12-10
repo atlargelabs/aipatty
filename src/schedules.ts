@@ -447,9 +447,7 @@ export function listSchedules(branch: Conversation, now: number, context = ctx) 
     const doc = await tx.doc(BranchDoc, branch.id);
     await reconcileOutcomes(tx, doc);
     const indexed = (await Promise.all((doc.recentSchedules ?? []).map(id => tx.task(id)))) as (Job | undefined)[];
-    // Keep the bounded legacy fallback for tasks created before outstanding IDs were tracked.
-    const terminal = (await tx.scanTasks({ kind: scheduleTaskKind, conversationId: branch.id, status: "terminal", order: "descending" }, recentLimit)).items as Job[];
-    const jobs = new Map([...live, ...terminal, ...indexed.filter(job => job !== undefined)].map(job => [job.id, job]));
+    const jobs = new Map([...live, ...indexed.filter(job => job !== undefined)].map(job => [job.id, job]));
     const items = await Promise.all([...jobs.values()].map(async job => {
       const item = await view(tx, job, now);
       return { item, id: job.id, at: item.cancelledAt ?? item.admittedAt ?? job.endedAt ?? 0 };
@@ -468,12 +466,6 @@ async function markCancelled(tx: Tx, job: Job, now: number, authorizePending?: (
   await authorizePending?.();
   const source = await tx.doc(Source, job.input.key, null);
   source.cancelledAt = now;
-  if (job.input.recurrence) {
-    // Preserve the display state even for series created before it was saved at each slot.
-    source.nextDueAt = current.dueAt;
-    const last = job.state.checkpoint?.last;
-    if (last) source.last = last;
-  }
   await rememberOutcomes(tx, await tx.doc(BranchDoc, job.conversationId), [{ id: job.id, at: now }]);
   return { ...current, status: "cancelled", late: false, cancelledAt: now };
 }
