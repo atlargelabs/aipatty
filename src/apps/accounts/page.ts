@@ -18,7 +18,7 @@ export const page = `<!doctype html>
     <div class="header-inner accounts-header">
       <h1 class="product-name">Accounts</h1>
       <nav aria-label="Accounts">
-        <a href="#dashboard">Overview</a><a href="#ledger">Ledger</a><a href="#import">Import</a><a href="#rules">Rules</a>
+        <a href="#dashboard">Overview</a><a href="#ledger">Ledger</a><a href="#import">Import</a><a href="#rules">Rules</a><a href="#proposals">Proposals</a>
       </nav>
       <a id="chat-link" href="/">Back to chat</a>
     </div>
@@ -132,6 +132,16 @@ export const page = `<!doctype html>
       <p id="rules-status" class="notice" role="status"></p>
       <div id="rules-rows" class="ledger-rows"></div>
       <div id="rules-pages" class="actions pages"></div>
+    </section>
+    <section id="proposals" aria-labelledby="proposals-heading" hidden>
+      <div class="intro"><h2 id="proposals-heading">Classification proposals</h2><p>Review changes requested in Accounts chat. Nothing is saved unless you approve the whole proposal here. Approval never adds rules or affects other transactions.</p></div>
+      <button id="refresh-proposal" type="button">Refresh proposals</button>
+      <p id="proposal-status" class="notice" role="status"></p>
+      <div id="proposal-rows" class="ledger-rows"></div>
+      <div id="proposal-actions" class="actions pages" hidden>
+        <button id="reject-proposal" type="button">Reject proposal</button>
+        <button id="approve-proposal" type="button" class="primary">Approve entire proposal</button>
+      </div>
     </section>
     <dialog id="reset-dialog" aria-labelledby="reset-dialog-heading">
       <form id="reset-form" method="dialog">

@@ -6,6 +6,7 @@ import { maxBatchCsvBytes, maxBatchFiles, maxCsvBytes, maxImportRows } from "./c
 import { AccountsError, currencies, kinds, taxonomy } from "./model.ts";
 import { page } from "./page.ts";
 import { pdfImport } from "./pdf.ts";
+import { classificationProposals } from "./proposal.ts";
 import { blocks, totals, trend } from "./report.ts";
 import { openAccountsStore } from "./store.ts";
 import { instructions, accountsTools } from "./tools.ts";
@@ -21,12 +22,13 @@ export const accountsApp: ConnectedApp = {
   instructions,
   open({ dataDir, chat }) {
     const store = openAccountsStore(dataDir);
+    const proposals = classificationProposals(store);
     const extractPdf = pdfImport(chat, store.checkImportAccount);
     try {
       return {
-        tools: accountsTools(store),
+        tools: accountsTools(store, proposals),
         web: new URL("./web.ts", import.meta.url),
-        close: store.close,
+        close() { proposals.clear(); store.close(); },
         async handle(req, res, path) {
           const asset = assets.get(path);
           if (path === "/" || asset) {
@@ -81,10 +83,23 @@ export const accountsApp: ConnectedApp = {
               }
               return;
             }
+            if (path === "/api/proposals") {
+              requireMethod(req, res, "GET", "POST");
+              if (req.method === "GET") sendJson(res, 200, proposals.review());
+              else {
+                // The host has checked Host and any Origin. Approval also requires an explicit same-origin request
+                // and a one-use token from the private review response, never from the chat tool.
+                if (!req.headers.origin) throw new HttpError(403, "Review and act on the proposal in the Accounts app.");
+                sendJson(res, 200, proposals.decide(await jsonBody(req, 1024)));
+              }
+              return;
+            }
             if (path === "/api/reset") {
               requireMethod(req, res, "POST");
               if ((await jsonBody(req)).confirm !== true) throw new HttpError(400, "Confirm that you want to delete all Accounts data.");
-              sendJson(res, 200, store.reset());
+              const result = store.reset();
+              proposals.clear();
+              sendJson(res, 200, result);
               return;
             }
             requireMethod(req, res, "GET");

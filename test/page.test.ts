@@ -3067,6 +3067,82 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   assert.deepEqual(browser.errors, []);
 });
 
+test("Accounts proposals show exact private before/after values and require an explicit browser decision", { skip: !chrome, timeout: 60_000 }, async t => {
+  const models = createModels(), faux = fauxProvider();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}`;
+  const accounts = `${base}/apps/accounts/`;
+  const request = async (path: string, method = "GET", body?: object) => {
+    const response = await fetch(`${accounts}api/${path}`, { method,
+      ...(body && { headers: { Origin: base, "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const file = { account: "Example account", currency: "GBP", csv: "date,details,amount\n2026-01-12,Fixture statement text,-4.25" };
+  const { token } = await request("import/preview", "POST", file);
+  await request("import/commit", "POST", { ...file, token });
+  const edit = await request("transactions/1");
+  await request("transactions/1", "PUT", { token: edit.token, kind: "expense", category: "Household", subcategory: "Other", merchant: "<b>Old example</b>" });
+
+  const side = await host.newBranch("Synthetic proposal example");
+  const branch = (await host.conversation(String(side.id)))!;
+  const connected = await fetch(`${base}/api/conversations/${side.id}/messages`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: "/connect accounts" }),
+  });
+  assert.equal(connected.status, 202);
+  const turn = async (name: string, args: JsonObject, id: string) => {
+    const reply = name === "accounts_propose_classification" ? "Open [Accounts](/apps/accounts/) and select **Proposals**." : "Done.";
+    faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args, { id })], { stopReason: "toolUse" }), fauxAssistantMessage(reply)]);
+    const submission = await host.submit(branch, { type: "input", content: "Synthetic Accounts chat request" });
+    assert.equal((await submission.wait(ctx)).status, "done");
+    const result = (await branch.entries({}, 30, undefined, ctx)).items.flatMap(entry => entry.model ?? [])
+      .find(message => message.role === "toolResult" && message.toolCallId === id);
+    assert.ok(result?.role === "toolResult" && !result.isError);
+    return JSON.parse(messageText(result));
+  };
+  const { rows: [[id]] } = await turn("accounts_query_sql", { currency: "GBP", sql: "SELECT id FROM ledger" }, "demo-sql");
+  const changes = [{ id, kind: "transfer", category: null, subcategory: null, merchant: "<em>New example</em>" }];
+  const first = await turn("accounts_propose_classification", { changes }, "demo-first");
+  const browser = await openBrowser(t);
+  await browser.viewport(375, 780);
+  const requests = await browser.watchRequests();
+  await browser.navigate(`${base}/#${side.id}`);
+  const link = await until(() => browser.evaluate<string | undefined>(`document.querySelector('a[href="/apps/accounts/"][target="_blank"]')?.getAttribute('href')`));
+  assert.equal(link, first.review, "the fallback app root is a clickable link in chat");
+  await activate(browser, `#card-header a[href="/apps/accounts/?branch=${side.id}"]`);
+  await until(() => browser.evaluate<boolean>("location.pathname === '/apps/accounts/' && document.querySelector('#startup')?.hidden"));
+  assert.equal(await browser.evaluate("document.querySelector('#chat-link').getAttribute('href')"), `/#${side.id}`);
+  await activate(browser, ".accounts-header nav a[href='#proposals']");
+  const checkReview = async () => {
+    await until(() => browser.evaluate<boolean>(`document.querySelector('#proposal-rows').textContent.includes('After approval')
+      && !document.querySelector('#proposal-actions').hidden`));
+    const cells = await browser.evaluate<string[][]>("Array.from(document.querySelectorAll('.proposal-comparison > div'), cell => Array.from(cell.children, item => item.textContent))");
+    assert.deepEqual(cells, [["Before", "Kind: Expense", "Category: Household", "Subcategory: Other", "Merchant: <b>Old example</b>", "Provenance: Operator-approved"],
+      ["After approval", "Kind: Transfer / card repayment", "Category: —", "Subcategory: —", "Merchant: <em>New example</em>", "Provenance: Operator-approved"]]);
+    assert.equal(await browser.evaluate("document.querySelector('.proposal-card > .bank-details').textContent"), "Fixture statement text");
+    assert.equal(await browser.evaluate("document.querySelector('#proposal-rows b, #proposal-rows em') === null"), true);
+    assert.equal(await browser.evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+    assert.equal((await request("transactions/1")).row.merchant, "<b>Old example</b>");
+  };
+  await checkReview();
+  await activate(browser, "#reject-proposal");
+  await until(() => browser.evaluate<boolean>("document.querySelector('#proposal-status').innerText.includes('Proposal rejected')"));
+  assert.equal((await request("transactions/1")).row.kind, "expense");
+  await turn("accounts_propose_classification", { changes }, "demo-second");
+  await activate(browser, "#refresh-proposal");
+  await checkReview();
+  await activate(browser, "#approve-proposal");
+  await until(() => browser.evaluate<boolean>("document.querySelector('#proposal-status').innerText.includes('Proposal approved')"));
+  const { row } = await request("transactions/1");
+  assert.deepEqual([row.details, row.kind, row.category, row.subcategory, row.merchant, row.provenance, row.revision],
+    ["Fixture statement text", "transfer", null, null, "<em>New example</em>", "approved", 2]);
+  assert.ok(requests.filter(url => url.includes("/api/proposals")).every(url => url === `${accounts}api/proposals`));
+  assert.deepEqual(browser.errors, []);
+});
+
 function accountsEditorControls({ evaluate }: Awaited<ReturnType<typeof openBrowser>>) {
   const wait = (source: string) => until(() => evaluate<boolean>(source));
   const tap = (selector: string) => evaluate(click(selector));

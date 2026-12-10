@@ -380,7 +380,7 @@ test("Accounts accepts a 12-file batch and rejects a 13th file", { timeout: 20_0
   assert.deepEqual(await commit.json(), { added: 12, skipped: 0, repeated: false });
 });
 
-test("Accounts uses private host routes and attaches only bounded, read-only summaries to a connected branch", { timeout: 20_000 }, async t => {
+test("Accounts connects scoped reads and proposals, and only accepts decisions on private app routes", { timeout: 20_000 }, async t => {
   const dir = await fixture(t);
   const faux = fauxProvider();
   const models = createModels();
@@ -442,9 +442,10 @@ test("Accounts uses private host routes and attaches only bounded, read-only sum
   faux.setResponses([fauxAssistantMessage([
     fauxToolCall("accounts_totals", { currency: "GBP", from: "2026-02-07", to: "2026-02-07" }, { id: "total" }),
     fauxToolCall("accounts_transactions", { currency: "GBP" }, { id: "summary" }),
+    fauxToolCall("accounts_query_sql", { currency: "GBP", sql: "SELECT id, day FROM ledger WHERE provenance = 'approved'" }, { id: "sql" }),
   ], { stopReason: "toolUse" }), request => observe(request.messages)]);
   await turn(conversation);
-  assert.deepEqual(seen.sort(), ["accounts_totals", "accounts_transactions"]);
+  assert.deepEqual(seen.sort(), ["accounts_propose_classification", "accounts_query_sql", "accounts_totals", "accounts_transactions"]);
   assert.match(system, /only when Steve asks to query Accounts and wants the result in chat \(the selected model provider may receive it\)/);
   assert.match(system, /you may process a bank statement only with the user's direct, explicit permission for specific chat attachments and a stated task/);
   assert.match(system, /Before locating, opening or extracting a statement, require that permission.*selected model provider and retained in chat\/tool history/);
@@ -454,17 +455,56 @@ test("Accounts uses private host routes and attaches only bounded, read-only sum
   assert.match(system, /Never publish finance data, including in Pages/);
   assert.match(system, /Don't read any statement outside this exception\. Don't use generic tools to read the Accounts database/);
   assert.match(system, /PDF import has its own opt-in there; do not invoke the Accounts PDF importer from chat/);
-  const results = (await conversation.entries({}, 30, undefined, ctx)).items.flatMap(entry => entry.model ?? []).filter(message => message.role === "toolResult");
-  const report = (id: string) => {
-    const result = results.find(message => message.toolCallId === id)!;
+  assert.match(system, /Never approve a proposal via chat/);
+  const resultOf = async (id: string) => (await conversation.entries({}, 30, undefined, ctx)).items
+    .flatMap(entry => entry.model ?? []).find(message => message.role === "toolResult" && message.toolCallId === id)!;
+  const report = async (id: string) => {
+    const result = await resultOf(id);
+    assert.ok(result?.role === "toolResult");
     assert.equal(result.isError, false, messageText(result));
     const text = messageText(result);
     assert.doesNotMatch(text, /Original details|Payment marker|bank-private/);
     return JSON.parse(text);
   };
-  assert.deepEqual([report("total").minorDigits, report("total").unassignedOut], [2, 1212]);
-  const summary = report("summary");
+  const total = await report("total"), summary = await report("summary");
+  assert.deepEqual([total.minorDigits, total.unassignedOut], [2, 1212]);
   assert.equal(summary.transactions.length, 10);
   assert.equal(summary.more, true);
   assert.ok(summary.transactions.every((row: object) => !("merchant" in row)));
+
+  const { rows: [[id]] } = await report("sql");
+  const proposalsUrl = `${base}/apps/accounts/api/proposals`;
+  const proposalInput = { changes: [{ id, merchant: null, kind: "transfer" }] };
+  const pending = async () => {
+    const response = await fetch(proposalsUrl);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return (await response.json()).proposal;
+  };
+  faux.setResponses([fauxAssistantMessage([
+    fauxToolCall("accounts_propose_classification", { ...proposalInput, confirmed: true }, { id: "invalid-proposal" }),
+  ], { stopReason: "toolUse" }), reply]);
+  await turn(conversation);
+  const invalid = await resultOf("invalid-proposal");
+  assert.ok(invalid?.role === "toolResult" && invalid.isError);
+  assert.equal(await pending(), null);
+
+  faux.setResponses([fauxAssistantMessage([
+    fauxToolCall("accounts_propose_classification", proposalInput, { id: "proposal" }),
+  ], { stopReason: "toolUse" }), reply]);
+  await turn(conversation);
+  assert.deepEqual(await report("proposal"), { status: "pending_private_approval", review: "/apps/accounts/", tab: "Proposals", expiresInSeconds: 600 });
+  const proposal = await pending();
+  assert.equal(proposal.rows[0].details, example.details);
+  assert.equal(proposal.rows[0].before.merchant, example.details);
+  assert.equal(proposal.rows[0].after.merchant, null);
+  assert.deepEqual((await (await fetch(editUrl)).json()).row, saved.row, "staging and reading the proposal do not mutate the ledger");
+  const decision = { token: proposal.token, action: "approve" };
+  assert.equal((await post("proposals", decision, "https://outside.example")).status, 403);
+  assert.equal((await fetch(proposalsUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(decision) })).status, 403);
+  assert.equal((await post("proposals", { action: "approve" })).status, 400);
+  assert.equal((await post("proposals", decision)).status, 200);
+  assert.equal((await post("proposals", decision)).status, 400);
+  assert.equal(await pending(), null);
+  const approved = (await (await fetch(editUrl)).json()).row;
+  assert.deepEqual(approved, { ...saved.row, kind: "transfer", merchant: null, revision: saved.row.revision + 1, needsReview: 0 });
 });

@@ -312,9 +312,10 @@ from a release that predates `/upgrade`, which is one more manual deploy. See
 7. **Accounts:** a [private connected app](ACCOUNTS-APP.md) with previewed, atomic batches of CSVs and searchable PDFs
    for one account and currency; a reviewable ledger, exact and regex rules for one-time Unassigned backfill and future
    imports, and currency-separated spending charts. PDF extraction has a five-minute deadline per PDF; it uses Poppler
-   locally then sends page images and text only to the model
-   disclosed for that batch. CSV needs no provider; ledger tools in connected chat return bounded read-only summaries
-   without bank descriptions or merchant fields. Separate [chat attachment instructions](ACCOUNTS-APP.md#in-accounts-connected-chat)
+   locally then sends page images and text only to the model disclosed for that batch. CSV needs no provider.
+   Connected chat can query bounded summaries or a read-only, single-currency SQL projection without bank descriptions
+   or merchant fields, and can stage specific classification edits for explicit private Accounts approval.
+   Separate [chat attachment instructions](ACCOUNTS-APP.md#in-accounts-connected-chat)
    require explicit, informed permission for a specific file and task. No OCR, bank integration, scheduled imports,
    transfer matching, FX, or accounting system. Back up the app's SQLite file separately.
 

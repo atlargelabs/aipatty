@@ -4,6 +4,8 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
 import { AccountsError, categoryPair, classification, currency, key, maxLedger, missingCategory, name, needsReviewSQL, unassigned,
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
+import { proposedFields, proposalTargets } from "./proposal.ts";
+import { projection } from "./query-spec.ts";
 import { compileRulePattern, regexBudget } from "./rule-pattern.ts";
 
 const exactRulesSchema = `CREATE TABLE IF NOT EXISTS rules (
@@ -26,6 +28,10 @@ const schema = `
     provenance TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
     UNIQUE (account_id, source_id)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS ledger_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation TEXT NOT NULL
+  ) STRICT;
+  INSERT OR IGNORE INTO ledger_identity VALUES (1, lower(hex(randomblob(16))));
   CREATE INDEX IF NOT EXISTS transactions_day ON transactions(day DESC, statement_time DESC, id DESC);
   CREATE INDEX IF NOT EXISTS transactions_match ON transactions(account_id, descriptor_key, (amount_in > 0));
   CREATE INDEX IF NOT EXISTS transactions_overlap ON transactions(account_id, day, descriptor_key, amount_in, amount_out);
@@ -76,6 +82,7 @@ type ImportItem = { row: StatementRow; overlap: boolean; ledgerMatch: number | u
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const fieldsValues = ({ kind, category, subcategory, merchant }: Fields) => [kind, category, subcategory, merchant];
+const setClassification = "SET kind = ?, category = ?, subcategory = ?, merchant = ?, revision = revision + 1";
 const decisions = (items: ImportItem[], batch: boolean) => items.map(({ row, overlap, ledgerMatch, rule }) =>
   batch ? [row.line, overlap, rule, ledgerMatch] : [row.line, overlap, rule]);
 function summarizeImport({ row: { statementTime: _time, ...row }, overlap, rule }: ImportItem) {
@@ -347,6 +354,46 @@ export function openAccountsStore(dir: string) {
     return { currency: currency(input.currency), transactions: rows.slice(0, 10), more: rows.length > 10 };
   }
 
+  function querySnapshot({ currency: code, from, to, account }: Record<string, unknown>) {
+    const { where, args } = scoped({ currency: code, from, to, account });
+    const columns = Object.values(projection).map(([expression]) => expression).join(", ");
+    const stmt = db.prepare(`SELECT ${columns} ${accountsJoin} CROSS JOIN ledger_identity identity ${where} LIMIT ?`);
+    stmt.setReturnArrays(true);
+    const rows = stmt.all(...args, maxLedger + 1) as unknown as SQLInputValue[][];
+    if (rows.length > maxLedger) throw new AccountsError("The Accounts SQL scope is too large. Choose a narrower date or account scope.");
+    return rows;
+  }
+
+  const generation = () => db.prepare("SELECT generation FROM ledger_identity WHERE singleton = 1").get()!.generation as string;
+  function draftClassification(input: unknown) {
+    const currentGeneration = generation();
+    // These details are held only for the private review; the staging tool returns a status, never the draft.
+    const select = db.prepare(`SELECT t.id, t.datetime, t.details, a.name AS account, a.currency,
+      t.amount_in AS amountIn, t.amount_out AS amountOut, t.revision, t.provenance, t.kind, t.category, t.subcategory, t.merchant
+      ${accountsJoin} WHERE t.id = ?`);
+    type ReviewRow = Pick<LedgerRow, "id" | "datetime" | "details" | "account" | "currency" | "amountIn" | "amountOut" | "revision" | "provenance"> & Fields;
+    const rows = proposalTargets(input).map(target => {
+      const row = target.generation === currentGeneration ? select.get(target.rowId) as ReviewRow | undefined : undefined;
+      if (!row) throw new AccountsError("A transaction ID is not in the current ledger. Query Accounts again for current IDs.");
+      const { kind, category, subcategory, merchant, provenance, ...identity } = row;
+      const before = { kind, category, subcategory, merchant, provenance };
+      const after = { ...proposedFields(before, target.patch, row.amountIn), provenance: "approved" as const };
+      return { ...identity, before, after };
+    });
+    return { generation: currentGeneration, rows };
+  }
+
+  function applyClassification(draft: ReturnType<typeof draftClassification>) {
+    const stale = () => new AccountsError("This proposal is stale. No changes were made. Query Accounts again and stage a new proposal.");
+    atomic(() => {
+      if (draft.generation !== generation()) throw stale();
+      const update = db.prepare(`UPDATE transactions ${setClassification}, provenance = 'approved' WHERE id = ? AND revision = ?`);
+      for (const { after, id, revision } of draft.rows) {
+        if (update.run(...fieldsValues(after), id, revision).changes !== 1) throw stale();
+      }
+    });
+  }
+
   function checkRegexCapacity(accountId: SQLInputValue, incoming: SQLInputValue) {
     const { count } = db.prepare("SELECT count(*) AS count FROM regex_rules WHERE account_id = ? AND incoming = ? AND paused = 0")
       .get(accountId, incoming)!;
@@ -470,16 +517,15 @@ export function openAccountsStore(dir: string) {
         if (target) db.prepare(`DELETE FROM ${ruleTable[target.matchMode]} WHERE id = ?`).run(target.id);
       }
     }
-    const set = "SET kind = ?, category = ?, subcategory = ?, merchant = ?, revision = revision + 1";
-    if (!target) db.prepare(`UPDATE transactions ${set}, provenance = 'approved' WHERE id = ?`).run(...values, row.id);
+    if (!target) db.prepare(`UPDATE transactions ${setClassification}, provenance = 'approved' WHERE id = ?`).run(...values, row.id);
     let updated = 0;
     if (selection === "all") {
-      updated = Number(db.prepare(`UPDATE transactions AS t ${set}, provenance = 'automatic'
+      updated = Number(db.prepare(`UPDATE transactions AS t ${setClassification}, provenance = 'automatic'
         WHERE ${clause} AND provenance <> 'approved'`).run(...values, ...args).changes);
     } else {
       const ids = selection === "unassigned" ? unassignedIds : new Set<number>(selection);
       const guard = selection === "unassigned" ? unassignedBackfill : "provenance <> 'approved'";
-      const update = db.prepare(`UPDATE transactions ${set}, provenance = 'automatic' WHERE id = ? AND ${guard}`);
+      const update = db.prepare(`UPDATE transactions ${setClassification}, provenance = 'automatic' WHERE id = ? AND ${guard}`);
       for (const id of ids) updated += Number(update.run(...values, id).changes);
     }
     return { updated, savedRule: saveRule };
@@ -515,13 +561,14 @@ export function openAccountsStore(dir: string) {
     return atomic(() => {
       db.exec("DELETE FROM rules; DELETE FROM regex_rules; DELETE FROM batches;");
       const { changes } = db.prepare("DELETE FROM transactions").run();
-      db.exec("DELETE FROM accounts");
+      db.exec("DELETE FROM accounts; UPDATE ledger_identity SET generation = lower(hex(randomblob(16)));");
       return { deleted: Number(changes) };
     });
   }
 
   return { accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
-    ledger, reportRows, transactionSummaries, editPreview, edit, rules, rulePreview, editRule, pauseRule, reset,
+    ledger, reportRows, transactionSummaries, querySnapshot, draftClassification, applyClassification,
+    editPreview, edit, rules, rulePreview, editRule, pauseRule, reset,
     close: () => db.close() };
 }
 
