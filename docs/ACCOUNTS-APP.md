@@ -292,8 +292,9 @@ WHERE needs_review = 1 ORDER BY day DESC, id LIMIT 10`. IDs do not encode dates 
    Omitted fields stay exactly the same; explicit `null` clears category, subcategory or merchant. Kind cannot be null.
    The ledger's usual direction and taxonomy checks apply. If a new kind or category makes an existing value incompatible,
    include an explicit compatible replacement or clear it with `null`. A proposal never clears other fields for you.
-2. Open [Accounts](/apps/accounts/), select **Proposals**, and refresh if needed. Check the row identities and original
-   descriptions, and compare kind, category, subcategory, merchant and provenance before and after approval. Reject or
+2. Follow the **Accounts** link above that branch's chat and select **Proposals**. This keeps **Back to chat** pointed
+   at the same branch. You can also open [Accounts directly](/apps/accounts/). Refresh Proposals if needed. Check the row
+   identities and original descriptions, and compare kind, category, subcategory, merchant and provenance. Reject or
    leave the proposal alone if you're unsure. Choose **Approve entire proposal** to apply every row, or **Reject proposal**
    to discard it. No Accounts chat tool reads this private review or approves it, even if you tell it to confirm. The agent
    must not open the review or submit a decision with generic tools. The app relies on the existing private host access

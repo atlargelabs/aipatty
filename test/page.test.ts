@@ -3111,8 +3111,10 @@ test("Accounts proposals show exact private before/after values and require an e
   const requests = await browser.watchRequests();
   await browser.navigate(`${base}/#${side.id}`);
   const link = await until(() => browser.evaluate<string | undefined>(`document.querySelector('a[href="/apps/accounts/"][target="_blank"]')?.getAttribute('href')`));
-  assert.equal(link, first.review, "the private app root is a clickable link in chat");
-  await browser.navigate(base + link);
+  assert.equal(link, first.review, "the fallback app root is a clickable link in chat");
+  await activate(browser, `#card-header a[href="/apps/accounts/?branch=${side.id}"]`);
+  await until(() => browser.evaluate<boolean>("location.pathname === '/apps/accounts/' && document.querySelector('#startup')?.hidden"));
+  assert.equal(await browser.evaluate("document.querySelector('#chat-link').getAttribute('href')"), `/#${side.id}`);
   await activate(browser, ".accounts-header nav a[href='#proposals']");
   const checkReview = async () => {
     await until(() => browser.evaluate<boolean>(`document.querySelector('#proposal-rows').textContent.includes('After approval')
