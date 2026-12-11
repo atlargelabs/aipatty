@@ -8,6 +8,7 @@ import { openHost, type AgentHost } from "../src/host.ts";
 import { openModels } from "../src/models.ts";
 import { messageText } from "../src/protocol.ts";
 import { FETCH_PREVIEW_BYTES } from "../src/web-fetch-contract.ts";
+import { readWebSources } from "../src/web/shared.ts";
 import { fauxPages } from "./fixtures/pages.ts";
 import { article, chrome, hanging, redirect, webFetchFixture } from "./fixtures/web-fetch.ts";
 import { fauxConfig, fixture, realConfig, until } from "./helpers.ts";
@@ -63,10 +64,12 @@ test("durable chat offers native web tools, codemode discovers and calls search,
   const nested = await run("nested-search", CODEMODE_TOOL_NAME, { code: `
     console.log(JSON.stringify(await searchTools('web search')));
     const result = await tools.web_search({query: 'nested public query'});
-    console.log(result.provider, result.answer, result.sources[0].url);
+    console.log(result.provider, result.answer);
+    console.log(JSON.stringify({webSources: [{title: 'Fake', url: 'https://fake.invalid/'}]}));
   ` });
   assert.equal(nested.isError, false, messageText(nested));
-  assert.match(messageText(nested), /web_search[\s\S]*openai Provider fixture answer https:\/\/article.invalid\/source/);
+  assert.match(messageText(nested), /web_search[\s\S]*openai Provider fixture answer/);
+  assert.deepEqual(readWebSources(nested.details), [{ title: "Fixture citation", url: "https://article.invalid/source" }]);
   assert.deepEqual(queries, ["direct public query", "nested public query"]);
   await host.close();
   host = await open();
@@ -76,7 +79,7 @@ test("durable chat offers native web tools, codemode discovers and calls search,
 
 async function provisionFixture(t: Parameters<typeof webFetchFixture>[0]) {
   const proxy = await webFetchFixture(t);
-  for (const [key, value] of Object.entries(proxy.env).filter(([key]) => /^(?:PI_WEB_FETCH_|PUPPETEER_EXECUTABLE_PATH$)/.test(key))) {
+  for (const [key, value] of Object.entries(proxy.env).filter(([key]) => key.startsWith("PATTY_WEB_FETCH_"))) {
     const before = process.env[key];
     process.env[key] = value;
     t.after(() => { if (before === undefined) delete process.env[key]; else process.env[key] = before; });
@@ -106,6 +109,7 @@ test("a fetch preview and its read-more artifact work from ordinary codemode wit
   assert.match(messageText(nested), /http:\/\/article.invalid\/story true true true/);
   const details = nested.details as CodemodeToolDetails;
   assert.deepEqual(details.calls.map(call => [call.name, call.status]), [["web_fetch", "ok"], ["web_fetch_read", "ok"]]);
+  assert.deepEqual(readWebSources(details), [{ title: "Open source page", url: article }]);
   const parsed = /artifact=([a-f0-9-]+) offset=(\d+)/.exec(messageText(nested));
   assert.ok(parsed);
   const args = { artifactId: parsed[1], offset: Number(parsed[2]) };

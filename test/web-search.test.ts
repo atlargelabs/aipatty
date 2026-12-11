@@ -48,7 +48,7 @@ test("sends only the public query to the pinned OpenAI Responses endpoint and co
     return { ...auth, auth: { ...auth.auth, headers: { cookie: "fixture-secret" }, baseUrl: "https://other.example" } };
   });
   const citation = { type: "url_citation", url: "https://EXAMPLE.org/story#chapter", title: "\u202e News\n Source " };
-  const fromLive = { type: "response.output_item.done", item: { type: "web_search_call", action: {
+  const fromLive = { type: "response.output_item.done", item: { type: "web_search_call", status: "completed", action: {
     sources: [{ url: "https://example.org/story", title: "Older title" }, "https://sources.example/"],
   } } };
   const terminalMessage = { type: "message", content: [
@@ -57,7 +57,8 @@ test("sends only the public query to the pinned OpenAI Responses endpoint and co
     }] },
   ] };
   const fromTerminal = { type: "response.completed", response: { status: "completed", output: [
-    { type: "web_search_call", action: { results: [{ url: "https://other.example/", name: "Other" }] }, results: [
+    { type: "web_search_call", status: "failed", action: { type: "open_page", url: "https://failed.example/" } },
+    { type: "web_search_call", status: "completed", action: { results: [{ url: "https://other.example/", name: "Other" }] }, results: [
       { url: "javascript:alert(1)" }, { url: "https://name:pass@hidden.example/" }, { url: "https://result.example/" },
     ] }, terminalMessage,
   ] } };
@@ -146,7 +147,7 @@ test("returns bounded live answers and cited-first sources; requires a terminal 
   const run = (response: Response) => searchWeb({ query: "query" }, model, models, undefined, { fetch: async () => response });
   const sourceItems = Array.from({ length: 30 }, (_, n) => ({ url: `https://s.example/${n}` }));
   const result = await run(sse(delta("x".repeat(13_000)), {
-    type: "response.output_item.added", item: { type: "web_search_call", action: { sources: sourceItems } },
+    type: "response.output_item.done", item: { type: "web_search_call", status: "completed", action: { sources: sourceItems } },
   }, { type: "response.output_text.annotation.added", annotation: { type: "url_citation", url: "https://cite.example/", title: "T".repeat(300) } },
   { type: "response.incomplete", response: { status: "incomplete" } }));
   assert.equal(result.answer.length, 12_000);
@@ -156,7 +157,9 @@ test("returns bounded live answers and cited-first sources; requires a terminal 
   assert.deepEqual(result.sources[0], { url: "https://cite.example/", title: "T".repeat(200), cited: true });
   assert.equal((await run(sse(searched, delta("a"), delta("b"), { type: "response.incomplete" }))).truncated, true);
   assert.equal((await run(sse(searched, delta("a"), delta("b"), completed))).answer, "ab");
-  await assert.rejects(run(sse(delta("an answer without search"), completed)), fails("ungrounded"));
+  await assert.rejects(run(sse({ type: "response.output_item.done", item: {
+    type: "web_search_call", status: "failed", action: { url: "https://failed.example/" },
+  } }, delta("an answer without a successful search"), completed)), fails("ungrounded"));
   await assert.rejects(run(sse(completed)), fails("empty"));
   await assert.rejects(run(new Response(frame(delta("partial")) + "data: [DONE]\n\n")), fails("stream"));
   await assert.rejects(run(new Response("data: invalid\n\n")), fails("stream"));

@@ -1,14 +1,13 @@
 import type { Models } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import { CHATGPT_RESPONSES_BASE_URL } from "./models.ts";
-import { cleanWebText, safeWebLink } from "./web/shared.ts";
+import { cleanWebText, MAX_WEB_SOURCES, safeWebLink } from "./web/shared.ts";
 
 export const WEB_SEARCH_MAX_QUERY = 2_000;
 const MAX_STREAM_BYTES = 1024 * 1024;
 const MAX_ERROR_BYTES = 16 * 1024;
 const MAX_ANSWER_BYTES = 12_000;
 const MAX_SOURCE_BYTES = 12_000;
-const MAX_SOURCES = 20;
 const MAX_TITLE = 200;
 const SEARCH_TIMEOUT_MS = 45_000;
 
@@ -126,7 +125,7 @@ async function collectSearch(response: Response, signal: AbortSignal): Promise<O
       existing.cited ||= cited;
       return;
     }
-    if (sources.size === MAX_SOURCES) {
+    if (sources.size === MAX_WEB_SOURCES) {
       sourcesTruncated = true;
       const replace = cited && [...sources].findLast(([, source]) => !source.cited);
       if (!replace) return;
@@ -159,8 +158,9 @@ async function collectSearch(response: Response, signal: AbortSignal): Promise<O
   const outputItem = (value: unknown, output: number) => {
     const item = obj(value);
     if (item.type === "message") list(item.content).forEach((content, i) => contentPart(content, output, i));
-    if (item.type !== "web_search_call") return;
-    searched ||= item.status === "completed";
+    // An in-flight/failed open_page may still name an attempted URL. Only keep consulted sources from completed calls.
+    if (item.type !== "web_search_call" || item.status !== "completed") return;
+    searched = true;
     const action = obj(item.action);
     addSource(action.url, false);
     for (const results of [action.sources, action.results, item.results]) {
@@ -193,7 +193,7 @@ async function collectSearch(response: Response, signal: AbortSignal): Promise<O
         list(final.output).forEach(outputItem);
         const answer = cleanWebText(answerText(answerParts) || str(final.output_text).trim() || answerText(liveParts)).trim();
         if (!answer) throw new WebSearchError("empty");
-        if (!searched && !sources.size) throw new WebSearchError("ungrounded");
+        if (!searched) throw new WebSearchError("ungrounded");
         const bytes = Buffer.from(answer);
         let sourceBytes = 0;
         const retained = [...sources.values()].sort((a, b) => Number(b.cited) - Number(a.cited)).filter(source => {

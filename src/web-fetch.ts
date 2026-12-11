@@ -79,15 +79,16 @@ export async function fetchWeb(
   const url = fetchUrl(requested);
   if (!url) throw new WebFetchError("Enter a public HTTP(S) URL with a DNS hostname, default port and no credentials.");
   if (signal?.aborted) throw new WebFetchError("Web fetch was cancelled.");
-  const runner = env.PI_WEB_FETCH_ISOLATION_RUNNER;
+  const runner = env.PATTY_WEB_FETCH_RUNNER;
   if (!isExecutable(runner)) {
-    throw new WebFetchError("Set PI_WEB_FETCH_ISOLATION_RUNNER to an absolute executable that runs Chrome in a proxy-only isolated environment. See docs/INSTALL.md.");
+    throw new WebFetchError("Set PATTY_WEB_FETCH_RUNNER to an absolute executable that runs Chrome in a proxy-only isolated environment. See docs/INSTALL.md.");
   }
-  const proxy = fetchProxy(env.PI_WEB_FETCH_EGRESS_PROXY);
-  if (!proxy) throw new WebFetchError("Set PI_WEB_FETCH_EGRESS_PROXY to the HTTP(S) origin of a trusted proxy that blocks private destinations at connection time.");
-  const extractor = env.PI_WEB_FETCH_TRAFILATURA;
+  // Native runner paths may be inside a VM. Never read/export the managed Pi browser or proxy settings.
+  const proxy = fetchProxy(env.PATTY_WEB_FETCH_PROXY);
+  if (!proxy) throw new WebFetchError("Set PATTY_WEB_FETCH_PROXY to the HTTP(S) origin of a trusted proxy that blocks private destinations at connection time.");
+  const extractor = env.PATTY_WEB_FETCH_TRAFILATURA;
   if (!extractor || !isAbsolute(extractor)) throw new WebFetchError(fetchProblems.extractor);
-  const browser = env.PUPPETEER_EXECUTABLE_PATH ?? "";
+  const browser = env.PATTY_WEB_FETCH_CHROME ?? "";
   if (browser && !isAbsolute(browser)) throw new WebFetchError(fetchProblems.browser);
   const deadline = AbortSignal.timeout(timeoutMs);
   try {

@@ -1045,6 +1045,11 @@ test("web evidence opens in ordinary tool cards with literal content and safe so
         { url: "http://127.0.0.1:8790/", title: "local address" },
       ] },
     }] });
+    await tx.appendEntry(root.id, { kind: "test", model: [{
+      role: "toolResult", toolName: "codemode", toolCallId: "fixture-batch", isError: false, timestamp: 0,
+      content: [{ type: "text", text: "Fetched from codemode" }],
+      details: { webSources: [{ url: "https://sources.invalid/batch", title: "Batch source" }] },
+    }] });
     await tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage("See the [fixture source](https://sources.invalid/timetable).")] });
   }, ctx);
   const browser = await openBrowser(t);
@@ -1059,6 +1064,9 @@ test("web evidence opens in ordinary tool cards with literal content and safe so
   assert.equal(await browser.evaluate(`${card}.querySelector('img, em')`), null);
   assert.deepEqual(await browser.evaluate(`[...${card}.querySelectorAll('a')].map(a => [a.href, a.textContent, a.rel, a.target])`), [
     ["https://sources.invalid/timetable", "<em>Fixture timetable</em>", "noopener noreferrer", "_blank"],
+  ]);
+  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('.toolResult .card-head a')].map(a => [a.href, a.textContent])`), [
+    ["https://sources.invalid/batch", "Batch source"],
   ]);
   assert.equal(await browser.evaluate("document.querySelector('.prose.assistant a').href"), "https://sources.invalid/timetable");
   assert.deepEqual(browser.errors, []);

@@ -9,8 +9,8 @@ export const FETCH_PREVIEW_BYTES = 4096;
 export const WORKER_TIMEOUT_MS = 24_000;
 
 export const fetchProblems = {
-  browser: "Install sandboxed Chrome/Chromium in the web fetch runner or set PUPPETEER_EXECUTABLE_PATH to its absolute executable path there.",
-  extractor: "Set PI_WEB_FETCH_TRAFILATURA to the absolute path of preinstalled trafilatura in the web fetch runner.",
+  browser: "Install sandboxed Chrome/Chromium in the web fetch runner or set PATTY_WEB_FETCH_CHROME to its absolute executable path there.",
+  extractor: "Set PATTY_WEB_FETCH_TRAFILATURA to the absolute path of preinstalled trafilatura in the web fetch runner.",
   navigation: "Chrome could not load that public HTML page. Check the URL and the filtering proxy; no direct fallback was attempted.",
   html: "The page did not return a successful HTML document.",
   limit: "The page exceeded the web fetch request, redirect, or HTML size limit.",

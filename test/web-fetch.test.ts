@@ -21,10 +21,11 @@ test("public URL prefilter and isolated fetch prerequisites fail closed", async 
     assert.equal(fetchProxy(value), undefined, value);
   }
   assert.equal(fetchProxy("https://proxy.invalid:8443/"), "https://proxy.invalid:8443");
-  await assert.rejects(fetchWeb(article, undefined, {}), /PI_WEB_FETCH_ISOLATION_RUNNER/);
-  const env = { PI_WEB_FETCH_ISOLATION_RUNNER: process.execPath };
-  await assert.rejects(fetchWeb(article, undefined, env), /PI_WEB_FETCH_EGRESS_PROXY/);
-  await assert.rejects(fetchWeb(article, undefined, { ...env, PI_WEB_FETCH_EGRESS_PROXY: "http://127.0.0.1:9" }), /PI_WEB_FETCH_TRAFILATURA/);
+  await assert.rejects(fetchWeb(article, undefined, {}), /PATTY_WEB_FETCH_RUNNER/);
+  const env = { PATTY_WEB_FETCH_RUNNER: process.execPath, PI_WEB_FETCH_EGRESS_PROXY: "http://127.0.0.1:9" };
+  // Managed Pi settings must not provision the native worker.
+  await assert.rejects(fetchWeb(article, undefined, env), /PATTY_WEB_FETCH_PROXY/);
+  await assert.rejects(fetchWeb(article, undefined, { ...env, PATTY_WEB_FETCH_PROXY: "http://127.0.0.1:9" }), /PATTY_WEB_FETCH_TRAFILATURA/);
   const abort = new AbortController();
   abort.abort();
   await assert.rejects(fetchWeb(article, abort.signal, env), /cancelled/);
@@ -52,7 +53,7 @@ test("sandboxed Chrome renders JS through the fixture proxy and extracts bounded
     assert.ok(!call.headers["proxy-authorization"]);
   }
   const args = await fixture.browserArgs();
-  assert.ok(args.includes(`--proxy-server=${fixture.env.PI_WEB_FETCH_EGRESS_PROXY}`));
+  assert.ok(args.includes(`--proxy-server=${fixture.env.PATTY_WEB_FETCH_PROXY}`));
   assert.ok(args.includes("--proxy-bypass-list=<-loopback>"));
   assert.ok(args.includes("--remote-debugging-pipe"));
   assert.ok(!args.some(arg => /--(?:no-sandbox|disable-setuid-sandbox|ignore-certificate-errors|remote-debugging-port)/.test(arg)));
@@ -63,8 +64,8 @@ test("sandboxed Chrome renders JS through the fixture proxy and extracts bounded
 
 test("the runner reports missing tools and Chrome does not follow blocked redirects or bypass the proxy", realChrome, async t => {
   const fixture = await webFetchFixture(t);
-  await assert.rejects(fetchWeb(article, undefined, { ...fixture.env, PI_WEB_FETCH_TRAFILATURA: join("/", "missing", "trafilatura") }), /preinstalled trafilatura/);
-  await assert.rejects(fetchWeb(article, undefined, { ...fixture.env, PUPPETEER_EXECUTABLE_PATH: join("/", "missing", "chrome") }), /Install sandboxed Chrome/);
+  await assert.rejects(fetchWeb(article, undefined, { ...fixture.env, PATTY_WEB_FETCH_TRAFILATURA: join("/", "missing", "trafilatura") }), /preinstalled trafilatura/);
+  await assert.rejects(fetchWeb(article, undefined, { ...fixture.env, PATTY_WEB_FETCH_CHROME: join("/", "missing", "chrome") }), /Install sandboxed Chrome/);
   await assert.rejects(fetchWeb(blocked, undefined, fixture.env), /Chrome could not load/);
   assert.ok(fixture.calls.some(call => call.url === blocked));
   assert.ok(!fixture.calls.some(call => call.url.includes("/trap")));
@@ -74,7 +75,7 @@ test("the runner reports missing tools and Chrome does not follow blocked redire
   assert.ok(fixture.calls.some(call => call.url === denied));
   await assert.rejects(fetchWeb("https://article.invalid/story", undefined, fixture.env), /Chrome could not load/);
   assert.ok(fixture.tunnels.includes("article.invalid:443"));
-  await assert.rejects(fetchWeb(article, undefined, { ...fixture.env, PI_WEB_FETCH_EGRESS_PROXY: "http://127.0.0.1:0" }), /PI_WEB_FETCH_EGRESS_PROXY/);
+  await assert.rejects(fetchWeb(article, undefined, { ...fixture.env, PATTY_WEB_FETCH_PROXY: "http://127.0.0.1:0" }), /PATTY_WEB_FETCH_PROXY/);
 });
 
 test("cancellation stops a live Chrome fetch; the runner deadline also bounds startup", realChrome, async t => {

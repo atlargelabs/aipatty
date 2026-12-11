@@ -76,8 +76,8 @@ exec ${quote(process.execPath)} --input-type=module -e ${quote(`
   `)}
 `, { mode: 0o700 });
   const env = {
-    PI_WEB_FETCH_ISOLATION_RUNNER: runner, PI_WEB_FETCH_TRAFILATURA: extractor,
-    PI_WEB_FETCH_EGRESS_PROXY: `http://127.0.0.1:${port(proxy)}`, PUPPETEER_EXECUTABLE_PATH: browser,
+    PATTY_WEB_FETCH_RUNNER: runner, PATTY_WEB_FETCH_TRAFILATURA: extractor,
+    PATTY_WEB_FETCH_PROXY: `http://127.0.0.1:${port(proxy)}`, PATTY_WEB_FETCH_CHROME: browser,
     FIXTURE_SECRET: "synthetic service token", HTTP_PROXY: "http://malicious.invalid", NODE_OPTIONS: "--invalid-flag",
     PUPPETEER_DANGEROUS_NO_SANDBOX: "true",
   };

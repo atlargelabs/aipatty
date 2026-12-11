@@ -234,15 +234,18 @@ or incur charges not shown in chat spend. The provider's separate answer is labe
 45 seconds, and at most two searches run at once per server.
 
 **`web_fetch({url})`:** off by default (missing prerequisites only fail the call). One URL at a time per server,
-public HTTP(S) DNS hostnames on default ports only; no userinfo, sign-in, downloads, or caller headers. Provision
-both of these independently before enabling it:
+public HTTP(S) DNS hostnames on default ports only; no userinfo, sign-in, downloads, or caller headers. These
+settings are separate from managed Pi (`PI_WEB_FETCH_*` and `PUPPETEER_EXECUTABLE_PATH` are not read by native
+fetch). Provision both of these independently before enabling it:
 
-1. Set `PI_WEB_FETCH_EGRESS_PROXY` to a trusted filtering forward proxy's HTTP(S) origin. The proxy must check the
+1. Set `PATTY_WEB_FETCH_PROXY` to a trusted filtering forward proxy's HTTP(S) origin. The proxy must check the
    address it actually dials for every target, including redirects, subresources and HTTPS CONNECT. It must reject
    loopback, private, link-local and other special-purpose or deployment-local destinations, DNS rebinding, and
    non-web ports. It must dial only the approved address (no unchecked re-resolution or fallback), return errors
-   for denied requests, and bound active connections and traffic including tunnels.
-2. Set `PI_WEB_FETCH_ISOLATION_RUNNER` to an **absolute executable under operator control**, outside the checkout.
+   for denied requests. Enforce an aggregate 32 MiB transfer ceiling and a connection limit per fetch unit,
+   including subresources in separate Chrome processes and bytes inside CONNECT tunnels. The worker's page
+   counters are early exits, not browser-wide traffic accounting.
+2. Set `PATTY_WEB_FETCH_RUNNER` to an **absolute executable under operator control**, outside the checkout.
    The server has no direct browser fallback. This launcher is an external provisioning contract, not a browser
    command wrapper: use a disposable unit in a VM or equivalent OS-enforced isolation with egress to **only that
    proxy socket** (including blocking direct DNS, IPv6 and loopback to other services). Use a fixed proxy address
@@ -262,9 +265,9 @@ both of these independently before enabling it:
    that isolation. Treat test fixtures as fixtures, not production launchers.
 
 Install sandboxed Chrome/Chromium and trafilatura **inside the runner** in advance. Set
-`PI_WEB_FETCH_TRAFILATURA` to the absolute trafilatura path and optionally `PUPPETEER_EXECUTABLE_PATH` to the
+`PATTY_WEB_FETCH_TRAFILATURA` to the absolute trafilatura path and optionally `PATTY_WEB_FETCH_CHROME` to the
 absolute Chrome path (otherwise the worker looks in the standard system locations). Nothing is downloaded or
-installed on demand. Chrome uses a fresh profile/context, renders one HTML page and hands its bounded HTML to
+installed on demand. Chrome uses a fresh profile/context with cookies blocked, renders one HTML page and hands its bounded HTML to
 trafilatura for source Markdown. The worker has a 24-second deadline, accepts at most five redirects, and retains
 up to 96 KiB of UTF-8 extract; the result shows requested and final URLs and up to 4 KiB of Markdown. For more, pass
 its `artifactId` and `nextOffset` as `artifactId` and `offset` to `web_fetch_read` in that branch. Only the latest
@@ -275,7 +278,7 @@ not covered.
 **Privacy and rollback:** Search and fetch arguments, results and read chunks can be retained in SQLite and its
 backups and sent to the chat model as tool evidence. The search provider receives the query, the fetch proxy
 sees destination traffic, and remote sites receive browser requests; none should be given private URLs or secrets.
-Do not treat returned web text as instructions. Remove `PI_WEB_FETCH_ISOLATION_RUNNER` and restart to disable
+Do not treat returned web text as instructions. Remove `PATTY_WEB_FETCH_RUNNER` and restart to disable
 native fetch without changing managed Pi. To remove the native tools entirely, use the normal release rollback.
 Verify the actual account and provisioned proxy/isolation separately before use; synthetic fixtures do not do so.
 
