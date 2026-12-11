@@ -46,6 +46,11 @@ function zoneName(value: unknown): string {
   throw new HttpError(400, "Use a valid IANA time zone like America/New_York, or UTC");
 }
 
+function validOffset(offset: string): boolean {
+  // RFC 3339 -00:00 means "unknown offset", not UTC.
+  return offset === "Z" || (offset !== "-00:00" && /^[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00)$/.test(offset));
+}
+
 /** Strict calendar date and wall time, then an explicit offset. Never let Date normalize a nonexistent date. */
 function absolute(value: string) {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/.exec(value);
@@ -53,9 +58,7 @@ function absolute(value: string) {
     const [, minutes, seconds = "00", fraction = "", offset] = match;
     const wall = `${minutes}:${seconds}.${fraction.padEnd(3, "0")}`;
     const date = new Date(`${wall}Z`);
-    // RFC 3339 -00:00 means "unknown offset", not UTC.
-    if (Number.isFinite(+date) && date.toISOString() === `${wall}Z` && (offset === "Z"
-      || (offset !== "-00:00" && /^[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00)$/.test(offset)))) {
+    if (Number.isFinite(+date) && date.toISOString() === `${wall}Z` && validOffset(offset)) {
       return { at: Date.parse(wall + offset), wall, offset: offset === "Z" ? "+00:00" : offset };
     }
   }
@@ -156,7 +159,9 @@ export function resolveEditedTime(time: ScheduleEditTime, current: Pick<Schedule
     return seriesTime(rule, now, Math.max(now, lastAdmittedDueAt ?? now));
   }
   const zone = zoneName(time.zone);
-  const parsed = absolute(time.local + (time.offset ?? "Z"));
+  const offset = time.offset ?? "Z";
+  if (!validOffset(offset)) throw new HttpError(400, "Enter Z (UTC) or an explicit offset like -05:00");
+  const parsed = absolute(time.local + offset);
   if (!current.recurrence && zone === (current.zone ?? "UTC")) {
     const old = localValues(current.dueAt, zone);
     if (parsed.wall === old.local && (time.offset === undefined || parsed.offset === old.offset)) return;

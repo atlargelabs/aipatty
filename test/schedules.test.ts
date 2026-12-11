@@ -84,6 +84,12 @@ function holdTurn() {
   return { entered: entered.promise, release: release.resolve, response };
 }
 
+function runFailures(t: TestContext) {
+  const log = t.mock.method(console, "error", () => {});
+  return (id: number) => log.mock.calls.filter(call => String(call.arguments[0]).startsWith(`Run failed (submission ${id}):`))
+    .map(call => call.arguments);
+}
+
 test("scheduled background work survives restart, does not count as busy, and forks only inherit posted entries", { timeout: 25_000 }, async t => {
   const config = fauxConfig(await fixture(t));
   const time = clock();
@@ -213,7 +219,7 @@ test("a scheduled submission queued before restart logs its later model failure 
   faux.setResponses([fauxAssistantMessage("Finished existing turn"), fauxAssistantMessage("", { stopReason: "error", errorMessage: reason })]);
   const models = createModels();
   models.setProvider(faux.provider);
-  const log = t.mock.method(console, "error", () => {});
+  const failures = runFailures(t);
   const after = await openHost(config, { models, ...time.options });
   t.after(() => after.close());
   const root = (await after.conversation("root"))!;
@@ -228,9 +234,45 @@ test("a scheduled submission queued before restart logs its later model failure 
   assert.equal(submitted.unanswered, true);
   assert.deepEqual((await scheduled(root)).map(entry => entry.data), [{ scheduleId: job.id, dueAt: job.dueAt }]);
   assert.equal(faux.state.callCount, 2);
-  const logs = () => log.mock.calls.filter(call => String(call.arguments[0]).startsWith(`Run failed (submission ${submissionId}):`))
-    .map(call => call.arguments);
-  assert.deepEqual(await until(logs, calls => calls.length > 0), [[`Run failed (submission ${submissionId}): model_error: ${reason}`]]);
+  assert.deepEqual(await until(() => failures(submissionId), calls => calls.length > 0),
+    [[`Run failed (submission ${submissionId}): model_error: ${reason}`]]);
+});
+
+test("a scheduled submission placed before restart logs its resumed model failure once without reposting", { timeout: 25_000 }, async t => {
+  const config = fauxConfig(await fixture(t));
+  const time = clock();
+  const held = holdTurn();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([held.response]);
+  const before = await openHost(config, { models, ...time.options });
+  let placed: Schedule;
+  try {
+    const root = (await before.conversation("root"))!;
+    const job = await schedule(root, "placed-failure", start + minute);
+    await time.armed(job.dueAt);
+    time.to(job.dueAt);
+    await held.entered;
+    placed = await status(before, root, job.id, "submitted");
+    assert.ok(placed.submissionId && placed.entryId);
+    assert.ok((await before.harness.inspect(ctx)).submissions.some(s => s.id === placed.submissionId && s.status === "placed"));
+  } finally { await before.close(); }
+
+  const reason = "Synthetic failure resuming placed input";
+  faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: reason })]);
+  const failures = runFailures(t);
+  const after = await openHost(config, { models, ...time.options });
+  t.after(() => after.close());
+  const root = (await after.conversation("root"))!;
+  await root.waitForIdle(ctx);
+  const resumed = await status(after, root, placed.id, "submitted");
+  assert.equal(resumed.submissionId, placed.submissionId);
+  assert.equal(resumed.unanswered, true);
+  assert.deepEqual((await scheduled(root)).map(entry => entry.id), [placed.entryId]);
+  assert.equal(faux.state.callCount, 2);
+  assert.deepEqual(await until(() => failures(placed.submissionId!), calls => calls.length > 0),
+    [[`Run failed (submission ${placed.submissionId}): model_error: ${reason}`]]);
 });
 
 test("an existing admission wins reconciliation, even across restart, archive and cancellation", { timeout: 25_000 }, async t => {
@@ -1596,6 +1638,10 @@ test("the bounded schedule summary is sorted and private; racing PATCH, cancel a
   assert.equal((await patch(path(first, original.id), { ...request, branchId: empty.id })).status, 400);
   assert.equal((await patch(path(first, original.id), { ...request, content: "/upgrade" })).status, 400);
   assert.equal((await patch(path(first, original.id), { ...request, content: "x".repeat(60_000) })).status, 413);
+  assert.equal((await patch(path(first, original.id), {
+    ...request, time: { kind: "local", local: "2030-01-05T17:00", zone: "UTC", offset: ":30Z" },
+  })).status, 400, "the offset must not extend the local clock time");
+  assert.deepEqual(await status(host, first, original.id, "pending"), pending);
   const saves = await Promise.all([patch(path(first, original.id), request), patch(path(first, original.id), { ...request, content: "Other editor" })]);
   assert.deepEqual(saves.map(res => res.status).sort(), [200, 409]);
   const saved = await saves.find(res => res.ok)!.json() as Schedule;
