@@ -180,6 +180,59 @@ test("the due timer queues behind a busy turn without steering; admitted work fo
   await assert.rejects(host.cancelSchedule(root, two.id), /already admitted/);
 });
 
+test("a scheduled submission queued before restart logs its later model failure once, without unpausing recovery", { timeout: 25_000 }, async t => {
+  const config = fauxConfig(await fixture(t));
+  const time = clock();
+  const replacement = { ...model, modelId: "replacement" };
+  const first = holdTurn(), blocked = holdTurn();
+  const initialFaux = fauxProvider({ models: [{ id: model.modelId }, { id: replacement.modelId }] });
+  initialFaux.setResponses([first.response, blocked.response]);
+  const initialModels = createModels();
+  initialModels.setProvider(initialFaux.provider);
+  const before = await openHost(config, { models: initialModels, ...time.options });
+  let sideId: number, job: Schedule, submissionId: number;
+  try {
+    const root = (await before.conversation("root"))!;
+    await before.setModel(replacement, root);
+    await before.submit(root, { type: "input", content: "Existing turn" });
+    await first.entered;
+    sideId = (await before.newBranch("Interrupted turn")).id;
+    await before.submit((await before.conversation(String(sideId)))!, { type: "input", content: "Do not replay this." });
+    await blocked.entered;
+    job = await schedule(root, "queued-failure", start + minute, "Synthetic private follow-up");
+    await time.armed(job.dueAt);
+    time.to(job.dueAt);
+    const queued = await status(before, root, job.id, "queued");
+    assert.ok(queued.submissionId);
+    submissionId = queued.submissionId;
+    assert.deepEqual(await scheduled(root), []);
+  } finally { await before.close(); }
+
+  const reason = "Synthetic failure after restart";
+  const faux = fauxProvider({ models: [{ id: replacement.modelId }] });
+  faux.setResponses([fauxAssistantMessage("Finished existing turn"), fauxAssistantMessage("", { stopReason: "error", errorMessage: reason })]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const log = t.mock.method(console, "error", () => {});
+  const after = await openHost(config, { models, ...time.options });
+  t.after(() => after.close());
+  const root = (await after.conversation("root"))!;
+  assert.equal((await after.harness.inspect(ctx)).scheduling, "paused", "observation must not start recovery early");
+  assert.equal((await status(after, root, job.id, "queued")).submissionId, submissionId);
+  assert.equal(faux.state.callCount, 0);
+
+  await after.setModel(replacement, (await after.conversation(String(sideId)))!);
+  await root.waitForIdle(ctx);
+  const submitted = await status(after, root, job.id, "submitted");
+  assert.equal(submitted.submissionId, submissionId);
+  assert.equal(submitted.unanswered, true);
+  assert.deepEqual((await scheduled(root)).map(entry => entry.data), [{ scheduleId: job.id, dueAt: job.dueAt }]);
+  assert.equal(faux.state.callCount, 2);
+  const logs = () => log.mock.calls.filter(call => String(call.arguments[0]).startsWith(`Run failed (submission ${submissionId}):`))
+    .map(call => call.arguments);
+  assert.deepEqual(await until(logs, calls => calls.length > 0), [[`Run failed (submission ${submissionId}): model_error: ${reason}`]]);
+});
+
 test("an existing admission wins reconciliation, even across restart, archive and cancellation", { timeout: 25_000 }, async t => {
   const time = clock();
   const config = fauxConfig(await fixture(t));

@@ -3,7 +3,7 @@ import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   AgentDoc, configure, createRegistry, defineExtension, Harness, LiveDoc, ROOT_CONVERSATION_ID, UsageDoc,
   type Conversation, type ConversationId, type EntryId, type InputSubmissionDraft, type ModelRef, type Submission,
-  type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type SetTimer, type TaskId, type Tx, type UsageState,
+  type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type SetTimer, type SubmissionId, type TaskId, type Tx, type UsageState,
 } from "@earendil-works/pi-durable";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
@@ -26,7 +26,7 @@ import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, scheduledPromptLabel, usageCost, type AppCommand } from "./protocol.ts";
 import { admitBranchInput, cancelBranchSchedules, cancelSchedule, confirmSchedule, editSchedule, listSchedules,
-  proposeSchedule, retiredSchedules, scheduleChatList, scheduleSummary, scheduleTaskKind, scheduling,
+  proposeSchedule, retiredSchedules, scheduleChatList, scheduleRequestPrefix, scheduleSummary, scheduleTaskKind, scheduling,
   type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
 } from "./schedules.ts";
 import type { Schedule } from "./web/shared.ts";
@@ -291,10 +291,11 @@ async function openOwnedHost(config: Config, {
       });
     };
     // Restore selection and instructions before interrupted work gets a chance to execute.
+    const startupBranches = new Set((await branchRecords()).map(({ id }) => id));
     const changedAttachments = new Set<ConversationId>();
     {
       const missing = new Set<string>();
-      for (const { id } of await branchRecords()) {
+      for (const id of startupBranches) {
         await harness.commit(async tx => {
           const doc = await tx.doc(BranchDoc, id);
           // Version 1 originally stored only a title. The additive field also permits downgrade.
@@ -324,12 +325,12 @@ async function openOwnedHost(config: Config, {
     // Branches whose interrupted work waits for a model the catalog lacks. While any does, scheduling stays paused,
     // so that work is neither run nor failed; switching that branch's model withdraws it.
     const blocked = new Set<ConversationId>();
+    const { tasks: startupTasks, submissions: startupSubmissions } = await inspectWork();
     {
-      const inspection = await inspectWork();
       // A suspended Durable request can reuse the already-prepared prompt and tool declarations at its cutoff.
       // End in-flight work whose app configuration changed rather than sending it with stale app tools.
       const interrupted = new Set<ConversationId>();
-      for (const { record } of inspection.tasks) {
+      for (const { record } of startupTasks) {
         if (!changedAttachments.has(record.conversationId)) continue;
         await harness.abortTask(record.id, ctx);
         interrupted.add(record.conversationId);
@@ -340,8 +341,8 @@ async function openOwnedHost(config: Config, {
         }), ctx);
       }
       const busy = new Set<ConversationId>([
-        ...inspection.tasks.map(task => task.record.conversationId),
-        ...inspection.submissions.map(submission => submission.conversationId),
+        ...startupTasks.map(task => task.record.conversationId),
+        ...startupSubmissions.map(submission => submission.conversationId),
       ]);
       for (const id of busy) {
         const conversation = await harness.conversation(id, ctx);
@@ -409,6 +410,21 @@ async function openOwnedHost(config: Config, {
         console.error(`Run failed (submission ${result.id}): ${failureText(result.reason, result.detail)}`);
       }, () => {});
     };
+    const findScheduledSubmission = (id: SubmissionId) => harness.submission(id, ctx).then(submission => {
+      if (!submission && !harnessClosing) console.error(`Could not observe scheduled submission ${id}: not found`);
+      return submission;
+    }, (error: unknown) => {
+      // Log the error type, not its message, stack or cause, which can include local data.
+      if (!harnessClosing) console.error(`Could not observe scheduled submission ${id}: ${error instanceof Error ? error.name : typeof error}`);
+    });
+    const startupScheduled = await Promise.all(startupSubmissions
+      .filter(submission => startupBranches.has(submission.conversationId) && submission.requestId?.startsWith(scheduleRequestPrefix))
+      .map(({ id }) => findScheduledSubmission(id)));
+    const resumeStartupWork = () => {
+      // Durable's wait() also enables scheduling. Start these observers only when no unavailable model blocks recovery.
+      for (const submission of startupScheduled.splice(0)) if (submission) logFailure(submission);
+      harness.resume();
+    };
     const conversation = async (id: string) => {
       if (id === "root") return root;
       const number = Number(id);
@@ -452,12 +468,8 @@ async function openOwnedHost(config: Config, {
         const admitted = await run(branch, gate);
         if (admitted !== undefined) {
           // Observe only a new, committed admission. A monitoring failure must not retry it.
-          void harness.submission(admitted, ctx).then(submission => {
+          void findScheduledSubmission(admitted).then(submission => {
             if (submission) logFailure(submission);
-            else if (!harnessClosing) console.error(`Could not observe scheduled submission ${admitted}: not found`);
-          }, (error: unknown) => {
-            // Log the error type, not its message, stack or cause, which can include local data.
-            if (!harnessClosing) console.error(`Could not observe scheduled submission ${admitted}: ${error instanceof Error ? error.name : typeof error}`);
           });
         }
       }, context));
@@ -606,7 +618,7 @@ async function openOwnedHost(config: Config, {
           uploads.kick();
           recovered.push(target);
           if (blocked.size) return;
-          harness.resume();
+          resumeStartupWork();
           // An input admitted while the aborted tasks are still settling would never start.
           for (const done of recovered.splice(0)) await done.waitForIdle(ctx);
         }, context));
@@ -755,7 +767,7 @@ async function openOwnedHost(config: Config, {
       conversation,
     };
     if (schedulesReady) recoverRetired();
-    if (!blocked.size) harness.resume();
+    if (!blocked.size) resumeStartupWork();
     // Durable owns the persisted deadlines and normal timers. A relative OS timer can lag a wall-clock jump;
     // periodically ask Durable whether work is due. Never re-enable its deliberately paused recovery scheduler.
     const clockCheck = setInterval(() => {
