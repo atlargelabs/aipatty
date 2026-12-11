@@ -13,6 +13,8 @@ to the server's no-flag defaults. Use a dedicated directory, not the home direct
 
 - An existing standard macOS service account, called `aipatty` here, with its own writable home and none of
   Steve's credentials. Node 26 or newer, Git and `gh` must already be accessible to that account.
+  The Node build must include `Temporal`, which scheduled prompts use: `node -p 'typeof Temporal'` prints `object`.
+  Homebrew's Node 26.0.0 does not include it; the nodejs.org 26.13 build does.
 - **Optional machine provisioning:** if a new account or system-wide tools are needed, arrange that separately
   with the machine owner; it may require a macOS administrator. It is not part of the manual app install below,
   which needs neither `sudo` nor a macOS administrator account. No administrator provisions the install root.
@@ -269,6 +271,30 @@ pass `--port <n>` to the CLI and use that same port at both ends of the forward.
 acknowledges the request. Wait for the server process to exit before repointing `current` or starting another
 server. For older releases without the command, or if the API is unreachable, use Ctrl-C in the server terminal
 or send the server `SIGTERM`. These all use the same cleanup; see [CLI shutdown semantics](../README.md#cli).
+
+## Scheduled prompts
+
+There is no setup and no separate process: schedules live in `aipatty.sqlite` and are backed up with it. They need
+a Node build with `Temporal` (see [Prerequisites](#prerequisites-and-separate-provisioning)); the health check refuses to commit an upgrade
+on one without it.
+
+The scheduler looks at the clock when a timer fires and about every 30 seconds, so a prompt due while the machine
+slept runs shortly after it wakes. A one-time prompt that is overdue waits for the server and for its branch's
+model, then runs. A series skips what it missed.
+
+If a schedule is marked **Failed**, it will not run again. Look up the task ID it shows in server stderr
+(`$ROOT/upgrade/server.log` for a supervisor-started server), then ask for the schedule again in chat.
+
+An upgrade candidate does not run or change schedules until the upgrade commits. A manual downgrade to a release
+without scheduling that keeps the current database cannot manage pending schedules, and may count them as busy
+and refuse `/upgrade`. Return to a scheduling-capable release by hand; overdue one-time prompts then run and
+series roll forward.
+
+To regenerate the synthetic Chrome captures from the project checkout (no live data or provider login):
+
+```sh
+SCHEDULE_SCREENSHOTS="$PWD/docs/screenshots" node --test --test-name-pattern='chat schedules at once|schedule sidebar routes' test/page.test.ts
+```
 
 ## Gym pilot
 

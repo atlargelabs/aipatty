@@ -16,6 +16,7 @@ import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
 import { runInspector } from "../src/pi-run-inspect.ts";
 import { messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
+import { createScheduleTask, scheduling } from "../src/schedules.ts";
 import { brandStylePath } from "../src/web/brand.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { accountsSqlAvailable, fixtureProposalId } from "./fixtures/accounts-sql.ts";
@@ -157,6 +158,7 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       await writeFile(path, Buffer.from(data, "base64"));
     },
     timezone: (timezoneId: string) => send("Emulation.setTimezoneOverride", { timezoneId }),
+    locale: (locale: string) => send("Emulation.setLocaleOverride", { locale }),
     emulateTouch: () => send("Emulation.setTouchEmulationEnabled", { enabled: true }),
     async touch(x: number, y: number) {
       await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
@@ -2444,6 +2446,318 @@ test("the attachment picker keeps drafts and retries on their own branch; user c
   assert.deepEqual(browser.errors, []);
 });
 
+test("chat schedules at once and branch overflow manages schedules while busy on desktop and phone", { skip: !chrome, timeout: 60_000 }, async t => {
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const content = "Review the autumn garden plan.\nList three next steps for the <sample> beds.";
+  const once = "Check the seed inventory before ordering more.";
+  const recurringAsk = "Every weekday at 9 a.m. New York time, review the autumn garden plan and list three next steps for the sample beds.";
+  const oneShotAsk = "On November 5, 2030 at 4 p.m. New York time, check the seed inventory before ordering more.";
+  const busyAsk = "Summarize our garden notes so far.";
+  const zone = "America/New_York";
+  const call = (name: string, args: JsonObject) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+  const respond: FauxResponseFactory = async ({ messages }) => {
+    const last = messages.at(-1)!;
+    const text = messageText(last);
+    if (last.role === "user") {
+      if (text === recurringAsk) return call("schedule_prompt", { content, time: { kind: "recurring", pattern: "weekdays", time: "09:00", zone } });
+      if (text === oneShotAsk) return call("schedule_prompt", { content: once, time: { kind: "local", local: "2030-11-05T16:00", zone } });
+      if (text === busyAsk) { entered.resolve(); await finish.promise; }
+      return fauxAssistantMessage("Here are your next steps for the sample garden.");
+    }
+    if (last.role === "toolResult") {
+      assert.equal(last.isError, false, text);
+      const receipt = JSON.parse(text);
+      if (last.toolName === "schedule_prompt") return fauxAssistantMessage(`Scheduled #${receipt.id}. Next run: ${receipt.nextRun}.`);
+    }
+    return fauxAssistantMessage("Fixture complete.");
+  };
+  faux.setResponses(Array.from({ length: 20 }, () => respond));
+  let now = Date.parse("2030-11-01T18:00:00Z");
+  const host = await openHost(fauxConfig(await fixture(t)), { models, now: () => now, scheduleClockCheckMs: 25 });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { finish.resolve(); await api.close(); await host.close(); });
+  const garden = await host.newBranch("Garden planning");
+  const reference = await host.newBranch("Reference notes");
+  const branch = (await host.conversation(String(garden.id)))!;
+  const browser = await openBrowser(t);
+  await browser.viewport(1120, 920);
+  await browser.locale("en_US");
+  await browser.timezone(zone);
+  const url = `http://127.0.0.1:${api.port}/#${garden.id}`;
+  await browser.navigate(url);
+  await waitFor(browser, garden.title, state => state.current === garden.title);
+  const input = `document.querySelector('#input')`;
+  const draft = (value: string) => browser.evaluate(`${input}.value = ${JSON.stringify(value)}; ${input}.dispatchEvent(new Event('input'))`);
+  const send = async (text: string) => { await draft(text); await activate(browser, "#send"); };
+  const composer = () => browser.evaluate<string[]>(`[...document.querySelectorAll('#composer button')].map(button => button.id).sort()`);
+  const focus = () => browser.evaluate<string>(`document.activeElement.id`);
+  const screenshot = async (name: string) => {
+    if (process.env.SCHEDULE_SCREENSHOTS) {
+      await browser.evaluate("document.fonts.ready.then(() => document.activeElement.blur())");
+      await browser.screenshot(join(process.env.SCHEDULE_SCREENSHOTS, name));
+    }
+  };
+  assert.deepEqual(await composer(), ["abort", "attach", "expand", "send"]);
+  await send(recurringAsk);
+  const [{ id: seriesId, dueAt }] = await until(() => host.listSchedules(branch).then(result => result.jobs), jobs => jobs.length === 1);
+  await waitFor(browser, "the armed series", state => state.messages.some(text =>
+    text.includes(`Scheduled #${seriesId}. Next run: 2030-11-04 09:00 UTC-05:00 (America/New_York).`)));
+  assert.equal(dueAt, Date.parse("2030-11-04T14:00:00Z"));
+  await branch.waitForIdle(ctx);
+  await screenshot("scheduled-prompt-chat.png");
+  await send(oneShotAsk);
+  const [, oneShot] = await until(() => host.listSchedules(branch).then(result => result.jobs), jobs => jobs.length === 2);
+  await waitFor(browser, "the armed one-shot", state => state.messages.some(text => text.includes(`Scheduled #${oneShot.id}.`)));
+  assert.equal(oneShot.dueAt, Date.parse("2030-11-05T21:00:00Z"));
+
+  // Keyboard-only disclosure and dialog, including focus return and branch-scoped reads.
+  await browser.evaluate("document.querySelector('#branch-more').focus()");
+  await browser.key("Enter");
+  assert.equal(await focus(), "schedules");
+  assert.equal(await browser.evaluate(`document.querySelector('#branch-more').ariaExpanded`), "true");
+  await browser.key("Escape");
+  assert.equal(await focus(), "branch-more");
+  await browser.key("Enter");
+  await browser.key("Enter");
+  assert.equal(await focus(), "schedules-close");
+  const jobs = () => browser.evaluate<string>(`document.querySelector('#schedule-jobs').textContent`);
+  assert.match(await until(jobs, text => text.includes(once)), /Next: Nov 4, 2030, 9:00 AM GMT-5/);
+  assert.equal(await browser.evaluate(`document.querySelector('#schedule-jobs sample')`), null);
+  await browser.key("Escape");
+  assert.equal(await focus(), "branch-more");
+  await activate(browser, `li[data-branch="${reference.id}"] .branch-item`);
+  await waitFor(browser, reference.title, state => state.current === reference.title);
+  await activate(browser, "#branch-more");
+  await activate(browser, "#schedules");
+  await until(() => browser.evaluate(`document.querySelector('#schedules-status').textContent.includes('No scheduled prompts')`));
+  assert.equal(await jobs(), "");
+  await browser.key("Escape");
+  await activate(browser, `li[data-branch="${garden.id}"] .branch-item`);
+  await waitFor(browser, garden.title, state => state.current === garden.title);
+
+  // Simulate a wall-time jump without firing or re-arming Durable's ordinary timer.
+  now = dueAt + 5_000;
+  const card = () => browser.evaluate<{ label: string; body: string; markup: number }>(`(() => {
+    const node = Array.from(document.querySelectorAll('#entries .user')).find(card => card.querySelector('.role').textContent === 'Scheduled prompt');
+    return node && { label: node.querySelector('.role').textContent, body: node.querySelector('.card-body').textContent.trim(), markup: node.querySelectorAll('sample').length };
+  })()`);
+  assert.deepEqual(await until(card), { label: "Scheduled prompt", body: content, markup: 0 });
+  await branch.waitForIdle(ctx);
+  await browser.viewport(390, 660);
+  await browser.emulateTouch();
+  assert.deepEqual(await composer(), ["abort", "attach", "expand", "send"]);
+  await send(busyAsk);
+  await entered.promise;
+  await draft("Unsent garden note");
+  await activate(browser, "#branch-more");
+  await activate(browser, "#schedules");
+  await until(jobs, text => text.includes("Submitted to chat") && text.includes(once));
+  assert.match(await jobs(), /Weekdays \(Mon–Fri\) at 09:00 \(America\/New_York\).*Pending · #\d+.*Next: Nov 5, 2030.*GMT-5.*Last: Nov 4, 2030/s);
+  assert.match(await browser.evaluate<string>(`document.querySelector('#schedules-branch').textContent`), new RegExp(`Branch #${garden.id} · Garden planning`));
+  assert.equal(await browser.evaluate(`document.querySelector('#schedules-dialog').getBoundingClientRect().right <= innerWidth`), true);
+  await screenshot("scheduled-prompt-upcoming.png");
+  const modelCalls = faux.state.callCount;
+  await activate(browser, `[data-key="cancel-${seriesId}"]`);
+  await until(jobs, text => text.includes(`Cancelled · #${seriesId}`));
+  assert.equal(faux.state.callCount, modelCalls);
+  assert.equal((await host.branch(branch)).busy, true);
+  assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === seriesId)?.last?.status, "submitted");
+  await activate(browser, "#schedules-close");
+  assert.equal(await browser.evaluate(`${input}.value`), "Unsent garden note");
+  finish.resolve();
+  await branch.waitForIdle(ctx);
+  await browser.navigate("about:blank");
+  await browser.navigate(url);
+  assert.deepEqual(await until(card), { label: "Scheduled prompt", body: content, markup: 0 });
+  await browser.evaluate(`window.prompt = () => 'autumn garden plan'; document.querySelector('#search').click()`);
+  await until(() => browser.evaluate<string>(`document.querySelector('#notice').textContent`),
+    text => /Scheduled prompt:\s+Review the autumn garden plan\./.test(text));
+
+  // Project a failed series into the dialog; the schedule integration tests cover actual dispatch faults.
+  const series = (await host.listSchedules(branch)).jobs.find(job => job.id === seriesId)!;
+  t.mock.method(host, "listSchedules", async () => ({ jobs: [{ ...series, status: "failed" }] }));
+  await activate(browser, "#branch-more");
+  await activate(browser, "#schedules");
+  await until(jobs, text => text.includes(`Failed · not posted · #${seriesId}`)
+    && text.includes(`No future runs. Check the server log for task #${seriesId}, then schedule it again in chat if needed.`));
+  assert.deepEqual(browser.errors, []);
+});
+
+test("schedule sidebar routes and manages other branches, with real saves and drafts on desktop and phone", { skip: !chrome, timeout: 60_000 }, async t => {
+  const now = Date.parse("2030-11-01T18:00:00Z");
+  const zone = "America/New_York";
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([fauxAssistantMessage("Your garden and workshop notes are ready."), async () => {
+    entered.resolve();
+    await finish.promise;
+    return fauxAssistantMessage("Checked the autumn notes.");
+  }]);
+  const host = await openHost(fauxConfig(await fixture(t)), { models, now: () => now });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { finish.resolve(); await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  const initial = await host.submit(root, { type: "input", content: "Keep the garden and workshop plans in separate conversations." });
+  await initial.wait(ctx);
+  const garden = await host.fork(root, { title: "Garden planning" });
+  await host.newBranch("Reference notes");
+  const branch = (await host.conversation(String(garden.id)))!;
+  const busy = "Summarize the autumn notes.";
+  await host.submit(branch, { type: "input", content: busy });
+  await entered.promise;
+  const task = scheduling(async () => { throw new Error("Only the fixture task shape is used"); }, () => { throw new Error(); }).task;
+  const oneAt = Date.parse("2030-11-03T05:30:00Z");
+  const onePrompt = "Check seeds.\nCheck pots.";
+  const one = await branch.commit(tx => createScheduleTask(tx, task, branch.id, { key: "seeds", content: onePrompt, dueAt: oneAt, zone }), ctx);
+  const series = await branch.commit(tx => createScheduleTask(tx, task, branch.id, {
+    key: "beds", content: "Review the autumn garden plan.\nList three next steps for the sample beds.",
+    dueAt: Date.parse("2030-11-04T14:00:00Z"), zone, recurrence: { pattern: "weekdays", time: "09:00", zone, startDate: "2030-11-04" },
+  }), ctx);
+  await root.commit(tx => createScheduleTask(tx, task, root.id, {
+    key: "workshop", content: "Review the sample workshop plan.", dueAt: Date.parse("2030-11-05T16:00:00Z"), zone,
+  }), ctx);
+
+  const browser = await openBrowser(t);
+  await browser.viewport(1120, 920);
+  await browser.locale("en_US");
+  await browser.timezone(zone);
+  const atOrigin = `http://127.0.0.1:${api.port}`;
+  const stopSeeding = await browser.onNewDocument(`if (location.origin === ${JSON.stringify(atOrigin)}) {
+    sessionStorage.setItem('aipatty.attachment-draft.${garden.id}', JSON.stringify({ files: [], text: 'Saved garden draft', keepText: true }));
+  }`);
+  await browser.navigate(`${atOrigin}/#${root.id}`);
+  await stopSeeding();
+  await waitFor(browser, "the root branch", state => state.hash === `#${root.id}` && state.messages.includes("Your garden and workshop notes are ready."));
+  const select = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`;
+  const value = (selector: string) => browser.evaluate<string>(`${select(selector)}.value`);
+  const change = (selector: string, text: string, event = "change") => browser.evaluate(
+    `${select(selector)}.value = ${JSON.stringify(text)}; ${select(selector)}.dispatchEvent(new Event(${JSON.stringify(event)}))`);
+  const text = (selector: string) => browser.evaluate<string>(`${select(selector)}?.textContent`);
+  const screenshot = async (name: string) => {
+    if (process.env.SCHEDULE_SCREENSHOTS) {
+      await browser.evaluate("document.fonts.ready");
+      await browser.screenshot(join(process.env.SCHEDULE_SCREENSHOTS, name));
+    }
+  };
+  const svg = "document.querySelector('.branch-edges path').getAttribute('d')";
+  const edge = await until(() => browser.evaluate<string | undefined>(svg.replace(".getAttribute", "?.getAttribute")));
+  const side = "#schedule-branches";
+  const manage = `${side} li:first-child button`;
+  const gardenLink = `${side} a[href='#${garden.id}']`;
+  const rootLink = `${side} a[href='#${root.id}']`;
+  assert.equal(await browser.evaluate(`${select("#branches-tab")}.ariaSelected`), "true");
+  assert.equal(await text("#schedules-tab"), "Schedules");
+  await change("#input", "Unsent workshop note", "input");
+  await browser.evaluate(`${select("#branches-tab")}.focus()`);
+  await browser.key("ArrowLeft");
+  await until(() => text(side), result => result.includes("2 pending · Next"));
+  await browser.key("ArrowLeft");
+  assert.equal(await browser.evaluate(svg), edge, "showing the tree again preserves its SVG geometry");
+  await browser.key("ArrowLeft");
+  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('${side} a')].map(a => a.getAttribute('href'))`), [`#${garden.id}`, `#${root.id}`]);
+  await screenshot("scheduled-prompt-sidebar.png");
+  const calls = faux.state.callCount;
+  await activate(browser, manage);
+  await until(() => text("#schedule-jobs"), result => result.includes("Check pots."));
+  assert.equal(await browser.evaluate("location.hash"), `#${root.id}`);
+  assert.equal(await value("#input"), "Unsent workshop note");
+  assert.match(await text("#schedules-branch"), new RegExp(`Branch #${garden.id} · Garden planning`));
+  const editOnce = `[data-key="edit-${one}"]`;
+  await activate(browser, editOnce);
+  assert.equal(await browser.evaluate("document.activeElement.id"), "schedule-edit-prompt");
+  assert.equal(await value("#schedule-edit-local"), "2030-11-03T01:30");
+  assert.equal(await value("#schedule-edit-zone"), zone);
+  assert.equal(await value("#schedule-edit-prompt"), onePrompt);
+  const { edit } = (await host.listSchedules(branch)).jobs.find(job => job.id === one)!;
+  await host.editSchedule(branch, one, { revision: edit!.revision, content: "Updated from another tab." });
+  await change("#schedule-edit-prompt", "My unsaved edit.");
+  await activate(browser, "#schedule-edit-save");
+  await until(() => text("#schedule-edit-status"), result => result.includes("Your changes are still here"));
+  assert.equal(await value("#schedule-edit-prompt"), "My unsaved edit.");
+  await browser.evaluate("window.confirm = () => false");
+  await browser.key("Escape");
+  assert.equal(await browser.evaluate(`${select("#schedule-editor")}.open`), true);
+  await browser.evaluate("window.confirm = () => true");
+  await browser.key("Escape");
+  assert.equal(await browser.evaluate(`${select("#schedule-editor")}.open`), false);
+  await until(() => text("#schedule-jobs"), result => result.includes("Updated from another tab."));
+  await activate(browser, editOnce);
+  assert.equal(await value("#schedule-edit-prompt"), "Updated from another tab.");
+  const savedPrompt = "Check the seed inventory before ordering more.\nCount the spare trays too.";
+  await change("#schedule-edit-prompt", savedPrompt);
+  await activate(browser, "#schedule-edit-save");
+  await until(() => text("#schedules-status"), result => result.includes(`Schedule #${one} saved`));
+  const saved = (await host.listSchedules(branch)).jobs.find(job => job.id === one);
+  assert.deepEqual([saved?.content, saved?.dueAt], [savedPrompt, oneAt], "a prompt-only edit keeps the instant, here in a repeated hour");
+  await until(() => text("#schedule-jobs"), result => result.includes("Count the spare trays too."));
+
+  await activate(browser, `[data-key="edit-${series}"]`);
+  assert.match(await text("#schedule-editor-branch"), /Garden planning/);
+  assert.equal(await value("#schedule-edit-pattern"), "weekdays");
+  await change("#schedule-edit-pattern", "once");
+  assert.equal(await browser.evaluate(`${select("#schedule-edit-start")}.willValidate`), false, "a hidden date must not block a one-time save");
+  await change("#schedule-edit-pattern", "weekly");
+  assert.equal(await browser.evaluate(`${select("#schedule-edit-start")}.willValidate`), true);
+  await change("#schedule-edit-weekday", "Monday");
+  await change("#schedule-edit-clock", "10:00");
+  await screenshot("scheduled-prompt-editor.png");
+  await activate(browser, "#schedule-edit-save");
+  await until(() => text("#schedules-status"), result => result.includes(`Schedule #${series} saved`));
+  const revised = (await host.listSchedules(branch)).jobs.find(job => job.id === series)!;
+  assert.equal(revised.dueAt, Date.parse("2030-11-04T15:00:00Z"));
+  const focusedEdit = () => browser.evaluate<string>("document.activeElement.dataset.key");
+  assert.equal(await focusedEdit(), `edit-${series}`);
+  await host.editSchedule(branch, series, { revision: revised.edit!.revision, content: "Check the plan after the weekend." });
+  await until(() => text("#schedule-jobs"), result => result.includes("Check the plan after the weekend."), 15_000);
+  assert.equal(await focusedEdit(), `edit-${series}`, "polling keeps focus on the Manage dialog's edit action");
+  assert.equal(faux.state.callCount, calls);
+  assert.equal((await host.branch(branch)).busy, true);
+  await activate(browser, "#schedules-close");
+  assert.equal(await browser.evaluate(`document.activeElement === ${select(manage)}`), true);
+  await activate(browser, gardenLink);
+  await waitFor(browser, garden.title, state => state.hash === `#${garden.id}` && state.current === garden.title && state.messages.includes(busy));
+  assert.equal(await value("#input"), "Saved garden draft");
+  await change("#input", "Unsent garden note", "input");
+
+  await browser.viewport(390, 660);
+  await browser.emulateTouch();
+  await touchButton(browser, "#menu");
+  assert.equal(await browser.evaluate(`${select("#schedules-tab")}.ariaSelected`), "true");
+  await touchButton(browser, rootLink);
+  await waitFor(browser, "Main", state => state.hash === `#${root.id}` && state.current === "Main");
+  assert.equal(await browser.evaluate(`${select("#menu")}.ariaExpanded`), "false");
+  assert.equal(await value("#input"), "Unsent workshop note");
+  await touchButton(browser, "#menu");
+  await activate(browser, manage);
+  await until(() => text("#schedule-jobs"), result => result.includes("Check the seed inventory"));
+  await activate(browser, editOnce);
+  assert.equal(await browser.evaluate(`${select("#schedule-editor")}.getBoundingClientRect().right <= innerWidth`), true);
+  await change("#schedule-edit-pattern", "daily");
+  await change("#schedule-edit-start", "2030-11-03");
+  await change("#schedule-edit-clock", "08:00");
+  await activate(browser, "#schedule-edit-save");
+  await until(() => text("#schedules-status"), result => result.includes(`Schedule #${one} saved`));
+  assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === one)?.recurrence?.pattern, "daily");
+  await activate(browser, `[data-key="cancel-${series}"]`);
+  await until(() => text("#schedule-jobs"), result => result.includes(`Cancelled · #${series}`));
+  await activate(browser, "#schedules-close");
+  assert.equal(await browser.evaluate(`${select("#menu")}.ariaExpanded`), "true");
+  await until(() => text(side), result => !result.includes("2 pending"));
+  await activate(browser, gardenLink);
+  await waitFor(browser, garden.title, state => state.hash === `#${garden.id}` && state.current === garden.title);
+  assert.equal(await browser.evaluate(`${select("#menu")}.ariaExpanded`), "false");
+  assert.equal(await value("#input"), "Unsent garden note");
+  assert.equal(faux.state.callCount, calls);
+  assert.deepEqual(browser.errors, []);
+});
+
 test("Send by the name localhost admits once, preserves a new draft, and shows a failed run", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(realConfig(await fixture(t)));
   await host.setModel({ provider: "openai", modelId: "gpt-6.1-sol" }); // available model, no login in this fixture
@@ -2646,12 +2960,15 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
     apiBlocked: true, noCorsReadBlocked: true, wsBlocked: true, external: "Fixture data",
   });
   const brand = `(() => {
-    if (document.readyState !== 'complete' || document.fonts.status === 'loading') return null;
+    if (document.readyState !== 'complete') return null;
     const body = getComputedStyle(document.body);
     const header = getComputedStyle(document.querySelector('.masthead'));
     const link = getComputedStyle(document.querySelector('.product-name'));
+    const fonts = [...document.fonts].map(face => [face.weight, face.status]);
+    // A nested frame can be complete before its first layout asks for the fonts. Wait for their actual states.
+    if (fonts.some(([, status]) => status === 'unloaded' || status === 'loading')) return null;
     return [self.origin, body.backgroundColor, header.backgroundColor, link.color, body.fontFamily, body.fontWeight,
-      link.fontWeight, [...document.fonts].map(face => [face.weight, face.status])];
+      link.fontWeight, fonts];
   })()`;
   const expectedBrand = ["null", "rgb(242, 246, 241)", "rgb(22, 37, 29)", "rgb(184, 237, 138)",
     '"Source Code Pro", ui-monospace, Consolas, monospace', "400", "600", [["400", "loaded"], ["600", "loaded"]]];

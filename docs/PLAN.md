@@ -219,6 +219,15 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   the same Durable transaction as admission. Files promote to the globally unique entry ID on placement;
   download and the agent's local path lookup check the message's branch ancestry.
   See [retention and limits](INSTALL.md#chat-attachments).
+- **Scheduled prompts:** the `schedule_prompt` tool saves and arms a schedule in the turn that asks for it; there
+  is no confirmation step, and a scheduled turn may schedule more. The sidebar shows pending schedules across
+  branches, and the branch dialog lists, edits and cancels them without a model turn. A schedule is one background
+  Durable task that sleeps until its next run, plus a record of what it is now: prompt, time, zone and pattern. An
+  edit changes the record; only moving a run earlier than the task's wake creates a replacement task, under the
+  same schedule ID. A task that is cancelled or replaced never admits, even if its abort was lost, because it
+  checks the record when it wakes. An occurrence is admitted as a normal follow-up in the same commit that
+  advances the schedule, keyed by schedule and slot, so a restart neither loses nor repeats it. No browser
+  creation, backfill, fork inheritance, OS scheduling, attachments or external notifications.
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
   must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match,
@@ -246,7 +255,8 @@ release runs as it starts. The code is `src/upgrade-supervisor.ts` and `src/upgr
 4. **Health check.** Every server checks itself as it starts, locally and without a model call: the saved model is
    in the catalog, every branch can be read, and the release's pinned Pi CLI and extensions are installed. `/health`
    lists what it found. A new release under upgrade must find nothing wrong; then it posts the result in the
-   requesting branch and removes `pending.json`, which commits the upgrade. Otherwise it exits.
+   requesting branch and removes `pending.json`, which commits the upgrade. Scheduled prompts wait until that
+   commit. Otherwise the candidate exits.
 5. **Fallback.** If the new release exits or does not commit within a minute, the supervisor stops it, restores the
    database backup, points `current` back, and starts the old release, which posts the failure and its reason in
    the requesting branch. `pending.json` exists exactly while the database may hold changes of an unchecked

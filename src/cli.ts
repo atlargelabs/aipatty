@@ -4,7 +4,8 @@ import { on } from "node:events";
 import WebSocket, { type RawData } from "ws";
 import { LOOPBACK, readFaux, readPort } from "./config.ts";
 import type { BranchInfo, SearchMatch } from "./branches.ts";
-import { failureText, messageText, operatorNotice, shutdownHeader, upgradeCommand, type ConversationPage, type StreamFrame } from "./protocol.ts";
+import { failureText, messageText, operatorNotice, scheduledPromptLabel, shutdownHeader, upgradeCommand,
+  type ConversationPage, type StreamFrame } from "./protocol.ts";
 import { branchLine } from "./tools.ts";
 
 /** The conversation path of a branch ID, or the root's. */
@@ -96,7 +97,7 @@ async function log(base: URL, root: string, limit?: number): Promise<void> {
     if (notice) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${notice.label}: ${notice.text}`);
     for (const message of entry.model ?? []) {
       const text = messageText(message);
-      if (text) console.log(limit === undefined ? `${message.role}: ${text}` : `[${entry.id}] ${message.role}: ${text}`);
+      if (text) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${scheduledPromptLabel(entry, message.role) ?? message.role}: ${text}`);
     }
   }
 }
@@ -176,7 +177,7 @@ async function main(): Promise<void> {
     const query = new URLSearchParams({ q: rest[2], ...(limit ? { limit: String(limit) } : {}) });
     const { matches } = await request<{ matches: SearchMatch[] }>(base, `${conversationPath(rest[1])}/search?${query}`);
     if (!matches.length) console.log("No matches");
-    for (const match of matches) console.log(`[${match.entryId}] ${match.role}: ${match.excerpt}`);
+    for (const match of matches) console.log(`[${match.entryId}] ${match.label ?? match.role}: ${match.excerpt}`);
   } else {
     throw new Error(usage);
   }

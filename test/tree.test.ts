@@ -13,6 +13,7 @@ import { pageModules } from "../src/page.ts";
 import { pagesPath, pagesPreviewScript } from "../src/pages/shared.ts";
 import { messageText, type ConversationPage } from "../src/protocol.ts";
 import { selfCheck } from "../src/upgrade.ts";
+import { scheduledEntryKind } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { checkout, fauxConfig, fixture, realConfig, until } from "./helpers.ts";
 
@@ -580,6 +581,27 @@ test("CLI lists, reads, searches, forks and renames branches, and sends to one",
   assert.doesNotMatch((await cli("log")).stdout, /only here/);
   await assert.rejects(cli("--branch", "x", "log"), /Expected a branch ID: x/);
   await assert.rejects(cli("branches", "frob"), /Usage: aipatty/);
+
+  // Exercise the same transcript entry kind the scheduler posts, without waiting on a timer here.
+  const branch = (await host.conversation(id))!;
+  const content = "Check the sample trays";
+  const posted = await (await branch.submit({ type: "input", content,
+    entry: { kind: scheduledEntryKind, data: { scheduleId: 1, dueAt: Date.now() } } }, ctx)).wait(ctx);
+  assert.equal(posted.status, "done");
+  const label = `Scheduled prompt: ${content}`;
+  const line = `[${posted.entry}] ${label}`;
+  assert.ok((await cli("--branch", id, "log")).stdout.split("\n").includes(label));
+  assert.ok((await cli("branches", "read", id)).stdout.split("\n").includes(line));
+  assert.ok((await cli("branches", "search", id, "sample trays")).stdout.split("\n").includes(line));
+  const root = (await host.conversation("root"))!;
+  const readBranch = async (query?: string) => {
+    await say(host, "root", `call read_branch ${JSON.stringify({ branch: forked.id, query })}`);
+    const result = (await root.entries({}, 10, undefined, ctx)).items.flatMap(entry => entry.model ?? [])
+      .find(message => message.role === "toolResult" && message.toolName === "read_branch")!;
+    return messageText(result).split("\n");
+  };
+  assert.ok((await readBranch()).includes(line));
+  assert.ok((await readBranch("sample trays")).includes(line));
 });
 
 test("interrupted work on a branch with an unavailable model blocks only until that branch switches", { timeout: 20_000 }, async t => {

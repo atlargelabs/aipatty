@@ -33,7 +33,7 @@ export const pageAssets: ReadonlyMap<string, PageAsset> = new Map<string, PageAs
 
 /** Browser modules by URL: our own with types removed, plus pinned standalone ESM bundles. */
 export const pageModules: Readonly<Record<string, string>> = {
-  ...Object.fromEntries(["attachments", "branch-tree", "cards", "icons", "math", "pi-run", "shared", "steps"].map(name => [
+  ...Object.fromEntries(["attachments", "branch-tree", "cards", "icons", "math", "pi-run", "schedules", "shared", "steps"].map(name => [
     `/web/${name}.ts`, stripTypeScriptTypes(readFileSync(new URL(`./web/${name}.ts`, import.meta.url), "utf8")),
   ])),
   [markdownScriptPath]: readFileSync(new URL(import.meta.resolve("markdown-it/browser")), "utf8"),
@@ -61,9 +61,16 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
   <span id="cost" title="This branch / all branches"></span>
 </header>
 <div id="layout">
-  <nav id="branches" aria-label="Branches">
-    <h2 class="nav-heading">Branches</h2>
-    <div class="branch-forest"><ul id="branch-list"></ul></div>
+  <nav id="branches" aria-label="Branches and schedules">
+    <div id="sidebar-tabs" role="tablist" aria-label="Sidebar">
+      <button id="branches-tab" type="button" role="tab" aria-selected="true" aria-controls="branch-forest">Branches</button>
+      <button id="schedules-tab" type="button" role="tab" aria-selected="false" aria-controls="schedule-overview" tabindex="-1">Schedules</button>
+    </div>
+    <div id="branch-forest" class="branch-forest" role="tabpanel" aria-labelledby="branches-tab"><ul id="branch-list"></ul></div>
+    <div id="schedule-overview" role="tabpanel" aria-labelledby="schedules-tab" hidden>
+      <p id="schedule-overview-status" role="status"></p>
+      <ul id="schedule-branches" aria-label="Branches with scheduled prompts"></ul>
+    </div>
   </nav>
   <main>
     <div id="controls">
@@ -76,6 +83,12 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
         <button id="rename" type="button">Rename</button>
         <button id="archive" type="button" hidden>Archive</button>
         <button id="search" type="button">Search</button>
+        <div id="branch-overflow">
+          <button id="branch-more" type="button" aria-label="More branch actions" aria-expanded="false" aria-controls="branch-more-actions" disabled>⋯</button>
+          <div id="branch-more-actions" hidden>
+            <button id="schedules" type="button" aria-haspopup="dialog" aria-controls="schedules-dialog">Schedules</button>
+          </div>
+        </div>
       </div>
     </div>
     <div id="notice" role="status" hidden></div>
@@ -100,6 +113,50 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
         <button id="expand" type="button" aria-expanded="false" aria-controls="input"></button>
       </div>
     </form>
+    <dialog id="schedules-dialog" class="schedule-dialog" aria-labelledby="schedules-heading" aria-describedby="schedules-branch">
+      <div class="schedule-row-heading"><h2 id="schedules-heading">Schedules</h2><button id="schedules-close" type="button" autofocus>Close</button></div>
+      <p class="schedule-branch" id="schedules-branch"></p>
+      <p class="schedule-help">Pending prompts and recent outcomes. Cancelling stops future occurrences but does not withdraw any already queued or submitted.</p>
+      <p id="schedules-status" role="status"></p>
+      <ul id="schedule-jobs" aria-label="Scheduled prompts"></ul>
+    </dialog>
+    <dialog id="schedule-editor" class="schedule-dialog" aria-labelledby="schedule-editor-heading" aria-describedby="schedule-editor-branch schedule-editor-next">
+      <h2 id="schedule-editor-heading">Edit schedule</h2>
+      <p id="schedule-editor-branch" class="schedule-branch"></p>
+      <p id="schedule-editor-next" class="schedule-state"></p>
+      <form id="schedule-edit-form">
+        <fieldset id="schedule-edit-fields" aria-labelledby="schedule-editor-heading">
+          <label>Scheduled prompt <textarea id="schedule-edit-prompt" rows="4" required></textarea></label>
+          <label>Repeat
+            <select id="schedule-edit-pattern">
+              <option value="once">One time</option><option value="daily">Daily</option>
+              <option value="weekdays">Weekdays (Mon–Fri)</option><option value="weekly">Weekly</option>
+            </select>
+          </label>
+          <label id="schedule-edit-local-field">Date and time <input id="schedule-edit-local" type="datetime-local" required></label>
+          <div id="schedule-edit-recurrence" hidden>
+            <label id="schedule-edit-weekday-field">Day of week
+              <select id="schedule-edit-weekday" required>
+                <option value="">Choose a day</option>
+              </select>
+            </label>
+            <label>Time <input id="schedule-edit-clock" type="time" required></label>
+            <label>Start date (optional) <input id="schedule-edit-start" type="date"></label>
+            <p class="schedule-help">A run that is missed or more than a minute late is skipped, not made up.</p>
+          </div>
+          <label>Time zone
+            <input id="schedule-edit-zone" type="text" aria-describedby="schedule-edit-zone-help" required spellcheck="false">
+            <small id="schedule-edit-zone-help">Use a name like America/New_York, or UTC.</small>
+          </label>
+          <p class="schedule-help">Changing only the prompt keeps the next run as shown, even if overdue. Prompts already queued or posted don’t change.</p>
+        </fieldset>
+        <p id="schedule-edit-status" role="status"></p>
+        <div class="schedule-edit-actions">
+          <button id="schedule-edit-discard" type="button">Discard</button>
+          <button id="schedule-edit-save" class="primary" type="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
   </main>
   <aside id="pi-run" aria-labelledby="pi-run-heading" hidden>
     <div class="run-controls masthead">
@@ -134,6 +191,7 @@ import { derive, scopeAppStep } from "/web/cards.ts";
 import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
 import { createRunInspector } from "/web/pi-run.ts";
+import { scheduleControls } from "/web/schedules.ts";
 import { entryAttachments, isOwnMessage } from "/web/shared.ts";
 import { builtInSteps, runIdOf } from "/web/steps.ts";
 ${pagesAvailable ? `import { pagePreviews } from "${pagesPreviewScript}";` : ""}
@@ -161,9 +219,9 @@ async function api(path, options = {}) {
     init.headers = { "Content-Type": "application/json" };
   }
   const response = await fetch(path, init);
-  const value = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(value.error || "HTTP " + response.status), { status: response.status });
-  return value;
+  if (response.ok) return response.json();
+  const value = await response.json().catch(() => undefined);
+  throw Object.assign(new Error(value?.error || "HTTP " + response.status), { status: response.status });
 }
 
 function notice(text, copyDraft = false) {
@@ -694,6 +752,7 @@ async function selectBranch(id) {
   setAppSteps([]);
   app.branch = id;
   composer.select(id);
+  scheduler.select();
   streamBusy = undefined;
   loadedMessageId = 0;
   app.entries = [];
@@ -771,6 +830,10 @@ const composer = attachmentComposer({
   input: $("input"), picker: $("file-picker"), attach: $("attach"), send: $("send"),
   chips: $("draft-files"), status: $("draft-status"), reflow: keepChatPlace, post: sendMessage,
 });
+const scheduler = scheduleControls({ api, current, followBranch: () => {
+  showBranches(false);
+  if (menu.getClientRects().length) menu.focus();
+} });
 $("composer").addEventListener("submit", guard(async event => {
   event.preventDefault();
   await composer.submit();
@@ -804,7 +867,7 @@ $("archive").addEventListener("click", guard(async () => {
   const { id, title } = branch;
   const conflict = $("input").value.trim() && composer.hasScopedDraft(rootId)
     ? "\\n\\nThe root branch has its own draft. This branch's unsent text will be shown in a notice to copy, not added to that draft." : "";
-  if (!confirm("Archive “" + title + "” (#" + id + ")? It will be removed from the sidebar, but its history and forks will be kept." + conflict)) return;
+  if (!confirm("Archive “" + title + "” (#" + id + ")? It will be removed from the sidebar and any pending schedules will be cancelled. Its history and forks will be kept." + conflict)) return;
   await api("/api/conversations/" + id + "/archive", { method: "POST" });
   if (app.branch === id) await leaveArchivedBranch();
   else reportArchive(composer.discard(id), true);
@@ -814,7 +877,7 @@ $("search").addEventListener("click", guard(async () => {
   const q = prompt("Search this branch for");
   if (!q) return;
   const { matches } = await api("/api/conversations/" + app.branch + "/search?q=" + encodeURIComponent(q));
-  notice(matches.length ? matches.map(m => "[" + m.entryId + "] " + m.role + ": " + m.excerpt).join("\\n") : "No matches");
+  notice(matches.length ? matches.map(m => "[" + m.entryId + "] " + (m.label ?? m.role) + ": " + m.excerpt).join("\\n") : "No matches");
 }));
 $("model").addEventListener("change", guard(async event => {
   const [provider, ...rest] = event.target.value.split("/");
@@ -852,6 +915,7 @@ const branches = $("branches");
 function showBranches(open) {
   branches.classList.toggle("open", open);
   menu.ariaExpanded = String(open);
+  scheduler.sidebarVisibility();
 }
 const branchTree = createBranchTree($("branch-list"), id => {
   selectBranch(id);
@@ -861,13 +925,13 @@ const branchTree = createBranchTree($("branch-list"), id => {
 menu.addEventListener("click", () => {
   const open = menu.ariaExpanded !== "true";
   showBranches(open);
-  if (open) branchTree.focus();
+  if (open && !scheduler.focusSidebar()) branchTree.focus();
 });
 document.addEventListener("focusin", event => {
-  if (menu.ariaExpanded === "true" && event.target !== menu && !branches.contains(event.target)) showBranches(false);
+  if (menu.ariaExpanded === "true" && event.target !== menu && !branches.contains(event.target) && !scheduler.isOpen()) showBranches(false);
 });
 document.addEventListener("keydown", event => {
-  if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length || runInspector.isOpen()) return;
+  if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length || runInspector.isOpen() || scheduler.isOpen()) return;
   showBranches(false);
   menu.focus();
 });

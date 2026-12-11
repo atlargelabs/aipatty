@@ -3,7 +3,7 @@ import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   AgentDoc, configure, createRegistry, defineExtension, Harness, LiveDoc, ROOT_CONVERSATION_ID, UsageDoc,
   type Conversation, type ConversationId, type EntryId, type InputSubmissionDraft, type ModelRef, type Submission,
-  type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type Tx, type UsageState,
+  type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type SetTimer, type SubmissionId, type TaskId, type Tx, type UsageState,
 } from "@earendil-works/pi-durable";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
@@ -24,8 +24,12 @@ import { openModels } from "./models.ts";
 import { openPages, type Pages } from "./pages/index.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
-import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, usageCost, type AppCommand } from "./protocol.ts";
-import { treeExtension } from "./tools.ts";
+import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, scheduledPromptLabel, usageCost, type AppCommand } from "./protocol.ts";
+import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, listSchedules, scheduleChatList, scheduleRequestPrefix,
+  scheduleSummary, scheduleTaskKind, scheduling, type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
+} from "./schedules.ts";
+import type { Schedule } from "./web/shared.ts";
+import { queued, treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
 import { Uploads, uploadsExtension } from "./uploads.ts";
 
@@ -33,9 +37,14 @@ import { Uploads, uploadsExtension } from "./uploads.ts";
 const connectedApps: readonly ConnectedApp[] = [gymApp, accountsApp];
 
 interface HostOptions {
-  // Test fixtures and scripted Faux model. The server always uses the defaults.
+  // Test fixtures, scripted Faux model and clock.
   apps?: readonly ConnectedApp[];
   models?: Models;
+  now?: () => number;
+  setTimer?: SetTimer;
+  scheduleClockCheckMs?: number;
+  // An upgrade candidate must not post scheduled inputs before the upgrade is committed.
+  deferSchedules?: boolean;
 }
 
 /** Defaults for the root and new independent branches. `model set` and `thinking set` change saved values. */
@@ -79,6 +88,11 @@ export interface AgentHost {
   branch(conversation: Conversation): Promise<BranchInfo>;
   newBranch(title: unknown): Promise<BranchInfo>;
   archive(conversation: Conversation): Promise<void>;
+  listSchedules(conversation: Conversation): ReturnType<typeof listSchedules>;
+  scheduleSummary(): Promise<Awaited<ReturnType<typeof scheduleSummary>>>;
+  editSchedule(conversation: Conversation, id: number, patch: SchedulePatch): Promise<Schedule>;
+  cancelSchedule(conversation: Conversation, id: number): Promise<Schedule>;
+  enableSchedules(): void;
   /**
    * Start a branch from `from`'s history through entry `at`, with `from`'s current model and thinking level. Without
    * `at`, the history through its newest entry, or through the newest one below `before`. No such entry starts an
@@ -161,7 +175,10 @@ async function forkPoint(from: Conversation, at: number | undefined, before: num
   return point;
 }
 
-async function openOwnedHost(config: Config, { apps: modules = connectedApps, models: scriptedModels }: HostOptions): Promise<AgentHost> {
+async function openOwnedHost(config: Config, {
+  apps: modules = connectedApps, models: scriptedModels, now = Date.now, setTimer, scheduleClockCheckMs = 30_000,
+  deferSchedules = false,
+}: HostOptions): Promise<AgentHost> {
   const models = scriptedModels ?? await openModels(config);
   // Before any conversation resumes: stop and clean up runs the previous process left behind.
   const runs = await openPiRuns(config);
@@ -178,6 +195,10 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
   registry.install(uploadsExtension(() => uploads, (id, context) => harness.conversation(id, context)));
   // The tools need the host, which needs the open Harness: they reach it through this binding.
   let host: AgentHost | undefined;
+  let dispatch: ScheduleDispatch;
+  let scheduleTools: ScheduleTools;
+  const schedules = scheduling((...args) => dispatch(...args), () => scheduleTools);
+  registry.install(schedules.extension);
   registry.install(treeExtension(() => {
     if (!host) throw new Error("aipatty is still starting");
     return host;
@@ -238,6 +259,8 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
   const harness = await Harness.open(storage, {
     models,
     registry,
+    now,
+    setTimer,
     env: () => new NodeExecutionEnv({ cwd: config.workDir }),
     settings: { extensions, afterFailedRun: "withdraw" },
     onReport: report => console.error("pi-durable:", report),
@@ -267,10 +290,11 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       });
     };
     // Restore selection and instructions before interrupted work gets a chance to execute.
+    const startupBranches = new Set((await branchRecords()).map(({ id }) => id));
     const changedAttachments = new Set<ConversationId>();
     {
       const missing = new Set<string>();
-      for (const { id } of await branchRecords()) {
+      for (const id of startupBranches) {
         await harness.commit(async tx => {
           const doc = await tx.doc(BranchDoc, id);
           // Version 1 originally stored only a title. The additive field also permits downgrade.
@@ -292,15 +316,20 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
     };
     const modelName = (model: ModelRef | null) => model ? `${model.provider}/${model.modelId}` : "(none)";
 
+    // Only our background scheduler is invisible to idle gates; other background work keeps its existing rules.
+    const inspectWork = async () => {
+      const { tasks, submissions } = await harness.inspect(ctx);
+      return { tasks: tasks.filter(({ record }) => record.kind !== scheduleTaskKind || !record.background), submissions };
+    };
     // Branches whose interrupted work waits for a model the catalog lacks. While any does, scheduling stays paused,
     // so that work is neither run nor failed; switching that branch's model withdraws it.
     const blocked = new Set<ConversationId>();
+    const { tasks: startupTasks, submissions: startupSubmissions } = await inspectWork();
     {
-      const inspection = await harness.inspect(ctx);
       // A suspended Durable request can reuse the already-prepared prompt and tool declarations at its cutoff.
       // End in-flight work whose app configuration changed rather than sending it with stale app tools.
       const interrupted = new Set<ConversationId>();
-      for (const { record } of inspection.tasks) {
+      for (const { record } of startupTasks) {
         if (!changedAttachments.has(record.conversationId)) continue;
         await harness.abortTask(record.id, ctx);
         interrupted.add(record.conversationId);
@@ -311,8 +340,8 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
         }), ctx);
       }
       const busy = new Set<ConversationId>([
-        ...inspection.tasks.map(task => task.record.conversationId),
-        ...inspection.submissions.map(submission => submission.conversationId),
+        ...startupTasks.map(task => task.record.conversationId),
+        ...startupSubmissions.map(submission => submission.conversationId),
       ]);
       for (const id of busy) {
         const conversation = await harness.conversation(id, ctx);
@@ -321,10 +350,12 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
     }
     uploads = new Uploads(config.dataDir, harness);
     await uploads.start();
-    if (!blocked.size) harness.resume();
     // Branches recovered while others were still blocked: their aborted work settles once scheduling resumes.
     const recovered: Conversation[] = [];
     let upgrading = false;
+    let harnessClosing = false;
+    let schedulesReady = !deferSchedules;
+    const scheduleActivation = Promise.withResolvers<void>();
 
     // The host line keeps busy checks/configuration, stale-model recovery and the all-idle upgrade gate atomic
     // with respect to admissions. Do not hold it while waiting for an ordinary branch abort to settle.
@@ -378,6 +409,21 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
         console.error(`Run failed (submission ${result.id}): ${failureText(result.reason, result.detail)}`);
       }, () => {});
     };
+    const findScheduledSubmission = (id: SubmissionId) => harness.submission(id, ctx).then(submission => {
+      if (!submission && !harnessClosing) console.error(`Could not observe scheduled submission ${id}: not found`);
+      return submission;
+    }, (error: unknown) => {
+      // Log the error type, not its message, stack or cause, which can include local data.
+      if (!harnessClosing) console.error(`Could not observe scheduled submission ${id}: ${error instanceof Error ? error.name : typeof error}`);
+    });
+    const startupScheduled = await Promise.all(startupSubmissions
+      .filter(submission => startupBranches.has(submission.conversationId) && submission.requestId?.startsWith(scheduleRequestPrefix))
+      .map(({ id }) => findScheduledSubmission(id)));
+    const resumeStartupWork = () => {
+      // Durable's wait() also enables scheduling. Start these observers only when no unavailable model blocks recovery.
+      for (const submission of startupScheduled.splice(0)) if (submission) logFailure(submission);
+      harness.resume();
+    };
     const conversation = async (id: string) => {
       if (id === "root") return root;
       const number = Number(id);
@@ -410,6 +456,60 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
     const totalCost = async () => usageCost(await harness.usage(ctx));
     const latestMessage = latestMessageReader();
 
+    dispatch = async (id, context, run) => {
+      // Candidate work can wake early, but must not consume a slot before commit. Wait outside both admission
+      // lines and recheck immediately on activation. Closing a failed candidate cancels the wait.
+      if (!schedulesReady) await queued(scheduleActivation.promise, context);
+      const branch = await conversation(String(id));
+      if (!branch) throw new Error(`Scheduled prompt branch ${id} is unavailable`);
+      return onBranch(branch, () => exclusive(async () => {
+        const gate = upgrading || blocked.size || (await status(branch)).modelStatus !== "available" ? "unavailable" : "ready";
+        const admitted = await run(branch, gate);
+        if (admitted !== undefined) {
+          // Observe only a new, committed admission. A monitoring failure must not retry it.
+          void findScheduledSubmission(admitted).then(submission => {
+            if (submission) logFailure(submission);
+          });
+        }
+      }, context));
+    };
+    function assertScheduleWrites() {
+      if (harnessClosing) throw new HttpError(503, "Server is shutting down; try again after restart");
+      if (!schedulesReady || upgrading) throw new HttpError(409, "Try again after the upgrade has finished");
+    }
+    async function scheduleBranch(id: ConversationId) {
+      const target = await conversation(String(id));
+      if (!target) throw new HttpError(404, "Conversation not found");
+      return target;
+    }
+    function scheduleWrite<T>(id: ConversationId, context: Context, write: (branch: Conversation) => Promise<T>) {
+      return exclusive(async () => {
+        assertScheduleWrites();
+        return write(await scheduleBranch(id));
+      }, context);
+    }
+    function cleanRetired(id: TaskId) {
+      // The decision is already durable, and a task that misses this abort ends itself when it next wakes.
+      // Don't join task cleanup while holding any host/branch gate.
+      void harness.abortTask(id, ctx).catch(error => {
+        if (!harnessClosing) console.error(`Could not release retired schedule task ${id}:`, error);
+      });
+    }
+    async function cancelInBranch(target: Conversation, id: number, context = ctx) {
+      const { schedule, retired } = await cancelSchedule(target, id, now(), context);
+      cleanRetired(retired);
+      return schedule;
+    }
+    scheduleTools = {
+      createSchedule: (call, args, context) => scheduleWrite(call.conversationId, context,
+        target => createSchedule(schedules.task, target, call, args, now(), context)),
+      async listBranchSchedules(id, context) {
+        const target = await scheduleBranch(id);
+        const at = now();
+        return scheduleChatList((await listSchedules(target, at, context)).jobs, at);
+      },
+      cancelScheduleInChat: (id, schedule, context) => scheduleWrite(id, context, target => cancelInBranch(target, schedule, context)),
+    };
     host = {
       harness,
       runs,
@@ -427,7 +527,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
           if (upgrading) throw new HttpError(409, "An upgrade is in progress; send again when it has finished");
           const list = connect && args.length === 0;
           if (!list) {
-            const { tasks, submissions } = await harness.inspect(ctx);
+            const { tasks, submissions } = await inspectWork();
             if (tasks.some(t => t.record.conversationId === target.id) || submissions.some(s => s.conversationId === target.id)) {
               throw new HttpError(409, "Wait for this branch to finish, or abort it, before changing its apps.");
             }
@@ -459,6 +559,8 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
         }));
       },
       async close() {
+        harnessClosing = true;
+        clearInterval(clockCheck);
         // First, so interrupted runs are left for the next start to report, not settled as aborts.
         await runs.close();
         await uploads.stop();
@@ -474,7 +576,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       reserveUpgrade() {
         return exclusive(async () => {
           if (upgrading) throw new HttpError(409, "An upgrade is already in progress");
-          const { tasks, submissions } = await harness.inspect(ctx);
+          const { tasks, submissions } = await inspectWork();
           if (tasks.length || submissions.length || aborting.size || runs.hasActive()) {
             throw new HttpError(409, "Wait for every branch to finish, or abort it, before upgrading");
           }
@@ -487,7 +589,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
           if (!models.getModel(next.provider, next.modelId)) {
             throw new HttpError(400, `Unknown model ${next.provider}/${next.modelId}; list available models with 'aipatty models'`);
           }
-          const inspection = await harness.inspect(ctx);
+          const inspection = await inspectWork();
           const tasks = inspection.tasks.filter(t => t.record.conversationId === target.id);
           const pending = inspection.submissions.filter(s => s.conversationId === target.id);
           const recovering = blocked.has(target.id);
@@ -508,7 +610,7 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
           uploads.kick();
           recovered.push(target);
           if (blocked.size) return;
-          harness.resume();
+          resumeStartupWork();
           // An input admitted while the aborted tasks are still settling would never start.
           for (const done of recovered.splice(0)) await done.waitForIdle(ctx);
         }, context));
@@ -547,9 +649,33 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       },
       async archive(target) {
         if (target.id === ROOT_CONVERSATION_ID) throw new HttpError(400, "The root branch cannot be archived");
-        await target.commit(async tx => { (await tx.doc(BranchDoc, target.id)).archived = true; }, ctx);
+        await exclusive(async () => {
+          assertScheduleWrites();
+          const cancelled = await target.commit(async tx => {
+            (await tx.doc(BranchDoc, target.id)).archived = true;
+            return cancelBranchSchedules(tx, target, now());
+          }, ctx);
+          cancelled.forEach(cleanRetired);
+        });
         uploads.kick();
       },
+      enableSchedules() {
+        if (schedulesReady) return;
+        schedulesReady = true;
+        scheduleActivation.resolve();
+      },
+      listSchedules: target => listSchedules(target, now()),
+      scheduleSummary: () => harness.commit(tx => scheduleSummary(tx, now()), ctx),
+      editSchedule: (target, id, patch) => exclusive(async () => {
+        assertScheduleWrites();
+        const { schedule, retired } = await editSchedule(schedules.task, target, id, patch, now());
+        if (retired !== undefined) cleanRetired(retired);
+        return schedule;
+      }),
+      cancelSchedule: (target, id) => exclusive(() => {
+        assertScheduleWrites();
+        return cancelInBranch(target, id);
+      }),
       async fork(from, { title, at, before }, context = ctx) {
         context.abortSignal?.throwIfAborted();
         const name = validTitle(title);
@@ -589,8 +715,9 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
               if (index < 0) continue;
               const start = Math.max(0, index - 80);
               const end = Math.min(text.length, index + needle.length + 80);
+              const label = scheduledPromptLabel(entry, message.role);
               matches.push({
-                entryId: entry.id, role: message.role,
+                entryId: entry.id, role: message.role, ...(label ? { label } : {}),
                 excerpt: `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`,
               });
               break;
@@ -630,6 +757,19 @@ async function openOwnedHost(config: Config, { apps: modules = connectedApps, mo
       },
       conversation,
     };
+    if (!blocked.size) resumeStartupWork();
+    // Durable owns the persisted deadlines and normal timers. A relative OS timer can lag a wall-clock jump or a
+    // sleeping machine; periodically ask Durable whether work is due. Never re-enable its deliberately paused
+    // recovery scheduler.
+    const clockCheck = setInterval(() => {
+      if (!schedulesReady || blocked.size) return;
+      try { if (harness.wake().active) harness.resume(); }
+      catch (error) { if (!harnessClosing) console.error("Could not check scheduled deadlines:", error); }
+    }, scheduleClockCheckMs).unref();
+    void harness.closed.then(() => {
+      harnessClosing = true;
+      clearInterval(clockCheck);
+    });
     return host;
   } catch (error) {
     await harness.close(ctx);

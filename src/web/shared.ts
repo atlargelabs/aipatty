@@ -9,6 +9,47 @@ import type { PiRunArtifact } from "../protocol.ts";
 export const upgradeEntryKind = "aipatty.upgrade";
 export const appEntryKind = "aipatty.app";
 export const attachmentEntryKind = "aipatty.attachments";
+export const scheduledEntryKind = "aipatty.scheduled-prompt";
+export const scheduledPromptBytes = 8 * 1024;
+export const scheduleHorizonMs = 366 * 24 * 60 * 60 * 1000;
+// Persisted weekday numbers match ISO dayOfWeek: Monday = 1, Sunday = 7.
+export const scheduleWeekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
+
+export type Schedule = {
+  id: number;
+  branchId: number;
+  content: string;
+  /** The next run, or the only one: epoch milliseconds on a whole minute. */
+  dueAt: number;
+  /** The IANA zone its local times are in. */
+  zone: string;
+  status: "pending" | "queued" | "submitted" | "not_posted" | "cancelled" | "failed";
+  late: boolean;
+  admittedAt?: number;
+  cancelledAt?: number;
+  submissionId?: number;
+  entryId?: number;
+  unanswered?: boolean;
+  taskId?: number;
+  /** A series' pattern in words. */
+  displayTime?: string;
+  /** Present while editable: `local` is `dueAt` in `zone`, as `YYYY-MM-DDTHH:mm`. */
+  edit?: { revision: string; local: string };
+  recurrence?: { pattern: "daily" | "weekdays" | "weekly"; weekday?: number; time: string; zone: string; startDate?: string };
+  last?: {
+    dueAt: number;
+    status: "queued" | "submitted" | "not_posted" | "skipped_late" | "skipped_unavailable" | "skipped_queued";
+    admittedAt?: number;
+    unanswered?: boolean;
+  };
+};
+
+export type ScheduleSummary = { id: number; title: string; count: number; dueAt: number; late: boolean };
+
+/** Display provenance without replacing the stored message's user role. */
+export function scheduledPromptLabel(entry: Pick<EntryRecord, "kind">, role: string): string | undefined {
+  if (role === "user" && entry.kind === scheduledEntryKind) return "Scheduled prompt";
+}
 
 const MiB = 1024 * 1024;
 export const attachmentLimits = { fileBytes: 16 * MiB, messageBytes: 48 * MiB, messageFiles: 6 } as const;

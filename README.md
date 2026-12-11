@@ -203,7 +203,7 @@ be attached. Unsent uploads expire after 24 hours. See [storage, quotas and back
 
 ## Install
 
-Requires Node 26 or newer.
+Requires Node 26 or newer, in a build that includes `Temporal` (`node -p 'typeof Temporal'` prints `object`).
 
 ```sh
 npm ci --ignore-scripts
@@ -318,6 +318,46 @@ withdraw queued messages. Conversations persist, and interrupted conversation wo
 scheduling is [blocked by an unavailable model](#configure). Partial answers may remain in the transcript.
 Active [`pi` runs](#pi-runs) are stopped and reported as interrupted on restart, not replayed. Wait for the server
 process to exit before starting another one on the same data directory.
+
+## Scheduled prompts
+
+Ask in the branch that should receive the prompt: “In 10 minutes, ask me to review the garden plan”, “Tomorrow at
+4 p.m. New York time, check the seed inventory”, or “Every weekday at 9 a.m., review the plan”. The assistant
+saves and arms the schedule in the same turn, without asking you to confirm, and replies with its ID and next run.
+It asks first only when the prompt, date or time is unclear.
+
+- **Times** are local wall-clock times to the minute. Name an IANA zone such as `America/New_York`, or `UTC`;
+  without one the server's own zone is used. The first run must be in the future and within 366 days.
+- **Series** run daily, Monday to Friday (not holiday-aware), or weekly on one named day.
+- **A scheduled prompt runs as a normal turn**, labelled **Scheduled prompt** in the browser, the CLI and branch
+  reads. It queues behind a busy turn and never steers one. Like any turn it can use the tools, including scheduling
+  more prompts.
+- **Text only:** no attachments, and no `/upgrade`, `/connect` or `/disconnect`.
+
+To check or change a schedule, open **Schedules** in the branch sidebar (the branch drawer on a phone). It lists
+the branches with pending prompts, overdue first. The branch name opens that conversation; **Manage** opens its
+schedules without leaving the current chat, and **⋯ → Schedules** does the same for the current branch. Both work
+while a branch is busy. **Edit** changes the prompt, date and time, zone or repeat pattern under the same ID;
+changing only the prompt keeps the next run as it is, even if overdue. **Cancel** stops future runs. You can also
+ask in chat: “List my schedules” or “Cancel schedule #123”.
+
+The dialog also shows recent outcomes: queued, submitted, skipped, cancelled or failed. These describe the
+prompt reaching the chat, not the reply.
+
+What is not handled, as decisions:
+
+- **A one-time prompt runs once, however late.** If the server was down or the branch's model unavailable, it
+  queues when that ends.
+- **A series never catches up.** A run more than a minute late, one the server cannot take, or one whose previous
+  run is still queued is skipped.
+- **Clock changes:** a local time skipped by a spring clock change runs an hour later that day. A time that
+  occurs twice in autumn runs once, on its first pass.
+- **Edits and cancellation affect future runs only.** A prompt already queued or in the transcript follows the
+  normal **Abort** rules.
+- **Archiving a branch cancels its pending schedules,** and a fork does not inherit them.
+- **A failed schedule has no further runs.** The dialog names the task to look up in the server log; ask for the
+  schedule again in chat.
+- No OS wake, and no notifications outside the conversation.
 
 ## Connected apps: Gym
 
@@ -435,8 +475,8 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   carries `branch` and `totalCost`
 - `POST /api/conversations/:id/fork` with `{ title, at? }`: a new branch from `:id`'s history through entry `at`
   (default its newest); inherits its current apps and returns the branch
-- `POST /api/conversations/:id/archive` (no body): hide a branch from listings; returns `200 { "ok": true }`
-  even if already archived, or `400` for the root. By-ID access is unchanged.
+- `POST /api/conversations/:id/archive` (no body): hide a branch from listings and cancel its pending schedules;
+  returns `200 { "ok": true }` even if already archived, or `400` for the root. By-ID access and already admitted work are unchanged.
 - `PUT /api/conversations/:id/title` with `{ title }` (1 to 100 characters)
 - `PUT /api/conversations/:id/model` with `{ modelId, provider? }`; 409 while the branch has active work
 - `PUT /api/conversations/:id/thinking` with `{ level }`
@@ -448,6 +488,17 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   acknowledges admission, not placement. Reuse the request ID only to retry the same send. The content `/upgrade` starts an [upgrade](#upgrade) instead: `202 { "upgrade": "started" }`, or 409 when the server
   is busy or not a managed install. `/connect`, `/connect <id>` and `/disconnect <id>` return `202 { notice }`
   without a model turn. App mutations are refused with 409 while the branch is busy.
+- `GET /api/schedules` returns `{ branches }`: for each non-archived branch with pending schedules its `id`,
+  `title`, `count`, earliest `dueAt` and `late`, sorted by `dueAt`. `GET /api/conversations/:id/schedules` returns
+  `{ jobs }`: pending schedules by next run, then up to 20 recent outcomes. Each has `id`, `branchId`, `content`,
+  `dueAt` (epoch milliseconds), `zone`, `status` and `late`. A series also has `recurrence`, its pattern in words
+  as `displayTime`, and its last slot as `last`. A pending one has `edit: { revision, local }`.
+- `PATCH /api/conversations/:id/schedules/:jobId` takes `{ revision, content?, time? }`, where `time` is
+  `{ kind: "local", local: "YYYY-MM-DDTHH:mm", zone? }` or `{ kind: "recurring", pattern, time, zone?, weekday?,
+  startDate? }`, and returns the updated schedule. An unchanged `time` keeps the due instant. `409` means the
+  revision is stale or the schedule is no longer pending. `DELETE` on the same URL cancels future runs. There is no
+  creation endpoint: schedules are made in chat, with prompts up to 8 KiB and at most 20 pending per branch and
+  100 in total.
 - `/api/conversations/:id/attachments` requires `X-Aipatty-Attachment: 1` and does not enable CORS.
   `POST` takes a raw `application/octet-stream` body and `X-Aipatty-Filename` (a percent-encoded UTF-8 label),
   returning `201 { id, name, size }`. `DELETE /attachments/:fileId` discards an unadmitted upload from this
