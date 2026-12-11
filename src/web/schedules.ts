@@ -1,9 +1,8 @@
-import type { Schedule, ScheduleEditTime, ScheduleSummary } from "./shared.ts";
+import { scheduleWeekdays, type Schedule, type ScheduleEditTime, type ScheduleSummary } from "./shared.ts";
 
 type Patch = { revision: string; content?: string; time?: ScheduleEditTime };
 type Api = <T>(path: string, options?: { method?: "DELETE" | "PATCH"; body?: Patch; signal?: AbortSignal }) => Promise<T>;
 const schedulesPath = (id: number) => `/api/conversations/${id}/schedules`;
-const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 const localDateTime = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
 function timeout(controller?: AbortController) {
   const limit = AbortSignal.timeout(8_000);
@@ -85,7 +84,7 @@ export function scheduleControls({ api, current, followBranch }: {
   const feedback = $("schedule-edit-status");
   const save = $("schedule-edit-save");
   const discard = $("schedule-edit-discard");
-  for (const day of weekdays) weekday.add(new Option(day, day));
+  for (const day of scheduleWeekdays) weekday.add(new Option(day, day));
 
   let view: View | undefined;
   let editing: Editor | undefined;
@@ -384,7 +383,7 @@ export function scheduleControls({ api, current, followBranch }: {
     const name = zone.value.trim();
     if (pattern.value !== "once") {
       const cadence = pattern.value as NonNullable<Schedule["recurrence"]>["pattern"];
-      const day = cadence === "weekly" ? weekdays.find(day => day === weekday.value) : undefined;
+      const day = cadence === "weekly" ? scheduleWeekdays.find(day => day === weekday.value) : undefined;
       return { kind: "recurring", pattern: cadence, weekday: day, time: clock.value, zone: name, startDate: start.value || undefined };
     }
     const value = local.value.trim();
@@ -400,7 +399,7 @@ export function scheduleControls({ api, current, followBranch }: {
     stopReading(opened); // A poll started before the editor opened must not replace its row.
     const rule = job.recurrence;
     pattern.value = rule?.pattern ?? "once";
-    weekday.value = weekdays[(rule?.weekday ?? 0) - 1] ?? "";
+    weekday.value = scheduleWeekdays[(rule?.weekday ?? 0) - 1] ?? "";
     showTimingFields();
     clock.value = rule?.time ?? job.edit.local.slice(11, 16);
     start.value = rule ? (rule.startDate ?? "") : job.edit.local.slice(0, 10);

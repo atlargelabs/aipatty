@@ -1,6 +1,6 @@
 import { int, lit, obj, oneOf, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { HttpError } from "./http.ts";
-import { scheduleHorizonMs, type Schedule, type ScheduleEditTime } from "./web/shared.ts";
+import { scheduleHorizonMs, scheduleWeekdays, type Schedule, type ScheduleEditTime } from "./web/shared.ts";
 
 // Node 26 supplies Temporal; the project's TS lib does not yet declare it. Keep only the calendar
 // operations used here typed, rather than adding a polyfill or an ambient global.
@@ -18,10 +18,9 @@ const temporal = (globalThis as typeof globalThis & { Temporal: {
 } }).Temporal;
 
 const minuteMs = 60_000;
-const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 const zoneInput = str({ maxLength: 100, description: "IANA time zone with an Area/Location name, e.g. America/New_York, or UTC" });
 const recurringTimeSchema = obj({ kind: lit("recurring"), pattern: oneOf(["daily", "weekdays", "weekly"]),
-  weekday: opt(oneOf(weekdays, { description: "Required only for weekly" })),
+  weekday: opt(oneOf(scheduleWeekdays, { description: "Required only for weekly" })),
   time: str({ maxLength: 5, description: "Local wall clock HH:mm, 24-hour time" }), zone: zoneInput,
   startDate: opt(str({ maxLength: 10, description: "Optional first eligible local date YYYY-MM-DD" })) });
 export const scheduleTimeSchema = union([
@@ -82,7 +81,7 @@ export function displayInstant(at: number, zone: string) {
 }
 
 export function displayPattern(rule: Recurrence) {
-  const cadence = rule.pattern === "daily" ? "Daily" : rule.pattern === "weekdays" ? "Weekdays (Mon–Fri)" : `Every ${weekdays[rule.weekday! - 1]}`;
+  const cadence = rule.pattern === "daily" ? "Daily" : rule.pattern === "weekdays" ? "Weekdays (Mon–Fri)" : `Every ${scheduleWeekdays[rule.weekday! - 1]}`;
   return `${cadence} at ${rule.time} (${rule.zone})${rule.startDate ? `, starting ${rule.startDate}` : ""}`;
 }
 
@@ -104,7 +103,7 @@ export function nextOccurrence(rule: Recurrence, after: number): number {
 function recurringRule(time: Extract<ScheduleTime, { kind: "recurring" }>): Recurrence {
   const zone = zoneName(time.zone);
   const { pattern, startDate } = time;
-  const weekday = time.weekday && weekdays.indexOf(time.weekday) + 1;
+  const weekday = time.weekday && scheduleWeekdays.indexOf(time.weekday) + 1;
   if ((pattern === "weekly" ? !weekday : weekday !== undefined) || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time.time)) {
     throw new HttpError(400, "Use HH:mm, and name exactly one weekday for a weekly schedule only");
   }

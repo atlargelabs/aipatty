@@ -1,9 +1,9 @@
 import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
-import { defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, LiveDoc, ROOT_CONVERSATION_ID, ToolTask,
+import { defineDocFamily, defineExtension, defineTask, defineTool, LiveDoc, ROOT_CONVERSATION_ID, ToolTask,
   type Conversation, type ConversationId, type Cursor, type InputSubmissionDraft, type SubmissionId, type SubmissionRecord, type TaskId,
   type TaskRecord, type ToolTaskInput, type Tx,
 } from "@earendil-works/pi-durable";
-import { bool, compile, int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { compile, int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import { BranchDoc, ROOT_TITLE, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
@@ -42,7 +42,6 @@ const Source = defineDocFamily<SourceState, null>({
   kind: "aipatty.schedule-source", version: 1, scope: "session", family: true,
   initial: () => ({}), checkpointWhen: () => true,
 });
-const Cancel = defineSignal({ name: "aipatty.schedule-cancel", version: 1, schema: bool() });
 const operatorEntry = "aipatty.schedule-operator";
 
 type Definition = { content: string; dueAt: number; displayTime?: string; zone?: string; recurrence?: Schedule["recurrence"] };
@@ -52,11 +51,11 @@ type SourceState = { activeTask?: TaskId; superseded?: TaskId[]; definition?: De
 type Review = ResolvedTime & { id: string; branchId: ConversationId; content: string; proposedAt: number; expiresAt: number };
 type Skip = Extract<NonNullable<Schedule["last"]>["status"], `skipped_${string}`>;
 type Occurrence = { dueAt: number; skipped: Skip } | { dueAt: number; admittedAt?: number; submissionId: SubmissionId };
-type Checkpoint = { phase: "wake"; park: number };
+type Checkpoint = { phase: "wake" };
 type Receipt = { admittedAt?: number };
 type Job = TaskRecord<Input, Checkpoint, Receipt>;
 const logicalId = (job: Job) => job.input.logicalId ?? job.id;
-const isActive = (job: Job, source: SourceState) => (source.activeTask ?? logicalId(job)) === job.id;
+const isRetired = (job: Job, source: SourceState) => source.cancelledAt !== undefined || (source.activeTask ?? logicalId(job)) !== job.id;
 const dueOf = (job: Job, source: SourceState) => source.nextDueAt ?? job.input.dueAt;
 const revisionOf = (job: Job, source: SourceState) => `${source.revision ?? 0}:${dueOf(job, source)}`;
 
@@ -113,20 +112,24 @@ function terminal(admittedAt?: number) {
   return { status: "terminal", outcome: { status: "completed", result: admittedAt === undefined ? {} : { admittedAt } } } as const;
 }
 
+function sleepUntil(until: number) {
+  return { status: "sleeping", until, checkpoint: { phase: "wake" } } as const;
+}
+
 export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTools) {
   const task = defineTask<Input, Checkpoint, Receipt, object>({
     name: scheduleTaskKind, version: 1,
-    initial: () => ({ phase: "wake", park: 0 }),
+    initial: () => ({ phase: "wake" }),
     phases: {
       async wake(job, runtime, context) {
-        const { conversationId, input, state } = job;
+        const { conversationId, input } = job;
         const id = logicalId(job);
         await queued(dispatch(conversationId, context, async (branch, gate) => {
           let submitted: SubmissionId | undefined;
           await runtime.commit(async tx => {
             const source = await tx.doc(Source, input.key, null);
-            if (!isActive(job, source) || source.cancelledAt !== undefined) return terminal();
-            const checkpoint = state.checkpoint;
+            // A timer can win the race with post-commit cleanup, but a retired task cannot admit work.
+            if (isRetired(job, source)) return terminal();
             const definition = source.definition ?? input;
             const rule = definition.recurrence;
             const now = runtime.now();
@@ -146,18 +149,9 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               await rememberOutcomes(tx, doc, [{ id: job.id, at: now }]);
               return terminal();
             }
-            const sleep = (until: number, saved = checkpoint) => {
-              // Recurring tasks use timer-only sleeps so expired signal memos don't accumulate on a live series.
-              // Cancellation for those jobs first commits its decision, then marks the task for abort to clean it up.
-              if (rule) return { status: "sleeping", until, checkpoint: saved } as const;
-              const park = saved.park + 1;
-              return { status: "sleeping", until, checkpoint: { ...saved, park }, signals: [Cancel.key(String(park))] } as const;
-            };
-            if (now < dueAt) return sleep(dueAt);
+            if (now < dueAt) return sleepUntil(dueAt);
             const priorQueued = source.lastAdmitted !== undefined && (await tx.submission(source.lastAdmitted.id))?.status === "queued";
-            if (!rule && (gate !== "ready" || priorQueued)) {
-              return { status: "sleeping", until: now + retryMs, checkpoint };
-            }
+            if (!rule && (gate !== "ready" || priorQueued)) return sleepUntil(now + retryMs);
             async function admit() {
               // Durable admission, the cursor and the receipt all publish in the same SQLite transaction.
               submitted = await branch.submit(tx, { type: "input", content: definition.content, requestId: key, whenBusy: "followUp",
@@ -185,7 +179,7 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
             }
             // A fault discards the task checkpoint; the cursor and last slot still belong in history.
             source.nextDueAt = next;
-            return sleep(next, checkpoint);
+            return sleepUntil(next);
           }, context);
           return submitted;
         }), context);
@@ -273,7 +267,7 @@ async function* unmarkedJobs(tx: Tx) {
 }
 
 async function isPending(tx: Tx, job: Job, source: SourceState) {
-  return isActive(job, source) && source.cancelledAt === undefined && !job.abortRequested && !job.state.outcome
+  return !isRetired(job, source) && !job.abortRequested && !job.state.outcome
     && ((source.definition ?? job.input).recurrence !== undefined
       || !await tx.submissionByRequest(job.conversationId, requestId(logicalId(job))));
 }
@@ -283,7 +277,7 @@ export async function retiredSchedules(tx: Tx) {
   const ids: TaskId[] = [];
   for await (const job of unmarkedJobs(tx)) {
     const source = await tx.doc(Source, job.input.key, null);
-    if (!isActive(job, source) || source.cancelledAt !== undefined) ids.push(job.id);
+    if (isRetired(job, source)) ids.push(job.id);
   }
   return ids;
 }
@@ -608,11 +602,6 @@ async function markCancelled(tx: Tx, job: Job, now: number, authorizePending?: (
   return { ...current, status: "cancelled", late: false, cancelledAt: now };
 }
 
-function wakeCancelled(tx: Tx, job: Job) {
-  // If the timer wins the wake race, a runnable phase rereads the cancellation flag before admitting.
-  if (job.state.status === "sleeping" && job.state.signals?.length) return tx.signal(job.id, Cancel, String(job.state.checkpoint.park), true);
-}
-
 export function cancelSchedule(branch: Conversation, id: number, now: number, call?: ScheduleCall, context = ctx) {
   return branch.commit(async tx => {
     const decision = call && await operatorDecision(tx, call);
@@ -626,22 +615,19 @@ export function cancelSchedule(branch: Conversation, id: number, now: number, ca
     } : undefined);
     if (result.submissionId !== undefined) throw new HttpError(409, "This prompt was already admitted; normal queue and Abort rules apply");
     if (result.status !== "cancelled") throw new HttpError(409, "This schedule is no longer pending");
-    await wakeCancelled(tx, job);
     return { schedule: result, retired: job.id };
   }, context);
 }
 
 /** Called in the same commit that archives the branch, under the admission line. */
 export async function cancelBranchSchedules(tx: Tx, branch: Conversation, now: number) {
-  const cancelled: Job[] = [];
+  const cancelled: TaskId[] = [];
   const doc = await tx.doc(BranchDoc, branch.id);
   for (const id of doc.outstandingSchedules ?? []) {
     const job = await tx.task(id) as Job | undefined;
-    if (job && (await markCancelled(tx, job, now)).status === "cancelled") cancelled.push(job);
+    if (job && (await markCancelled(tx, job, now)).status === "cancelled") cancelled.push(id);
   }
-  // Start all signal reads before any stages a task table write.
-  await Promise.all(cancelled.map(job => wakeCancelled(tx, job)));
-  return cancelled.map(job => job.id);
+  return cancelled;
 }
 
 export function scheduleChatList(jobs: Schedule[], now: number) {

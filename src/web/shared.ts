@@ -12,6 +12,8 @@ export const attachmentEntryKind = "aipatty.attachments";
 export const scheduledEntryKind = "aipatty.scheduled-prompt";
 export const scheduledPromptBytes = 8 * 1024;
 export const scheduleHorizonMs = 366 * 24 * 60 * 60 * 1000;
+// Persisted weekday numbers match ISO dayOfWeek: Monday = 1, Sunday = 7.
+export const scheduleWeekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 
 export const scheduleStatuses = ["pending", "queued", "submitted", "not_posted", "cancelled", "failed"] as const;
 export type Schedule = {
@@ -41,8 +43,8 @@ export type Schedule = {
 export type ScheduleSummary = { id: number; title: string; count: number; dueAt: number; late: boolean };
 export type ScheduleEditTime =
   | { kind: "local"; local: string; zone: string; offset?: string }
-  | { kind: "recurring"; pattern: "daily" | "weekdays" | "weekly"; weekday?: "Monday" | "Tuesday" | "Wednesday"
-    | "Thursday" | "Friday" | "Saturday" | "Sunday"; time: string; zone: string; startDate?: string };
+  | { kind: "recurring"; pattern: "daily" | "weekdays" | "weekly"; weekday?: typeof scheduleWeekdays[number];
+    time: string; zone: string; startDate?: string };
 
 export function scheduledFor(entry: Pick<EntryRecord, "kind" | "data">): number | undefined {
   const { kind, data } = entry;

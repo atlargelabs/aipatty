@@ -308,11 +308,15 @@ test("startup leaves overdue jobs intact while a different branch's interrupted 
   assert.equal((await host.cancelSchedule(root, future.id)).status, "cancelled");
   const cancelled = await schedule(root, "cancel-while-paused", due + day, "Cancel while paused", daily);
   assert.equal((await host.cancelSchedule(root, cancelled.id)).status, "cancelled");
-  await assert.rejects(host.assertRunning(), /interrupted work/, "marking a series cancelled cannot resume blocked work");
+  const liveSchedules = async () => (await host.harness.inspect(ctx)).tasks.filter(({ record }) => record.kind === scheduleTaskKind);
+  await until(liveSchedules, tasks => tasks.filter(({ record }) => record.id !== job.id).every(({ record }) => record.abortRequested));
+  assert.equal((await host.harness.inspect(ctx)).scheduling, "paused", "cancellation cannot resume blocked work");
+  assert.equal((await host.scheduleSummary()).branches[0].count, 1);
   assert.equal(faux.state.callCount, 0);
   await host.setModel(replacement, (await host.conversation(String(sideId)))!);
   await status(host, root, job.id, "submitted");
   await root.waitForIdle(ctx);
+  await until(liveSchedules, tasks => tasks.length === 0);
   assert.equal(faux.state.callCount, 1);
   assert.deepEqual((await scheduled(root)).map(entry => messageText(entry.model![0])), ["Updated while overdue"]);
 });
@@ -363,9 +367,15 @@ test("private same-origin schedule API is management-only, isolated by branch, a
   assert.equal((await remove(`${path(other.id)}/${job.id}`)).status, 404);
   assert.equal((await remove(`${path(branch.id)}/${job.id}`, { "Sec-Fetch-Site": "same-site" })).status, 403);
   assert.deepEqual(await (await fetch(path(other.id))).json(), { jobs: [] });
+  for (const item of [job, second, series]) {
+    await until(() => host.harness.getTask(item.id, ctx), task => task?.state.status === "sleeping");
+  }
   assert.equal((await remove(`${path(branch.id)}/${job.id}`)).status, 200);
   assert.equal((await remove(`${path(branch.id)}/${job.id}`)).status, 200);
   assert.equal((await postJson(`${base}${branch.id}/archive`, {})).status, 200);
+  for (const item of [job, second, series]) {
+    assert.equal((await host.harness.waitForTask(item.id, ctx)).state.outcome?.status, "aborted");
+  }
   time.to(job.dueAt + minute);
   const list = await fetch(path(branch.id));
   assert.equal(list.headers.get("cache-control"), "no-store");
@@ -1073,7 +1083,7 @@ test("recurrence skips later slots while one follow-up is queued, resumes after 
   assert.equal((await scheduled(root)).length, 2, "cancelling the series cannot retract or create occurrences");
 });
 
-test("restart cleans up an archived series even when the process stopped before the cancellation wake", { timeout: 25_000 }, async t => {
+test("restart reaps archived one-shot and recurring sleepers when the process stopped before task abort", { timeout: 25_000 }, async t => {
   const time = clock();
   const config = fauxConfig(await fixture(t));
   const first = await openHost(config, time.options);
@@ -1081,6 +1091,7 @@ test("restart cleans up an archived series even when the process stopped before 
   const branch = (await first.conversation(String(branchId)))!;
   const dueAt = start + minute;
   const series = await schedule(branch, "archived", dueAt, "Review the plan", daily);
+  const once = await schedule(branch, "archived-once", dueAt + 2 * day);
   try {
     await time.armed(dueAt);
     time.to(dueAt);
@@ -1088,14 +1099,24 @@ test("restart cleans up an archived series even when the process stopped before 
     await branch.waitForIdle(ctx);
     const beforeArchive = await status(first, branch, series.id, "pending");
     assert.equal(beforeArchive.last?.status, "submitted");
-    t.mock.method(first.harness, "abortTask", async () => "marked" as const); // Keep the timer asleep after the flag commits.
+    await until(() => first.harness.getTask(once.id, ctx), task => task?.state.status === "sleeping");
+    t.mock.method(first.harness, "abortTask", async () => "marked" as const); // Simulate a crash before the abort marks commit.
     await first.archive(branch);
-    assert.equal((await first.harness.getTask(series.id, ctx))?.state.status, "sleeping");
+    for (const item of [series, once]) {
+      const task = await first.harness.getTask(item.id, ctx);
+      assert.equal(task?.abortRequested, false);
+      assert.equal(task?.state.status, "sleeping");
+      assert.equal(task.state.signals, undefined);
+    }
   } finally { await first.close(); }
   const second = await openHost(config, time.options);
   t.after(() => second.close());
   const archived = (await second.conversation(String(branchId)))!;
-  await until(() => second.harness.getTask(series.id, ctx), task => task?.state.status === "terminal");
+  for (const item of [series, once]) {
+    assert.equal((await second.harness.waitForTask(item.id, ctx)).state.outcome?.status, "aborted");
+  }
+  await status(second, archived, once.id, "cancelled");
+  assert.deepEqual((await second.scheduleSummary()).branches, []);
   const cancelled = await status(second, archived, series.id, "cancelled");
   assert.equal(cancelled.last?.status, "submitted");
   assert.equal(cancelled.dueAt, dueAt + day);
@@ -1442,10 +1463,14 @@ test("restart after an earlier edit commits but before cleanup fences the old wa
     t.mock.method(second.harness, "abortTask", async () => "marked" as const);
     second.enableSchedules();
     assert.deepEqual((await second.listSchedules(reopened)).jobs.map(job => [job.id, job.dueAt]), [[keep.id, edited], [cancel.id, edited]]);
+    const replacements = await until(async () => (await second.harness.inspect(ctx)).tasks.filter(({ record }) =>
+      record.kind === scheduleTaskKind && record.state.status === "sleeping" && record.state.until === edited), tasks => tasks.length === 2);
     await second.cancelSchedule(reopened, cancel.id);
     time.to(original + minute);
+    for (const id of [keep.id, cancel.id, ...replacements.map(({ record }) => record.id)]) {
+      await until(() => second.harness.getTask(id, ctx), task => task?.state.status === "terminal");
+    }
     await status(second, reopened, keep.id, "submitted");
-    await until(() => second.harness.getTask(keep.id, ctx), task => task?.state.status === "terminal");
     assert.deepEqual((await scheduled(reopened)).map(entry => entry.data), [{ scheduleId: keep.id, dueAt: edited }]);
   } finally { await second.close(); }
   const third = await openHost(config, time.options);
