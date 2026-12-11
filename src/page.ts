@@ -226,9 +226,9 @@ async function api(path, options = {}) {
     init.headers = { "Content-Type": "application/json" };
   }
   const response = await fetch(path, init);
-  const value = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(value.error || "HTTP " + response.status), { status: response.status });
-  return value;
+  if (response.ok) return response.json();
+  const value = await response.json().catch(() => undefined);
+  throw Object.assign(new Error(value?.error || "HTTP " + response.status), { status: response.status });
 }
 
 function notice(text, copyDraft = false) {

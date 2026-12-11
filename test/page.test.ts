@@ -2702,7 +2702,12 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
         window.failSave = false;
         throw new Error('Synthetic connection loss');
       }
-      return fetchReal(path, init);
+      const response = await fetchReal(path, init);
+      if (init?.method === 'PATCH' && response.ok && window.shortReceipt) {
+        window.shortReceipt = false;
+        return new Response('{"id":', { status: 200 });
+      }
+      return response;
     };
   })()`);
   await change("#input", "Unsent workshop note", "input");
@@ -2749,6 +2754,17 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   await activate(browser, "#schedule-edit-save");
   await until(() => text("#schedules-status"), result => result.includes(`Schedule #${one} saved`));
   assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === one)?.dueAt, oneAt);
+  await activate(browser, editOnce);
+  const savedPrompt = "Check the seed inventory before ordering more.\nCount the spare trays too.";
+  await change("#schedule-edit-prompt", savedPrompt);
+  await browser.evaluate("window.shortReceipt = true");
+  await activate(browser, "#schedule-edit-save");
+  await until(() => text("#schedule-edit-status"), result => result.includes("Could not confirm the save"));
+  assert.equal(await browser.evaluate(`${select("#schedule-editor")}.open`), true);
+  assert.equal(await value("#schedule-edit-prompt"), savedPrompt);
+  assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === one)?.content, savedPrompt, "the save committed even though the browser lost the receipt");
+  await browser.key("Escape");
+  await until(() => text("#schedule-jobs"), result => result.includes("Count the spare trays too."));
 
   await activate(browser, `[data-edit-job="${series}"]`);
   assert.match(await text("#schedule-editor-branch"), /Garden planning/);
@@ -2759,7 +2775,13 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   await screenshot("scheduled-prompt-editor.png");
   await activate(browser, "#schedule-edit-save");
   await until(() => text("#schedules-status"), result => result.includes(`Schedule #${series} saved`));
-  assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === series)?.dueAt, Date.parse("2030-11-04T15:00:00Z"));
+  const revised = (await host.listSchedules(branch)).jobs.find(job => job.id === series)!;
+  assert.equal(revised.dueAt, Date.parse("2030-11-04T15:00:00Z"));
+  const focusedEdit = () => browser.evaluate<string>("document.activeElement.dataset.editJob");
+  assert.equal(await focusedEdit(), String(series));
+  await host.editSchedule(branch, series, { revision: revised.edit!.revision, content: "Check the plan after the weekend." });
+  await until(() => text("#schedule-jobs"), result => result.includes("Check the plan after the weekend."), 15_000);
+  assert.equal(await focusedEdit(), String(series), "polling keeps focus on the Manage dialog's edit action");
   assert.equal(faux.state.callCount, calls);
   assert.equal((await host.branch(branch)).busy, true);
   await activate(browser, "#schedules-close");
@@ -3003,12 +3025,15 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
     apiBlocked: true, noCorsReadBlocked: true, wsBlocked: true, external: "Fixture data",
   });
   const brand = `(() => {
-    if (document.readyState !== 'complete' || document.fonts.status === 'loading') return null;
+    if (document.readyState !== 'complete') return null;
     const body = getComputedStyle(document.body);
     const header = getComputedStyle(document.querySelector('.masthead'));
     const link = getComputedStyle(document.querySelector('.product-name'));
+    const fonts = [...document.fonts].map(face => [face.weight, face.status]);
+    // A nested frame can be complete before its first layout asks for the fonts. Wait for their actual states.
+    if (fonts.some(([, status]) => status === 'unloaded' || status === 'loading')) return null;
     return [self.origin, body.backgroundColor, header.backgroundColor, link.color, body.fontFamily, body.fontWeight,
-      link.fontWeight, [...document.fonts].map(face => [face.weight, face.status])];
+      link.fontWeight, fonts];
   })()`;
   const expectedBrand = ["null", "rgb(242, 246, 241)", "rgb(22, 37, 29)", "rgb(184, 237, 138)",
     '"Source Code Pro", ui-monospace, Consolas, monospace', "400", "600", [["400", "loaded"], ["600", "loaded"]]];

@@ -249,10 +249,13 @@ export function scheduleControls({ api, current, followBranch }: {
     const encoded = JSON.stringify(jobs);
     if (opened.rendered === encoded) return;
     const active = document.activeElement as HTMLElement;
-    const focused = list.contains(active) && (active.dataset.editJob ? `[data-edit-job="${active.dataset.editJob}"]`
-      : active.dataset.job ? `[data-job="${active.dataset.job}"]` : undefined);
+    const focusedRow = list.contains(active) && active.closest<HTMLElement>("[data-schedule-id]")?.dataset.scheduleId;
+    const focused = active.dataset.editJob ? `[data-edit-job="${active.dataset.editJob}"]`
+      : active.dataset.job ? `[data-job="${active.dataset.job}"]` : undefined;
     list.replaceChildren(...jobs.map(job => {
       const row = document.createElement("li");
+      row.dataset.scheduleId = String(job.id);
+      row.tabIndex = -1;
       const heading = document.createElement("div");
       heading.className = "schedule-row-heading";
       const summary = job.recurrence ? document.createElement("strong") : due(job);
@@ -314,9 +317,14 @@ export function scheduleControls({ api, current, followBranch }: {
       row.append(text);
       return row;
     }));
-    if (focused) (list.querySelector<HTMLElement>(focused) ?? close).focus({ preventScroll: true });
+    if (focusedRow) {
+      const row = list.querySelector<HTMLElement>(`[data-schedule-id="${focusedRow}"]`);
+      const action = focused && row?.querySelector<HTMLElement>(focused);
+      (action || row || close).focus({ preventScroll: true });
+    }
     opened.jobs = jobs;
     opened.rendered = encoded;
+    return true;
   }
 
   function stopReading(opened: View) {
@@ -332,8 +340,9 @@ export function scheduleControls({ api, current, followBranch }: {
     try {
       const { jobs } = await api<{ jobs: Schedule[] }>(schedulesPath(opened.branch.id), timeout(reading.controller));
       if (!latest()) return;
-      if (polling && (!visible() || list.contains(document.activeElement))) return;
-      draw(jobs, opened);
+      // Keep keyboard focus across refreshes, but don't replace an action during a press.
+      if (polling && (!visible() || list.querySelector("button:active"))) return;
+      if (draw(jobs, opened) && polling) opened.result = undefined;
       text = jobs.length ? "" : "No scheduled prompts in this branch.";
     } catch (problem) {
       if (!latest()) return;
@@ -450,8 +459,14 @@ export function scheduleControls({ api, current, followBranch }: {
     save.ariaDisabled = discard.ariaDisabled = "true";
     feedback.textContent = "Saving…";
     let updated: Schedule;
+    let result: string;
     try {
       updated = await api<Schedule>(`${schedulesPath(opened.branch.id)}/${job.id}`, { method: "PATCH", body: changes, ...timeout() });
+      if (updated?.id !== job.id || updated.branchId !== opened.branch.id || updated.status !== "pending"
+        || typeof updated.content !== "string" || typeof updated.edit?.revision !== "string" || !Number.isFinite(updated.dueAt)) {
+        throw new Error("Invalid save receipt");
+      }
+      result = `Schedule #${updated.id} saved. ${updated.late ? "Overdue since" : "Next run"}: ${due(updated).textContent}.`;
     } catch (problem) {
       const error = problem as Error & { status?: number };
       feedback.textContent = error.status === 409
@@ -465,7 +480,7 @@ export function scheduleControls({ api, current, followBranch }: {
     }
     editing = undefined;
     editor.close();
-    opened.result = `Schedule #${updated.id} saved. ${updated.late ? "Overdue since" : "Next run"}: ${due(updated).textContent}.`;
+    opened.result = result;
     status.textContent = opened.result;
     try {
       const jobs = opened.jobs.map(prior => prior.id === updated.id ? updated : prior);
@@ -491,7 +506,7 @@ export function scheduleControls({ api, current, followBranch }: {
       return;
     }
     if (!dialog.open) sidebarVisibility();
-    else if (view && !editor.open && !view.busy && view.reading === undefined && !list.contains(document.activeElement)) {
+    else if (view && !editor.open && !view.busy && view.reading === undefined && !list.querySelector("button:active")) {
       void refresh(view, true);
     }
   }

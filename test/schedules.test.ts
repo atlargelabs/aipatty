@@ -1297,15 +1297,22 @@ test("editing sleepers earlier and later changes actual admission, while prompt-
   assert.equal(moved.id, early.id);
   const unchanged = await revise(early, { time: utc(earlyAt) });
   assert.equal(unchanged.edit?.revision, moved.edit?.revision, "an identical edit must not create another revision or timer");
-  const movedLate = await revise(late, { time: utc(lateAt) });
-  assert.equal(movedLate.id, late.id);
+  const lateCommit = pauseAfterCommit<{ schedule: Schedule }>(t, root, value => !!value && typeof value === "object"
+    && "schedule" in value && jobPayload(value.schedule) && (value.schedule as Schedule).dueAt === lateAt);
+  const savingLate = revise(late, { time: utc(lateAt) });
+  try {
+    await Promise.race([lateCommit.published, savingLate.then(() => assert.fail("Expected a paused edit commit"))]);
+    time.to(late.dueAt);
+    await until(() => host.harness.getTask(late.id, ctx), task => task?.state.status === "running");
+    assert.deepEqual(await scheduled(root), [], "the original due wake waits behind an edit holding the admission line");
+  } finally { lateCommit.restore(); }
+  assert.equal((await savingLate).id, late.id);
   const promptOnly = await revise(early, { content: "  First\nwith exact spacing.  " });
   assert.equal(promptOnly.dueAt, earlyAt);
   assert.equal(promptOnly.edit?.local, utc(earlyAt).local);
   await assert.rejects(host.editSchedule(root, early.id, { revision: moved.edit!.revision, content: "Stale" }), /changed or ran/);
   assert.equal((await host.scheduleSummary()).branches[0].count, 2);
 
-  time.to(late.dueAt);
   await time.armed(earlyAt);
   time.to(earlyAt - 1);
   assert.deepEqual(await scheduled(root), []);

@@ -48,18 +48,17 @@ const operatorEntry = "aipatty.schedule-operator";
 type Definition = { content: string; dueAt: number; displayTime?: string; zone?: string; recurrence?: Schedule["recurrence"] };
 type Input = Definition & { key: string; logicalId?: TaskId };
 type SourceState = { activeTask?: TaskId; superseded?: TaskId[]; definition?: Definition; revision?: number; cancelledAt?: number;
-  nextDueAt?: number; last?: Checkpoint["last"]; lastAdmitted?: SubmissionId; lastAdmittedDueAt?: number };
+  nextDueAt?: number; last?: Occurrence; lastAdmitted?: { id: SubmissionId; dueAt: number } };
 type Review = ResolvedTime & { id: string; branchId: ConversationId; content: string; proposedAt: number; expiresAt: number };
 type Skip = Extract<NonNullable<Schedule["last"]>["status"], `skipped_${string}`>;
-type Checkpoint = { phase: "wake"; park: number; nextDueAt?: number; lastAdmitted?: SubmissionId;
-  last?: { dueAt: number; skipped: Skip } | { dueAt: number; admittedAt?: number; submissionId: SubmissionId } };
+type Occurrence = { dueAt: number; skipped: Skip } | { dueAt: number; admittedAt?: number; submissionId: SubmissionId };
+type Checkpoint = { phase: "wake"; park: number };
 type Receipt = { admittedAt?: number };
 type Job = TaskRecord<Input, Checkpoint, Receipt>;
 const logicalId = (job: Job) => job.input.logicalId ?? job.id;
 const isActive = (job: Job, source: SourceState) => (source.activeTask ?? logicalId(job)) === job.id;
-const dueOf = (job: Job, source: SourceState) => source.nextDueAt ?? job.state.checkpoint?.nextDueAt ?? job.input.dueAt;
+const dueOf = (job: Job, source: SourceState) => source.nextDueAt ?? job.input.dueAt;
 const revisionOf = (job: Job, source: SourceState) => `${source.revision ?? 0}:${dueOf(job, source)}`;
-const lastAdmittedOf = (job: Job, source: SourceState) => source.lastAdmitted ?? job.state.checkpoint?.lastAdmitted;
 
 type DispatchGate = "ready" | "unavailable";
 /** Same host line as abort, model/app changes and upgrade, including the check and admission commit. */
@@ -130,7 +129,6 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
             const checkpoint = state.checkpoint;
             const definition = source.definition ?? input;
             const rule = definition.recurrence;
-            const lastAdmitted = lastAdmittedOf(job, source);
             const now = runtime.now();
             const cursor = dueOf(job, source);
             let dueAt = cursor;
@@ -156,7 +154,7 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               return { status: "sleeping", until, checkpoint: { ...saved, park }, signals: [Cancel.key(String(park))] } as const;
             };
             if (now < dueAt) return sleep(dueAt);
-            const priorQueued = lastAdmitted !== undefined && (await tx.submission(lastAdmitted))?.status === "queued";
+            const priorQueued = source.lastAdmitted !== undefined && (await tx.submission(source.lastAdmitted.id))?.status === "queued";
             if (!rule && (gate !== "ready" || priorQueued)) {
               return { status: "sleeping", until: now + retryMs, checkpoint };
             }
@@ -181,9 +179,9 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
             const next = nextOccurrence(rule, now);
             if (skipped) source.last = { dueAt, skipped };
             else {
-              source.lastAdmitted = existing?.id ?? await admit();
-              source.lastAdmittedDueAt = dueAt;
-              source.last = { dueAt, submissionId: source.lastAdmitted, ...(existing ? {} : { admittedAt: now }) };
+              const submissionId = existing?.id ?? await admit();
+              source.lastAdmitted = { id: submissionId, dueAt };
+              source.last = { dueAt, submissionId, ...(existing ? {} : { admittedAt: now }) };
             }
             // A fault discards the task checkpoint; the cursor and last slot still belong in history.
             source.nextDueAt = next;
@@ -340,7 +338,7 @@ async function view(tx: Tx, job: Job, now: number, editable = false): Promise<Sc
   const source = await tx.doc(Source, job.input.key, null);
   const base: Omit<Schedule, "status" | "late"> = details(job, source);
   const { id, dueAt, recurrence } = base;
-  const last = source.last ?? state.checkpoint?.last;
+  const last = source.last;
   if (last && "skipped" in last) base.last = { dueAt: last.dueAt, status: last.skipped };
   else if (last) {
     const submission = await tx.submission(last.submissionId);
@@ -564,15 +562,7 @@ export function editSchedule(task: ScheduleTask, branch: Conversation, id: numbe
     if (!current.edit) throw new HttpError(409, "This schedule is no longer pending");
     if (patch.revision !== current.edit.revision) throw new HttpError(409, "This schedule changed or ran since you opened it");
     const old = source.definition ?? job.input;
-    const lastAdmitted = lastAdmittedOf(job, source);
-    // Older checkpoints have the submission ID but not the due instant; its recurring request ID encodes both.
-    let lastDue = source.lastAdmittedDueAt;
-    if (patch.time && lastAdmitted !== undefined && lastDue === undefined) {
-      const prefix = `${requestId(logicalId(job))}:`;
-      const key = (await tx.submission(lastAdmitted))?.requestId;
-      if (key?.startsWith(prefix)) lastDue = Number(key.slice(prefix.length));
-    }
-    const time = patch.time && resolveEditedTime(patch.time, { ...current, zone: old.zone }, now, lastDue);
+    const time = patch.time && resolveEditedTime(patch.time, { ...current, zone: old.zone }, now, source.lastAdmitted?.dueAt);
     const content = patch.content ?? old.content;
     if (patch.content !== undefined) validPrompt(patch.content);
     if (!time && content === old.content) return { schedule: current };
@@ -594,8 +584,6 @@ export function editSchedule(task: ScheduleTask, branch: Conversation, id: numbe
     source.revision = (source.revision ?? 0) + 1;
     source.nextDueAt = dueAt;
     source.definition = definition;
-    if (lastAdmitted !== undefined) source.lastAdmitted = lastAdmitted;
-    if (lastDue !== undefined) source.lastAdmittedDueAt = lastDue;
     const schedule: Schedule = { ...details(job, source), ...(current.last ? { last: current.last } : {}),
       status: "pending", late: now > dueAt, edit: editState(job, source) };
     if (!replace) return { schedule };
