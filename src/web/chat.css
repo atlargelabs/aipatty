@@ -141,6 +141,8 @@ main {
 .page-preview-output { max-height: 12rem; overflow: auto; font-size: .8125rem; }
 [data-format="page-preview"] .preview-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 [data-format="page-preview"] iframe { display: block; width: 100%; height: clamp(14rem, 48vh, 28rem); margin-top: 8px; border: 1px solid var(--line); background: #fff; }
+[data-format="web-evidence"] summary { cursor: pointer; font-weight: 600; }
+[data-format="web-evidence"] details[open] summary { margin-bottom: 8px; }
 .card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 4px; white-space: normal; font-size: .75rem; }
 .card-head[hidden] { display: none; }
 .card-label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-inline-end: auto; }

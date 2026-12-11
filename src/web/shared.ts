@@ -10,6 +10,29 @@ export const upgradeEntryKind = "aipatty.upgrade";
 export const appEntryKind = "aipatty.app";
 export const attachmentEntryKind = "aipatty.attachments";
 
+export const webSearchTool = "web_search";
+export const webFetchTool = "web_fetch";
+export const webFetchReadTool = "web_fetch_read";
+export const MAX_WEB_URL = 2048;
+
+/** Keep newlines and tabs, but not terminal control sequences from untrusted evidence. */
+export function cleanWebText(text: string): string {
+  return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+/** A source link for display; this DNS-hostname check does not approve any resolved address for fetching. */
+export function safeWebLink(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > MAX_WEB_URL || !/^https?:\/\/[^/?#]/i.test(value)
+    || /[\\\s\p{Cc}\p{Cf}]/u.test(value) || /^https?:\/\/[^/?#]*@/i.test(value)) return;
+  const url = URL.parse(value);
+  if (!url || url.href.length > MAX_WEB_URL) return;
+  // WHATWG canonicalizes legacy numeric hosts (for example 127.1), and preserves brackets on IPv6.
+  const host = url.hostname.replace(/\.$/, "");
+  if (host.startsWith("[") || /^[0-9.]+$/.test(host) || !host.includes(".")
+    || /(?:^|\.)(?:localhost|local|internal|onion|home\.arpa)$/.test(host)) return;
+  return url.href;
+}
+
 const MiB = 1024 * 1024;
 export const attachmentLimits = { fileBytes: 16 * MiB, messageBytes: 48 * MiB, messageFiles: 6 } as const;
 export const attachmentId = /^[a-f0-9]{32}$/;

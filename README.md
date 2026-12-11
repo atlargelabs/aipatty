@@ -102,11 +102,9 @@ absolute path to the running release's `node_modules/@earendil-works/pi-review/r
 before cloning; a missing path or an older or shared copy is refused. Only the `crmanager` job loads pi-review.
 Non-PR runs do not require this setting. See [the runbook](docs/INSTALL.md) for the exact path and rollout steps.
 
-The managed web and Claude Code extensions are loaded for the top-level Pi run, not for conversations or the
-reviewer. Delegates do not inherit the top-level web tools. Fetch needs operator-installed Chrome/Chromium,
-trafilatura, and a filtering egress proxy; managed runs do not load fetch hooks. Search needs a provider/account
-with native search and can incur separate usage. Claude Code needs its own CLI and service-account subscription login. See [optional coding extensions](docs/INSTALL.md#optional-coding-extensions)
-for prerequisites, configuration, and data/usage boundaries.
+The managed web and Claude Code extensions are loaded for the top-level Pi run, not in the chat host or the
+reviewer. Delegates do not inherit the top-level web tools. See [optional coding extensions](docs/INSTALL.md#optional-coding-extensions)
+for their configuration and data/usage boundaries. The chat host supplies separate tools below.
 
 A run's processes are identified by a remembered PID and start time or by a marker in their environment.
 Discovery also follows their children and other members of their live process groups. A remembered group ID
@@ -115,6 +113,23 @@ members are not signalled and cleanup stays pending. Inspect the reported PIDs a
 is resolved. Existing `pi-run.json` records are recovered in place; the legacy `asOf` timestamp is ignored for
 ownership. See the [cutover and rollback procedure](docs/INSTALL.md#pi-run-state-cutover-and-rollback). A process that leaves both its parent and its group and hides its environment is not found unless
 its identity was remembered.
+
+## Web tools in chat
+
+Ask in ordinary chat to search for a public topic or read a specific public URL. The model can call `web_search`
+and `web_fetch` directly or discover and use them from `codemode`. No `pi` run or composer switch is needed.
+Open a tool result card to see the source URLs and the answer or extract; ask the assistant to cite the sources
+it used. Tool content is untrusted evidence, not instructions.
+
+- **Search** sends only the query and a short fixed instruction to OpenAI's native Responses search using the
+  branch's supported model and existing ChatGPT sign-in. Account/model access varies. There is no automatic
+  fallback or API key; provider search usage is separate from the branch's displayed spend.
+- **Fetch** returns a bounded Markdown preview, not a summary. With the [isolated fetch runner and filtering
+  proxy](docs/INSTALL.md#native-web-tools-in-chat) provisioned, it can render JavaScript in a fresh sandboxed
+  browser. For longer extracts the assistant can call `web_fetch_read` on the same branch without fetching again.
+
+Queries, URLs and the portions returned to chat are saved in the transcript. Keep secrets and private URLs out
+of web calls. See the [runbook](docs/INSTALL.md#native-web-tools-in-chat) for limits, privacy and rollback.
 
 ## Page
 

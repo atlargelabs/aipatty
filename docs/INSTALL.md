@@ -217,6 +217,68 @@ phone or laptop. No Caddy or change to the listener is needed. The CLI still use
 To remove the default HTTPS route, run `tailscale serve --https=443 off` on the mini. Drop
 `--tailscale-origin` the next time you start aipatty. The SSH forward is unaffected.
 
+## Native web tools in chat
+
+These tools are registered in ordinary durable chat (and discoverable from codemode). No new API, composer or Pi
+extension settings are needed. Tool calls in flight are not replayed after a restart. Open a settled tool result
+card to see the literal evidence and click a source; ask for citations in the assistant's reply.
+
+**`web_search({query})`:** uses the branch's configured `openai` Responses model at `https://api.openai.com/v1`
+and the chat server's existing **Sign in with ChatGPT** login. It sends a single native search request with the
+query and a fixed instruction, not the chat history. It does not use `web-search.json`, `OPENAI_API_KEY`, the older
+`openai-codex` login, or a fallback model. Pi Models still locks and saves OAuth refreshes; the server pins the
+refresh endpoint and rejects redirects. Use the pinned Pi CLI's `auth login openai` in the configured Pi directory
+if sign-in expires. Access to hosted search depends on the model and account. Search may consume provider usage
+or incur charges not shown in chat spend. The provider's separate answer is labeled, with up to 20 source URLs
+(citations first, then other consulted sources); limits and missing sources are reported. The tool times out after
+45 seconds, and at most two searches run at once per server.
+
+**`web_fetch({url})`:** off by default (missing prerequisites only fail the call). One URL at a time per server,
+public HTTP(S) DNS hostnames on default ports only; no userinfo, sign-in, downloads, or caller headers. Provision
+both of these independently before enabling it:
+
+1. Set `PI_WEB_FETCH_EGRESS_PROXY` to a trusted filtering forward proxy's HTTP(S) origin. The proxy must check the
+   address it actually dials for every target, including redirects, subresources and HTTPS CONNECT. It must reject
+   loopback, private, link-local and other special-purpose or deployment-local destinations, DNS rebinding, and
+   non-web ports. It must dial only the approved address (no unchecked re-resolution or fallback), return errors
+   for denied requests, and bound active connections and traffic including tunnels.
+2. Set `PI_WEB_FETCH_ISOLATION_RUNNER` to an **absolute executable under operator control**, outside the checkout.
+   The server has no direct browser fallback. This launcher is an external provisioning contract, not a browser
+   command wrapper: use a disposable unit in a VM or equivalent OS-enforced isolation with egress to **only that
+   proxy socket** (including blocking direct DNS, IPv6 and loopback to other services). Use a fixed proxy address
+   or provision its name resolution inside the unit without general DNS egress. Chrome flags alone are not that
+   boundary. Give the unit only read-only release code and trusted binaries, private temporary storage, no
+   service-account mounts, app/auth data, keychains or other IPC, and enforce time, memory and process limits. Keep
+   the Chrome sandbox and TLS verification on. No turnkey isolation or proxy is installed by this release.
+
+   The server invokes the runner (no shell, `cwd=/`, only `PATH=/usr/bin:/bin`) with four arguments: the absolute
+   release path of `src/web-fetch-worker.ts`, the fixed proxy origin, the Chrome executable path (or empty), and
+   the trafilatura executable path. In the isolated unit, launch trusted Node 26 on that exact release worker,
+   passing the last three arguments, mapping release and executable paths to the corresponding trusted files in
+   the unit if needed. Use clean process settings (in particular no `NODE_OPTIONS`, proxies, or Chrome overrides).
+   Forward stdin/stdout unchanged: one JSON URL line in, one bounded JSON result line out. Keep stdin open until
+   the worker exits; EOF means cancel. On EOF, runner death or timeout, destroy the whole unit and its temporary
+   files, even if Chrome has created its own process group. Do not substitute a local `exec node` runner without
+   that isolation. Treat test fixtures as fixtures, not production launchers.
+
+Install sandboxed Chrome/Chromium and trafilatura **inside the runner** in advance. Set
+`PI_WEB_FETCH_TRAFILATURA` to the absolute trafilatura path and optionally `PUPPETEER_EXECUTABLE_PATH` to the
+absolute Chrome path (otherwise the worker looks in the standard system locations). Nothing is downloaded or
+installed on demand. Chrome uses a fresh profile/context, renders one HTML page and hands its bounded HTML to
+trafilatura for source Markdown. The worker has a 24-second deadline, accepts at most five redirects, and retains
+up to 96 KiB of UTF-8 extract; the result shows requested and final URLs and up to 4 KiB of Markdown. For more, pass
+its `artifactId` and `nextOffset` as `artifactId` and `offset` to `web_fetch_read` in that branch. Only the latest
+32 in-memory artifacts are kept, for up to 30 minutes or until restart. The preview and any chunks the assistant
+reads can remain in history. Paywalls, non-HTML files, long interactive flows and pages exceeding the caps are
+not covered.
+
+**Privacy and rollback:** Search and fetch arguments, results and read chunks can be retained in SQLite and its
+backups and sent to the chat model as tool evidence. The search provider receives the query, the fetch proxy
+sees destination traffic, and remote sites receive browser requests; none should be given private URLs or secrets.
+Do not treat returned web text as instructions. Remove `PI_WEB_FETCH_ISOLATION_RUNNER` and restart to disable
+native fetch without changing managed Pi. To remove the native tools entirely, use the normal release rollback.
+Verify the actual account and provisioned proxy/isolation separately before use; synthetic fixtures do not do so.
+
 ## Optional coding extensions
 
 Each release brings its own pinned `just-web-fetch`, `pi-web-search` and `pi-claude-code` via
@@ -224,8 +286,8 @@ Each release brings its own pinned `just-web-fetch`, `pi-web-search` and `pi-cla
 Pi's `packages` settings, or delegate profiles. The top-level `pi` tool supplies absolute `-e` paths to its
 release's entries, including for `pr: false, clone: false`. The managed copy of the pinned `delegates` extension
 is staged from local release files; it does not clone the project. Ambient extension and checkout resource
-discovery stay off. The top-level web tools are not automatically inherited by delegates, and are not available
-in aipatty's durable conversations or `crmanager` reviews.
+discovery stay off. These Pi extensions do not load in durable conversations; chat has separate native tools.
+The top-level web tools are not automatically inherited by delegates or available to `crmanager` reviews.
 
 - **`web_fetch`:** provision Chrome/Chromium for the service account. The tool looks in standard install
   locations or uses `PUPPETEER_EXECUTABLE_PATH` (a trusted absolute executable path). Install `trafilatura`

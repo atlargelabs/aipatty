@@ -379,6 +379,25 @@ const bodyText = new WeakMap();
 const formats = {
   text(body, text) { body.textContent = text; },
   markdown: mathMarkdown(markdown, katex),
+  "web-evidence"(body, text, card) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    const args = card.call?.arguments;
+    const input = args?.query ?? args?.url;
+    const label = typeof input === "string" ? input.replace(/\\s+/g, " ").trim() : "";
+    summary.textContent = card.message.toolName + (label ? " · " + label.slice(0, 160) + (label.length > 160 ? "…" : "") : "");
+    const evidence = document.createElement("div");
+    evidence.textContent = text;
+    const links = document.createElement("ul");
+    for (const source of card.links) {
+      if (!markdown.validateLink(source.href)) continue;
+      const item = document.createElement("li");
+      item.append(linkNode(source));
+      links.append(item);
+    }
+    details.append(summary, ...(links.childElementCount ? [links] : []), evidence);
+    body.replaceChildren(details);
+  },
 };
 
 function sendMessage(branch, message, signal) {
@@ -434,12 +453,13 @@ function drawCard(node, precard) {
   const [role, inherited] = head.firstChild.children;
   setText(role, precard.label);
   inherited.hidden = !precard.inherited;
-  const controls = JSON.stringify([precard.links, precard.buttons]);
+  const headerLinks = precard.format === "web-evidence" ? [] : precard.links;
+  const controls = JSON.stringify([headerLinks, precard.buttons]);
   if (node.dataset.controls !== controls) {
     node.dataset.controls = controls;
-    head.replaceChildren(head.firstChild, ...precard.links.map(linkNode), ...precard.buttons.map(buttonNode));
+    head.replaceChildren(head.firstChild, ...headerLinks.map(linkNode), ...precard.buttons.map(buttonNode));
   }
-  head.hidden = !precard.label && !precard.links.length && !precard.buttons.length;
+  head.hidden = !precard.label && !headerLinks.length && !precard.buttons.length;
   const attached = precard.kind === "prose" && precard.message.role === "user" ? entryAttachments(precard.entry) : [];
   let files = node.children[2];
   const renderedFiles = attached.length ? JSON.stringify(attached) : "";
@@ -467,7 +487,7 @@ function drawCard(node, precard) {
   ${pagesAvailable ? "if (drawPagePreview(body, precard)) return;" : ""}
   const format = Object.hasOwn(formats, precard.format) ? precard.format : "text";
   if (body.dataset.format !== format || bodyText.get(body) !== precard.text) {
-    formats[format](body, precard.text);
+    formats[format](body, precard.text, precard);
     body.dataset.format = format;
     bodyText.set(body, precard.text);
   }
