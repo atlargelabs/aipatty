@@ -72,6 +72,10 @@ export async function selfCheck(agent: AgentHost, config: Config): Promise<strin
   };
   // Scheduling runs and the root's saved model is in the catalog.
   await check("Model", () => agent.assertAvailable());
+  await check("Node", () => {
+    // Scheduled prompts compute local times with it. Some Node 26 builds, such as Homebrew's 26.0, leave it out.
+    if (!("Temporal" in globalThis)) throw new Error(`Node ${process.version} has no Temporal. Install a Node build that prints "object" for: node -p 'typeof Temporal'`);
+  });
   await check("Conversations", async () => {
     const { branches } = await agent.branches({ includeArchived: true });
     for (const { id } of branches) {

@@ -133,29 +133,22 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
               <option value="weekdays">Weekdays (Mon–Fri)</option><option value="weekly">Weekly</option>
             </select>
           </label>
-          <label id="schedule-edit-local-field">Local date and time
-            <input id="schedule-edit-local" type="text" placeholder="YYYY-MM-DDTHH:mm:ss.sss" aria-describedby="schedule-edit-local-help" spellcheck="false">
-            <small id="schedule-edit-local-help">Enter as YYYY-MM-DDTHH:mm (seconds and milliseconds optional).</small>
-          </label>
+          <label id="schedule-edit-local-field">Date and time <input id="schedule-edit-local" type="datetime-local" required></label>
           <div id="schedule-edit-recurrence" hidden>
             <label id="schedule-edit-weekday-field">Day of week
-              <select id="schedule-edit-weekday">
+              <select id="schedule-edit-weekday" required>
                 <option value="">Choose a day</option>
               </select>
             </label>
-            <label>Local time <input id="schedule-edit-clock" type="time"></label>
+            <label>Time <input id="schedule-edit-clock" type="time" required></label>
             <label>Start date (optional) <input id="schedule-edit-start" type="date"></label>
-            <p class="schedule-help">The server finds the first eligible run. Skipped slots aren’t made up; a clock change skips nonexistent times and uses the earlier instant for repeated hours.</p>
+            <p class="schedule-help">A run that is missed or more than a minute late is skipped, not made up.</p>
           </div>
           <label>Time zone
             <input id="schedule-edit-zone" type="text" aria-describedby="schedule-edit-zone-help" required spellcheck="false">
             <small id="schedule-edit-zone-help">Use a name like America/New_York, or UTC.</small>
           </label>
-          <label id="schedule-edit-offset-field">UTC offset (optional)
-            <input id="schedule-edit-offset" type="text" aria-describedby="schedule-edit-offset-help" spellcheck="false">
-            <small id="schedule-edit-offset-help">For a repeated local hour, enter its offset (e.g. -04:00 or -05:00), or choose UTC.</small>
-          </label>
-          <p class="schedule-help">Prompt-only edits keep the next run as shown, even if overdue. Already queued or posted prompts won’t change.</p>
+          <p class="schedule-help">Changing only the prompt keeps the next run as shown, even if overdue. Prompts already queued or posted don’t change.</p>
         </fieldset>
         <p id="schedule-edit-status" role="status"></p>
         <div class="schedule-edit-actions">

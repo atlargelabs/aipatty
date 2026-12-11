@@ -2446,13 +2446,13 @@ test("the attachment picker keeps drafts and retries on their own branch; user c
   assert.deepEqual(browser.errors, []);
 });
 
-test("chat reviews schedules and branch overflow manages them while busy on desktop and phone", { skip: !chrome, timeout: 60_000 }, async t => {
+test("chat schedules at once and branch overflow manages schedules while busy on desktop and phone", { skip: !chrome, timeout: 60_000 }, async t => {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
-  const content = "  Review the autumn garden plan.\nList three next steps for the <sample> beds.  ";
+  const content = "Review the autumn garden plan.\nList three next steps for the <sample> beds.";
   const once = "Check the seed inventory before ordering more.";
   const recurringAsk = "Every weekday at 9 a.m. New York time, review the autumn garden plan and list three next steps for the sample beds.";
   const oneShotAsk = "On November 5, 2030 at 4 p.m. New York time, check the seed inventory before ordering more.";
@@ -2464,19 +2464,14 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
     const text = messageText(last);
     if (last.role === "user") {
       if (text === recurringAsk) return call("schedule_prompt", { content, time: { kind: "recurring", pattern: "weekdays", time: "09:00", zone } });
-      if (text === oneShotAsk) return call("schedule_prompt", { content: once, time: { kind: "absolute", at: "2030-11-05T16:00:00-05:00", zone } });
-      if (text === "Confirm.") {
-        const proposal = messages.findLast(message => message.role === "toolResult" && message.toolName === "schedule_prompt")!;
-        return call("confirm_schedule", { proposalId: JSON.parse(messageText(proposal)).id });
-      }
+      if (text === oneShotAsk) return call("schedule_prompt", { content: once, time: { kind: "local", local: "2030-11-05T16:00", zone } });
       if (text === busyAsk) { entered.resolve(); await finish.promise; }
       return fauxAssistantMessage("Here are your next steps for the sample garden.");
     }
     if (last.role === "toolResult") {
       assert.equal(last.isError, false, text);
       const receipt = JSON.parse(text);
-      if (last.toolName === "schedule_prompt") return fauxAssistantMessage(receipt.confirmationReply);
-      if (last.toolName === "confirm_schedule") return fauxAssistantMessage(`Saved schedule #${receipt.id} in this branch.`);
+      if (last.toolName === "schedule_prompt") return fauxAssistantMessage(`Scheduled #${receipt.id}. Next run: ${receipt.nextRun}.`);
     }
     return fauxAssistantMessage("Fixture complete.");
   };
@@ -2508,43 +2503,17 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   };
   assert.deepEqual(await composer(), ["abort", "attach", "expand", "send"]);
   await send(recurringAsk);
-  const reviewed = await waitFor(browser, "exact schedule review", state => state.messages.some(text => text.includes("Nothing is saved yet. Reply confirm")));
-  assert.ok(reviewed.messages.some(text => text.includes(`branch #${garden.id}`) && text.includes("Weekdays (Mon–Fri) at 09:00 (America/New_York)")
-    && text.includes("First run: 2030-11-04 09:00:00 UTC-05:00") && text.includes("List three next steps for the <sample> beds.")));
-  assert.equal(await browser.evaluate(`(() => {
-    const code = document.querySelector('#entries pre > code.language-text');
-    return code?.childElementCount === 0 ? code.textContent : null;
-  })()`), content + "\n");
-  assert.deepEqual((await host.listSchedules(branch)).jobs, []);
+  const [{ id: seriesId, dueAt }] = await until(() => host.listSchedules(branch).then(result => result.jobs), jobs => jobs.length === 1);
+  await waitFor(browser, "the armed series", state => state.messages.some(text =>
+    text.includes(`Scheduled #${seriesId}. Next run: 2030-11-04 09:00 UTC-05:00 (America/New_York).`)));
+  assert.equal(dueAt, Date.parse("2030-11-04T14:00:00Z"));
   await branch.waitForIdle(ctx);
   await screenshot("scheduled-prompt-chat.png");
-  await send("Confirm.");
-  const [{ id: seriesId, dueAt }] = await until(() => host.listSchedules(branch).then(result => result.jobs), jobs => jobs.length === 1);
-  await waitFor(browser, "saved series ID", state => state.messages.some(text => text.includes(`Saved schedule #${seriesId}`)));
-  assert.equal(dueAt, Date.parse("2030-11-04T14:00:00Z"));
   await send(oneShotAsk);
-  await waitFor(browser, "one-shot review", state => state.messages.some(text => text.includes("2030-11-05 16:00:00 UTC-05:00") && text.includes(once)));
-  await branch.waitForIdle(ctx);
-  await send("Confirm.");
   const [, oneShot] = await until(() => host.listSchedules(branch).then(result => result.jobs), jobs => jobs.length === 2);
-  await waitFor(browser, "saved one-shot ID", state => state.messages.some(text => text.includes(`Saved schedule #${oneShot.id}`)));
+  await waitFor(browser, "the armed one-shot", state => state.messages.some(text => text.includes(`Scheduled #${oneShot.id}.`)));
+  assert.equal(oneShot.dueAt, Date.parse("2030-11-05T21:00:00Z"));
 
-  // Fail the first render, then let the poll retry the same data with a browser that doesn't know the zone.
-  await browser.evaluate(`(() => {
-    const list = document.querySelector('#schedule-jobs');
-    list.replaceChildren = function (...rows) {
-      if (!rows.length) return Element.prototype.replaceChildren.call(this);
-      delete this.replaceChildren;
-      throw new Error('Synthetic render failure');
-    };
-    window.scheduleTestDateTimeFormat = Intl.DateTimeFormat;
-    Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
-      construct(target, args) {
-        if (args[1]?.timeZone === ${JSON.stringify(zone)}) throw new RangeError('Synthetic unknown time zone');
-        return Reflect.construct(target, args);
-      },
-    });
-  })()`);
   // Keyboard-only disclosure and dialog, including focus return and branch-scoped reads.
   await browser.evaluate("document.querySelector('#branch-more').focus()");
   await browser.key("Enter");
@@ -2556,12 +2525,7 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   await browser.key("Enter");
   assert.equal(await focus(), "schedules-close");
   const jobs = () => browser.evaluate<string>(`document.querySelector('#schedule-jobs').textContent`);
-  const scheduleStatus = () => browser.evaluate<string>(`document.querySelector('#schedules-status').textContent`);
-  await until(scheduleStatus, text => text.includes("Could not refresh schedules: Synthetic render failure"));
-  assert.equal(await jobs(), "");
-  assert.match(await until(jobs, text => text.includes(once), 15_000), /Next: 2030-11-04 14:00 UTC/);
-  assert.equal(await scheduleStatus(), "");
-  await browser.evaluate(`Intl.DateTimeFormat = window.scheduleTestDateTimeFormat; delete window.scheduleTestDateTimeFormat;`);
+  assert.match(await until(jobs, text => text.includes(once)), /Next: Nov 4, 2030, 9:00 AM GMT-5/);
   assert.equal(await browser.evaluate(`document.querySelector('#schedule-jobs sample')`), null);
   await browser.key("Escape");
   assert.equal(await focus(), "branch-more");
@@ -2579,7 +2543,7 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   now = dueAt + 5_000;
   const card = () => browser.evaluate<{ label: string; body: string; markup: number }>(`(() => {
     const node = Array.from(document.querySelectorAll('#entries .user')).find(card => card.querySelector('.role').textContent === 'Scheduled prompt');
-    return node && { label: node.querySelector('.role').textContent, body: node.querySelector('.card-body').textContent, markup: node.querySelectorAll('sample').length };
+    return node && { label: node.querySelector('.role').textContent, body: node.querySelector('.card-body').textContent.trim(), markup: node.querySelectorAll('sample').length };
   })()`);
   assert.deepEqual(await until(card), { label: "Scheduled prompt", body: content, markup: 0 });
   await branch.waitForIdle(ctx);
@@ -2597,7 +2561,7 @@ test("chat reviews schedules and branch overflow manages them while busy on desk
   assert.equal(await browser.evaluate(`document.querySelector('#schedules-dialog').getBoundingClientRect().right <= innerWidth`), true);
   await screenshot("scheduled-prompt-upcoming.png");
   const modelCalls = faux.state.callCount;
-  await activate(browser, `button[data-job="${seriesId}"]`);
+  await activate(browser, `[data-key="cancel-${seriesId}"]`);
   await until(jobs, text => text.includes(`Cancelled · #${seriesId}`));
   assert.equal(faux.state.callCount, modelCalls);
   assert.equal((await host.branch(branch)).busy, true);
@@ -2649,12 +2613,12 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   await host.submit(branch, { type: "input", content: busy });
   await entered.promise;
   const task = scheduling(async () => { throw new Error("Only the fixture task shape is used"); }, () => { throw new Error(); }).task;
-  const oneAt = Date.parse("2030-11-03T05:30:20.123Z");
-  const onePrompt = "  Check seeds.\r\n\rCheck pots.  ";
+  const oneAt = Date.parse("2030-11-03T05:30:00Z");
+  const onePrompt = "Check seeds.\nCheck pots.";
   const one = await branch.commit(tx => createScheduleTask(tx, task, branch.id, { key: "seeds", content: onePrompt, dueAt: oneAt, zone }), ctx);
   const series = await branch.commit(tx => createScheduleTask(tx, task, branch.id, {
     key: "beds", content: "Review the autumn garden plan.\nList three next steps for the sample beds.",
-    dueAt: Date.parse("2030-11-04T14:00:00Z"), recurrence: { pattern: "weekdays", time: "09:00", zone, startDate: "2030-11-04" },
+    dueAt: Date.parse("2030-11-04T14:00:00Z"), zone, recurrence: { pattern: "weekdays", time: "09:00", zone, startDate: "2030-11-04" },
   }), ctx);
   await root.commit(tx => createScheduleTask(tx, task, root.id, {
     key: "workshop", content: "Review the sample workshop plan.", dueAt: Date.parse("2030-11-05T16:00:00Z"), zone,
@@ -2690,34 +2654,13 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   const rootLink = `${side} a[href='#${root.id}']`;
   assert.equal(await browser.evaluate(`${select("#branches-tab")}.ariaSelected`), "true");
   assert.equal(await text("#schedules-tab"), "Schedules");
-  await browser.evaluate(`(() => {
-    const fetchReal = window.fetch.bind(window);
-    let failSummary = true;
-    window.fetch = async (path, init) => {
-      if (path === '/api/schedules' && failSummary) {
-        failSummary = false;
-        return Response.json({ error: 'Synthetic summary outage' }, { status: 503 });
-      }
-      if (init?.method === 'PATCH' && window.failSave) {
-        window.failSave = false;
-        throw new Error('Synthetic connection loss');
-      }
-      const response = await fetchReal(path, init);
-      if (init?.method === 'PATCH' && response.ok && window.shortReceipt) {
-        window.shortReceipt = false;
-        return new Response('{"id":', { status: 200 });
-      }
-      return response;
-    };
-  })()`);
   await change("#input", "Unsent workshop note", "input");
   await browser.evaluate(`${select("#branches-tab")}.focus()`);
   await browser.key("ArrowLeft");
-  await until(() => text("#schedule-overview-status"), result => result.includes("Synthetic summary outage"));
+  await until(() => text(side), result => result.includes("2 pending · Next"));
   await browser.key("ArrowLeft");
   assert.equal(await browser.evaluate(svg), edge, "showing the tree again preserves its SVG geometry");
   await browser.key("ArrowLeft");
-  await until(() => text(side), result => result.includes("2 pending · Next"));
   assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('${side} a')].map(a => a.getAttribute('href'))`), [`#${garden.id}`, `#${root.id}`]);
   await screenshot("scheduled-prompt-sidebar.png");
   const calls = faux.state.callCount;
@@ -2726,12 +2669,12 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   assert.equal(await browser.evaluate("location.hash"), `#${root.id}`);
   assert.equal(await value("#input"), "Unsent workshop note");
   assert.match(await text("#schedules-branch"), new RegExp(`Branch #${garden.id} · Garden planning`));
-  const editOnce = `[data-edit-job="${one}"]`;
+  const editOnce = `[data-key="edit-${one}"]`;
   await activate(browser, editOnce);
   assert.equal(await browser.evaluate("document.activeElement.id"), "schedule-edit-prompt");
-  assert.equal(await value("#schedule-edit-local"), "2030-11-03T01:30:20.123");
+  assert.equal(await value("#schedule-edit-local"), "2030-11-03T01:30");
   assert.equal(await value("#schedule-edit-zone"), zone);
-  assert.equal(await value("#schedule-edit-prompt"), "  Check seeds.\n\nCheck pots.  ");
+  assert.equal(await value("#schedule-edit-prompt"), onePrompt);
   const { edit } = (await host.listSchedules(branch)).jobs.find(job => job.id === one)!;
   await host.editSchedule(branch, one, { revision: edit!.revision, content: "Updated from another tab." });
   await change("#schedule-edit-prompt", "My unsaved edit.");
@@ -2743,30 +2686,19 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   assert.equal(await browser.evaluate(`${select("#schedule-editor")}.open`), true);
   await browser.evaluate("window.confirm = () => true");
   await browser.key("Escape");
-  await until(() => browser.evaluate(`!${select("#schedule-editor")}.open && ${select(editOnce)}.ariaDisabled === 'false'`));
+  assert.equal(await browser.evaluate(`${select("#schedule-editor")}.open`), false);
+  await until(() => text("#schedule-jobs"), result => result.includes("Updated from another tab."));
   await activate(browser, editOnce);
   assert.equal(await value("#schedule-edit-prompt"), "Updated from another tab.");
-  await change("#schedule-edit-prompt", "Check the seed inventory before ordering more.");
-  await browser.evaluate("window.failSave = true");
-  await activate(browser, "#schedule-edit-save");
-  await until(() => text("#schedule-edit-status"), result => result.includes("Synthetic connection loss"));
-  assert.equal(await value("#schedule-edit-prompt"), "Check the seed inventory before ordering more.");
-  await activate(browser, "#schedule-edit-save");
-  await until(() => text("#schedules-status"), result => result.includes(`Schedule #${one} saved`));
-  assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === one)?.dueAt, oneAt);
-  await activate(browser, editOnce);
   const savedPrompt = "Check the seed inventory before ordering more.\nCount the spare trays too.";
   await change("#schedule-edit-prompt", savedPrompt);
-  await browser.evaluate("window.shortReceipt = true");
   await activate(browser, "#schedule-edit-save");
-  await until(() => text("#schedule-edit-status"), result => result.includes("Could not confirm the save"));
-  assert.equal(await browser.evaluate(`${select("#schedule-editor")}.open`), true);
-  assert.equal(await value("#schedule-edit-prompt"), savedPrompt);
-  assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === one)?.content, savedPrompt, "the save committed even though the browser lost the receipt");
-  await browser.key("Escape");
+  await until(() => text("#schedules-status"), result => result.includes(`Schedule #${one} saved`));
+  const saved = (await host.listSchedules(branch)).jobs.find(job => job.id === one);
+  assert.deepEqual([saved?.content, saved?.dueAt], [savedPrompt, oneAt], "a prompt-only edit keeps the instant, here in a repeated hour");
   await until(() => text("#schedule-jobs"), result => result.includes("Count the spare trays too."));
 
-  await activate(browser, `[data-edit-job="${series}"]`);
+  await activate(browser, `[data-key="edit-${series}"]`);
   assert.match(await text("#schedule-editor-branch"), /Garden planning/);
   assert.equal(await value("#schedule-edit-pattern"), "weekdays");
   await change("#schedule-edit-pattern", "once");
@@ -2780,11 +2712,11 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   await until(() => text("#schedules-status"), result => result.includes(`Schedule #${series} saved`));
   const revised = (await host.listSchedules(branch)).jobs.find(job => job.id === series)!;
   assert.equal(revised.dueAt, Date.parse("2030-11-04T15:00:00Z"));
-  const focusedEdit = () => browser.evaluate<string>("document.activeElement.dataset.editJob");
-  assert.equal(await focusedEdit(), String(series));
+  const focusedEdit = () => browser.evaluate<string>("document.activeElement.dataset.key");
+  assert.equal(await focusedEdit(), `edit-${series}`);
   await host.editSchedule(branch, series, { revision: revised.edit!.revision, content: "Check the plan after the weekend." });
   await until(() => text("#schedule-jobs"), result => result.includes("Check the plan after the weekend."), 15_000);
-  assert.equal(await focusedEdit(), String(series), "polling keeps focus on the Manage dialog's edit action");
+  assert.equal(await focusedEdit(), `edit-${series}`, "polling keeps focus on the Manage dialog's edit action");
   assert.equal(faux.state.callCount, calls);
   assert.equal((await host.branch(branch)).busy, true);
   await activate(browser, "#schedules-close");
@@ -2813,7 +2745,7 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   await activate(browser, "#schedule-edit-save");
   await until(() => text("#schedules-status"), result => result.includes(`Schedule #${one} saved`));
   assert.equal((await host.listSchedules(branch)).jobs.find(job => job.id === one)?.recurrence?.pattern, "daily");
-  await activate(browser, `[data-job="${series}"]`);
+  await activate(browser, `[data-key="cancel-${series}"]`);
   await until(() => text("#schedule-jobs"), result => result.includes(`Cancelled · #${series}`));
   await activate(browser, "#schedules-close");
   assert.equal(await browser.evaluate(`${select("#menu")}.ariaExpanded`), "true");

@@ -17,7 +17,7 @@ import { schedulePatch, scheduleRequestPrefix } from "./schedules.ts";
 import { transcriptPage } from "./transcript.ts";
 import { attachmentEntry, uploadIds, uploadName } from "./uploads.ts";
 import { brandAssets, brandFontPaths, brandHeaders } from "./web/brand.ts";
-import { attachmentHeader, attachmentNameHeader, attachmentTimeoutMs, entryAttachments, scheduledPromptBytes } from "./web/shared.ts";
+import { attachmentHeader, attachmentNameHeader, attachmentTimeoutMs, entryAttachments } from "./web/shared.ts";
 
 const defaultPage = 50;
 const maxPage = 100;
@@ -310,9 +310,6 @@ async function handleHttp(
   }
   const schedules = /^\/api\/conversations\/(root|[1-9]\d*)\/schedules(?:\/([1-9]\d*))?$/.exec(pathname);
   if (schedules || pathname === "/api/schedules") {
-    if (req.url !== pathname) throw new HttpError(404, "Not found");
-    const site = req.headers["sec-fetch-site"];
-    if (site === "cross-site" || site === "same-site") throw new HttpError(403, "Schedules are same-origin only");
     if (!schedules) {
       requireMethod(req, res, "GET");
       sendJson(res, 200, await agent.scheduleSummary());
@@ -325,13 +322,8 @@ async function handleHttp(
     if (!job) sendJson(res, 200, await agent.listSchedules(target));
     else {
       const id = positiveInt(job, "schedule ID")!;
-      if (req.method === "PATCH") {
-        if (req.headers.origin !== origin || (site !== undefined && site !== "same-origin")) {
-          throw new HttpError(403, "Schedule editing requires a same-origin request");
-        }
-        const patch = schedulePatch(await jsonBody(req, scheduledPromptBytes * 6 + 1024));
-        sendJson(res, 200, await agent.editSchedule(target, id, patch));
-      } else sendJson(res, 200, await agent.cancelSchedule(target, id));
+      if (req.method === "PATCH") sendJson(res, 200, await agent.editSchedule(target, id, schedulePatch(await jsonBody(req))));
+      else sendJson(res, 200, await agent.cancelSchedule(target, id));
     }
     return;
   }
@@ -362,7 +354,7 @@ async function handleHttp(
       sendJson(res, 202, { notice: await agent.appCommand(conversation, command) });
       return;
     }
-    const submission = await agent.submit(conversation, draft, undefined, files, true);
+    const submission = await agent.submit(conversation, draft, undefined, files);
     sendJson(res, 202, { submissionId: submission.id });
   } else if (action === "abort") {
     await agent.abort(conversation);

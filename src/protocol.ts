@@ -7,9 +7,6 @@ import type { RunOutcome } from "./pi-run.ts";
 export { appEntryKind, isOwnMessage, operatorNotice, piChildLog, piChildLogs, piRunApiPath, piRunId, piRunInspectionHeader,
   scheduledPromptLabel, upgradeEntryKind } from "./web/shared.ts";
 
-/** A user-role message supplied by the model as a fork's first prompt, not an operator submission. */
-export const agentForkEntryKind = "aipatty.agent-fork-prompt";
-
 /** Non-safelisted marker: an ordinary browser form cannot send it. */
 export const shutdownHeader = "x-aipatty-shutdown";
 
@@ -174,16 +171,6 @@ export function applyUpdate(
 ): Extract<StreamFrame, { type: "state" }> {
   const { appended, ...rest } = update;
   return { ...state, ...rest, type: "state", entries: [...state.entries, ...appended] };
-}
-
-/** Also escape DEL and C1, which JSON.stringify leaves literal in receipts a terminal may display. */
-export function jsonWithEscapedControls(value: object | string): string {
-  return JSON.stringify(value).replace(/[\x7f-\x9f]/g, ch => `\\u00${ch.charCodeAt(0).toString(16)}`);
-}
-
-/** Show control characters unambiguously and without executing terminal escapes; leave normal multiline text alone. */
-export function escapedControlText(text: string): string | undefined {
-  if (/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(text)) return jsonWithEscapedControls(text);
 }
 
 /** Extract visible text without printing reasoning, tool calls, or images. */
