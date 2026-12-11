@@ -1124,6 +1124,27 @@ test("restart reaps archived one-shot and recurring sleepers when the process st
   assert.deepEqual((await scheduled(archived)).map(entry => entry.data), [{ scheduleId: series.id, dueAt }]);
 });
 
+test("restart cancels and reaps pending work from a branch archived by an older release", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const config = fauxConfig(await fixture(t));
+  const first = await openHost(config, time.options);
+  const branch = (await first.conversation(String((await first.newBranch("Archived in older release")).id)))!;
+  const once = await schedule(branch, "archive-during-downgrade", start + day);
+  try {
+    await time.armed(once.dueAt);
+    // Before schedules, the archive operation wrote only the BranchDoc flag.
+    await branch.commit(async tx => { (await tx.doc(BranchDoc, branch.id)).archived = true; }, ctx);
+  } finally { await first.close(); }
+
+  const second = await openHost(config, time.options);
+  t.after(() => second.close());
+  const archived = (await second.conversation(String(branch.id)))!;
+  assert.equal((await second.harness.waitForTask(once.id, ctx)).state.outcome?.status, "aborted");
+  assert.equal((await status(second, archived, once.id, "cancelled")).cancelledAt, start);
+  assert.deepEqual((await second.scheduleSummary()).branches, []);
+  assert.deepEqual(await scheduled(archived), []);
+});
+
 test("recurring upgrade and model gates roll forward, and an upgrade candidate defers decisions until committed", { timeout: 25_000 }, async t => {
   const time = clock();
   const config = fauxConfig(await fixture(t));

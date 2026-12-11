@@ -488,7 +488,7 @@ async function openOwnedHost(config: Config, {
     function recoverRetired() {
       if (checkingRetired || harnessClosing) return;
       checkingRetired = true;
-      void harness.commit(retiredSchedules, ctx).then(ids => ids.forEach(cleanRetired), logCleanup)
+      void harness.commit(tx => retiredSchedules(tx, now()), ctx).then(ids => ids.forEach(cleanRetired), logCleanup)
         .finally(() => { checkingRetired = false; });
     }
     async function cancelInBranch(target: Conversation, id: number, call?: Parameters<typeof cancelSchedule>[3], context = ctx) {

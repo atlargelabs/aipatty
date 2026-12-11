@@ -2769,7 +2769,10 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   await activate(browser, `[data-edit-job="${series}"]`);
   assert.match(await text("#schedule-editor-branch"), /Garden planning/);
   assert.equal(await value("#schedule-edit-pattern"), "weekdays");
+  await change("#schedule-edit-pattern", "once");
+  assert.equal(await browser.evaluate(`${select("#schedule-edit-start")}.willValidate`), false, "a hidden date must not block a one-time save");
   await change("#schedule-edit-pattern", "weekly");
+  assert.equal(await browser.evaluate(`${select("#schedule-edit-start")}.willValidate`), true);
   await change("#schedule-edit-weekday", "Monday");
   await change("#schedule-edit-clock", "10:00");
   await screenshot("scheduled-prompt-editor.png");

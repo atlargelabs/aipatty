@@ -145,8 +145,12 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
             const existing = await tx.submissionByRequest(conversationId, key);
             const doc = await tx.doc(BranchDoc, conversationId);
             // One-shot admission wins over cancellation, even if its turn was aborted or never posted.
-            if ((!rule && existing) || doc.archived) {
+            if (!rule && existing) {
               await rememberOutcomes(tx, doc, [{ id: job.id, at: now }]);
+              return terminal();
+            }
+            if (doc.archived) {
+              await recordCancellation(tx, job, source, doc, now);
               return terminal();
             }
             if (now < dueAt) return sleepUntil(dueAt);
@@ -272,12 +276,15 @@ async function isPending(tx: Tx, job: Job, source: SourceState) {
       || !await tx.submissionByRequest(job.conversationId, requestId(logicalId(job))));
 }
 
-/** Reclaim jobs left by a crash after the durable edit/cancel decision but before their abort mark. */
-export async function retiredSchedules(tx: Tx) {
+/** Reclaim jobs left before their abort mark, including branches archived by an older release. */
+export async function retiredSchedules(tx: Tx, now: number) {
   const ids: TaskId[] = [];
   for await (const job of unmarkedJobs(tx)) {
     const source = await tx.doc(Source, job.input.key, null);
     if (isRetired(job, source)) ids.push(job.id);
+    else if ((await tx.doc(BranchDoc, job.conversationId)).archived && (await markCancelled(tx, job, now)).status === "cancelled") {
+      ids.push(job.id);
+    }
   }
   return ids;
 }
@@ -592,13 +599,16 @@ export function editSchedule(task: ScheduleTask, branch: Conversation, id: numbe
   }, context);
 }
 
+async function recordCancellation(tx: Tx, job: Job, source: SourceState, doc: BranchState, now: number) {
+  source.cancelledAt = now;
+  await rememberOutcomes(tx, doc, [{ id: job.id, at: now }]);
+}
+
 async function markCancelled(tx: Tx, job: Job, now: number, authorizePending?: () => Promise<void>): Promise<Schedule> {
   const current = await view(tx, job, now);
   if (current.status !== "pending") return current;
   await authorizePending?.();
-  const source = await tx.doc(Source, job.input.key, null);
-  source.cancelledAt = now;
-  await rememberOutcomes(tx, await tx.doc(BranchDoc, job.conversationId), [{ id: job.id, at: now }]);
+  await recordCancellation(tx, job, await tx.doc(Source, job.input.key, null), await tx.doc(BranchDoc, job.conversationId), now);
   return { ...current, status: "cancelled", late: false, cancelledAt: now };
 }
 

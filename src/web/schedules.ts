@@ -373,6 +373,9 @@ export function scheduleControls({ api, current, followBranch }: {
     $("schedule-edit-recurrence").hidden = once;
     $("schedule-edit-local-field").hidden = $("schedule-edit-offset-field").hidden = !once;
     $("schedule-edit-weekday-field").hidden = !weekly;
+    clock.disabled = start.disabled = once;
+    local.disabled = offset.disabled = !once;
+    weekday.disabled = !weekly;
     weekday.required = weekly;
     clock.required = !once;
     local.required = once;
