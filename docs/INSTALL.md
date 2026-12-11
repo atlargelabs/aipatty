@@ -273,7 +273,9 @@ up to 96 KiB of UTF-8 extract; the result shows requested and final URLs and up 
 its `artifactId` and `nextOffset` as `artifactId` and `offset` to `web_fetch_read` in that branch. Only the latest
 32 in-memory artifacts are kept, for up to 30 minutes or until restart. The preview and any chunks the assistant
 reads can remain in history. Paywalls, non-HTML files, long interactive flows and pages exceeding the caps are
-not covered.
+not covered. Fetch runs active page code: it does not guarantee that a site will make only read-only requests.
+The worker filters GET/HEAD on the main target, but other browser targets can issue requests to public sites
+through the proxy. The externally enforced restriction is on destinations and traffic, not HTTP methods inside TLS.
 
 **Privacy and rollback:** Search and fetch arguments, results and read chunks can be retained in SQLite and its
 backups and sent to the chat model as tool evidence. The search provider receives the query, the fetch proxy

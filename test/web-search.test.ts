@@ -241,9 +241,10 @@ test("OAuth refresh outages are retryable without a re-login or search request",
   const { config, models } = await setup(t);
   const initial = JSON.stringify({ openai: { ...credential(), expires: 0 } });
   await writeFile(config.authFile, initial);
-  for (const status of [429, 503]) {
+  for (const status of [429, 503, "reset"] as const) {
     const fetch = t.mock.method(globalThis, "fetch", async (url: URL | Request | string) => {
       assert.equal(url, tokenUrl);
+      if (status === "reset") throw new TypeError("fixture-secret");
       return new Response("fixture-secret", { status });
     });
     try {
@@ -273,7 +274,7 @@ test("OAuth refresh rejects redirect replay, oversized responses and invalid gra
       return Response.json({ access_token: "fixture-secret", refresh_token: "fixture-secret", scope: "openid", expires_in: 3600 });
     });
     try {
-      await assert.rejects(searchWeb({ query: "query" }, model, models), fails("auth"));
+      await assert.rejects(searchWeb({ query: "query" }, model, models), fails(typeof attempt === "number" ? "refresh" : "auth"));
       assert.equal(fetch.mock.callCount(), 1);
       assert.equal(directedToAnotherHost, false);
       assert.equal(await readFile(config.authFile, "utf8"), initial);

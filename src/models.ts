@@ -114,6 +114,10 @@ export class ChatGPTRefreshHttpError extends Error {
   }
 }
 
+export class ChatGPTRefreshTransportError extends Error {
+  constructor() { super("Could not reach the pinned ChatGPT OAuth token endpoint"); }
+}
+
 // Pi 1.6's ChatGPT refresh follows redirects, which can resend the refresh token on a 307/308. Override only the
 // exchange; Pi Models still double-checks expiry under the credential lock and persists the rotated token.
 async function refreshChatGPT(credential: OAuthCredential, signal: AbortSignal): Promise<OAuthCredential> {
@@ -125,7 +129,7 @@ async function refreshChatGPT(credential: OAuthCredential, signal: AbortSignal):
     body: new URLSearchParams({
       grant_type: "refresh_token", client_id: clientId, refresh_token: refresh, resource: CHATGPT_RESPONSES_BASE_URL,
     }),
-  });
+  }).catch(() => { throw new ChatGPTRefreshTransportError(); });
   if (!response.ok || !response.body) {
     void response.body?.cancel().catch(() => {});
     throw new ChatGPTRefreshHttpError(response.status);
@@ -136,8 +140,8 @@ async function refreshChatGPT(credential: OAuthCredential, signal: AbortSignal):
   let bytes = 0;
   try {
     for (;;) {
-      signal.throwIfAborted();
-      const { done, value } = await reader.read();
+      if (signal.aborted) throw new ChatGPTRefreshTransportError();
+      const { done, value } = await reader.read().catch(() => { throw new ChatGPTRefreshTransportError(); });
       if (done) break;
       bytes += value.byteLength;
       if (bytes > MAX_TOKEN_RESPONSE_BYTES) throw new Error("ChatGPT OAuth token response is too large");

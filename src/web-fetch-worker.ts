@@ -115,7 +115,7 @@ async function render(url: string, proxy: string, executablePath: string, extrac
       if (tooMany) budget.abort();
       const blocked = signal.aborted || !fetchUrl(request.url()) || !["GET", "HEAD"].includes(request.method())
         || (snapshot && request.isNavigationRequest() && request.frame() === page.mainFrame());
-      // Do not import caller cookies or headers. Strip these even from requests after the page has run scripts.
+      // Defense in depth for this target, not a browser-wide method/header policy. The unit has no caller state.
       const headers = request.headers();
       for (const name of ["authorization", "cookie", "proxy-authorization"]) delete headers[name];
       void (blocked ? request.abort() : request.continue({ headers })).catch(() => {});

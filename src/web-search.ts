@@ -1,6 +1,6 @@
 import type { Models } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
-import { CHATGPT_RESPONSES_BASE_URL, ChatGPTRefreshHttpError } from "./models.ts";
+import { CHATGPT_RESPONSES_BASE_URL, ChatGPTRefreshHttpError, ChatGPTRefreshTransportError } from "./models.ts";
 import { cleanWebText, MAX_WEB_SOURCES, safeWebLink } from "./web/shared.ts";
 
 export const WEB_SEARCH_MAX_QUERY = 2_000;
@@ -232,6 +232,7 @@ export async function searchWeb(
     const auth = await models.getAuth("openai", { signal: requestSignal }).catch((error: unknown) => {
       // Pi Models wraps OAuth exchange failures. Read only our typed HTTP status, never the provider body.
       const cause = error instanceof Error ? error.cause : undefined;
+      if (cause instanceof ChatGPTRefreshTransportError) throw new WebSearchError("refresh");
       if (cause instanceof ChatGPTRefreshHttpError) {
         if (cause.status === 429) throw new WebSearchError("rate");
         if (cause.status === 408 || cause.status >= 500) throw new WebSearchError("refresh");
