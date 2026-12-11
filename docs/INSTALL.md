@@ -13,6 +13,8 @@ to the server's no-flag defaults. Use a dedicated directory, not the home direct
 
 - An existing standard macOS service account, called `aipatty` here, with its own writable home and none of
   Steve's credentials. Node 26 or newer, Git and `gh` must already be accessible to that account.
+  The Node build must include `Temporal`, which scheduled prompts use: `node -p 'typeof Temporal'` prints `object`.
+  Homebrew's Node 26.0.0 does not include it; the nodejs.org 26.13 build does.
 - **Optional machine provisioning:** if a new account or system-wide tools are needed, arrange that separately
   with the machine owner; it may require a macOS administrator. It is not part of the manual app install below,
   which needs neither `sudo` nor a macOS administrator account. No administrator provisions the install root.
@@ -272,26 +274,26 @@ or send the server `SIGTERM`. These all use the same cleanup; see [CLI shutdown 
 
 ## Scheduled prompts
 
-There is no setup or separate process. Scheduling uses the existing `aipatty.sqlite` and normal conversation
-backup; no browser, cron, launchd or wake configuration is needed. **Schedules** in the branch sidebar/drawer
-shows pending work across branches. **Manage** opens that branch's dialog without switching chat; **⋯ → Schedules**
-opens the same dialog for the current branch. It shows pending, overdue, admitted and skipped work. An overdue
-one-shot can still be edited; changing only the prompt leaves its original due time. It waits for recovery if
-its model is unavailable (the scheduler checks again about every 30 seconds while running). Cancel a still-pending
-one-shot first if you want to send it manually.
-A recurring series skips slots more than one minute late, rather than replaying work missed during downtime.
-If a schedule is marked **Failed**, it will not run again. Look up its task ID in server stderr (`$ROOT/upgrade/server.log`
-for a supervisor-started server), then make a fresh request in chat if needed.
+There is no setup and no separate process: schedules live in `aipatty.sqlite` and are backed up with it. They need
+a Node build with `Temporal` (see [Prerequisites](#prerequisites-and-separate-provisioning)); the health check refuses to commit an upgrade
+on one without it.
 
-An upgrade candidate does not dispatch or advance schedules, or accept schedule changes, until the upgrade commits.
-A manual downgrade that keeps the current database but runs a release without scheduling cannot manage pending jobs;
-it may count them as busy and refuse `/upgrade`. Return to a scheduling-capable release manually. One-shots still
-pending can queue on return; recurring schedules roll forward past missed slots.
+The scheduler looks at the clock when a timer fires and about every 30 seconds, so a prompt due while the machine
+slept runs shortly after it wakes. A one-time prompt that is overdue waits for the server and for its branch's
+model, then runs. A series skips what it missed.
+
+If a schedule is marked **Failed**, it will not run again. Look up the task ID it shows in server stderr
+(`$ROOT/upgrade/server.log` for a supervisor-started server), then ask for the schedule again in chat.
+
+An upgrade candidate does not run or change schedules until the upgrade commits. A manual downgrade to a release
+without scheduling that keeps the current database cannot manage pending schedules, and may count them as busy
+and refuse `/upgrade`. Return to a scheduling-capable release by hand; overdue one-time prompts then run and
+series roll forward.
 
 To regenerate the synthetic Chrome captures from the project checkout (no live data or provider login):
 
 ```sh
-SCHEDULE_SCREENSHOTS="$PWD/docs/screenshots" node --test --test-name-pattern='chat reviews schedules|schedule sidebar routes' test/page.test.ts
+SCHEDULE_SCREENSHOTS="$PWD/docs/screenshots" node --test --test-name-pattern='chat schedules at once|schedule sidebar routes' test/page.test.ts
 ```
 
 ## Gym pilot

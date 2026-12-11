@@ -6,7 +6,7 @@ import {
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { thinkingLevels, type BranchInfo } from "./branches.ts";
 import type { AgentHost } from "./host.ts";
-import { agentForkEntryKind, escapedControlText, messageText, scheduledPromptLabel } from "./protocol.ts";
+import { messageText, scheduledPromptLabel } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
 import { entryAttachments } from "./web/shared.ts";
 
@@ -92,10 +92,7 @@ export function treeExtension(getHost: () => AgentHost) {
       if (args.query !== undefined) {
         const { matches, before } = await awaitWithContext(host.search(conversation, args.query, { limit, before: args.before }), context);
         if (!matches.length) return text(`No matches for "${args.query}" in branch ${conversation.id}.`);
-        const lines = matches.map(({ entryId, label, role, excerpt }) => {
-          const shown = label ? escapedControlText(excerpt) ?? excerpt : excerpt;
-          return `[${entryId}] ${label ?? role}: ${shown}`;
-        });
+        const lines = matches.map(match => `[${match.entryId}] ${match.label ?? match.role}: ${match.excerpt}`);
         if (before !== null) lines.push(`More matches may be older: continue with before=${before}.`);
         return text(lines.join("\n"));
       }
@@ -107,11 +104,9 @@ export function treeExtension(getHost: () => AgentHost) {
           let body = messageText(message);
           const files = message.role === "user" ? entryAttachments(entry).length : 0;
           if (!body && !files) continue;
-          const label = scheduledPromptLabel(entry, message.role);
-          if (label) body = escapedControlText(body) ?? body;
           if (body.length > maxEntryText) body = `${body.slice(0, maxEntryText)}… (${body.length - maxEntryText} more characters)`;
           if (files) body += `${body ? " " : ""}[${files} attached ${files === 1 ? "file" : "files"}]`;
-          lines.push(`[${entry.id}] ${label ?? message.role}: ${body}`);
+          lines.push(`[${entry.id}] ${scheduledPromptLabel(entry, message.role) ?? message.role}: ${body}`);
         }
       }
       return text(lines.length ? lines.join("\n") : `Branch ${conversation.id} has no messages${args.before ? " before that entry" : ""}.`);
@@ -146,7 +141,7 @@ export function treeExtension(getHost: () => AgentHost) {
       if (args.message === undefined) return text(summary);
       try {
         const conversation = (await host.conversation(String(created.id)))!;
-        await queued(host.submit(conversation, { type: "input", content: args.message, entry: { kind: agentForkEntryKind } }, context), context);
+        await queued(host.submit(conversation, { type: "input", content: args.message }, context), context);
       } catch (error) {
         context.abortSignal?.throwIfAborted();
         throw new Error(`${summary} First message admission failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });

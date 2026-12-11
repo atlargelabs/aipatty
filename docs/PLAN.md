@@ -202,8 +202,7 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   It is not an interactive terminal.
   Add a Gmail switch when Gmail ships. The
   transcript is drawn by [the card pipeline](WEB-CARDS.md), an ordered list of pure steps that later features add to.
-  A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math;
-  scheduled user prompts are labelled and rendered as literal text.
+  A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math.
   Markdown can link to external HTTP(S) URLs, canonical `/pages/<id>/` paths, and `/apps/<id>` entry points
   (with or without the trailing slash) without embedding them. Absolute internal URLs with those exact paths
   on the browser's current origin render as the same relative links.
@@ -220,14 +219,15 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   the same Durable transaction as admission. Files promote to the globally unique entry ID on placement;
   download and the agent's local path lookup check the message's branch ancestry.
   See [retention and limits](INSTALL.md#chat-attachments).
-- **Scheduled prompts:** chat prepares an immutable review and requires a later, matching operator reply before
-  arming. The sidebar shows pending schedules across branches without downloading their prompts. The branch
-  dialog lists, edits and cancels without a model turn. A schedule keeps its logical ID and one active background
-  Durable task. Edits update its definition and cursor in SQLite; moving a parked run earlier atomically puts a
-  replacement task in the outstanding index. A superseded task cannot admit even before cleanup, which is retried
-  on startup and during normal work. Recurrence admits a normal follow-up with a logical-ID/slot request ID in
-  the same commit that advances the cursor. No browser creation, backfill, fork inheritance, OS scheduling,
-  attachments or external notifications.
+- **Scheduled prompts:** the `schedule_prompt` tool saves and arms a schedule in the turn that asks for it; there
+  is no confirmation step, and a scheduled turn may schedule more. The sidebar shows pending schedules across
+  branches, and the branch dialog lists, edits and cancels them without a model turn. A schedule is one background
+  Durable task that sleeps until its next run, plus a record of what it is now: prompt, time, zone and pattern. An
+  edit changes the record; only moving a run earlier than the task's wake creates a replacement task, under the
+  same schedule ID. A task that is cancelled or replaced never admits, even if its abort was lost, because it
+  checks the record when it wakes. An occurrence is admitted as a normal follow-up in the same commit that
+  advances the schedule, keyed by schedule and slot, so a restart neither loses nor repeats it. No browser
+  creation, backfill, fork inheritance, OS scheduling, attachments or external notifications.
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
   must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match,

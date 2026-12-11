@@ -221,7 +221,6 @@ main {
 .schedule-row-heading > button, .schedule-row-actions { margin-inline-start: auto; }
 .schedule-row-actions, .schedule-edit-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .schedule-dialog button { min-height: 36px; }
-.schedule-dialog button[aria-disabled="true"] { opacity: .62; cursor: default; }
 #schedules-status:empty, #schedule-edit-status:empty { margin: 0; }
 #schedule-edit-fields { min-inline-size: 0; padding: 0; border: 0; margin: 12px 0; }
 #schedule-edit-fields label:not([hidden]) { display: grid; gap: 2px; margin-block: 8px; font-weight: 600; }

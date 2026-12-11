@@ -15,13 +15,15 @@ export const scheduleHorizonMs = 366 * 24 * 60 * 60 * 1000;
 // Persisted weekday numbers match ISO dayOfWeek: Monday = 1, Sunday = 7.
 export const scheduleWeekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 
-export const scheduleStatuses = ["pending", "queued", "submitted", "not_posted", "cancelled", "failed"] as const;
 export type Schedule = {
   id: number;
   branchId: number;
   content: string;
+  /** The next run, or the only one: epoch milliseconds on a whole minute. */
   dueAt: number;
-  status: typeof scheduleStatuses[number];
+  /** The IANA zone its local times are in. */
+  zone: string;
+  status: "pending" | "queued" | "submitted" | "not_posted" | "cancelled" | "failed";
   late: boolean;
   admittedAt?: number;
   cancelledAt?: number;
@@ -29,8 +31,10 @@ export type Schedule = {
   entryId?: number;
   unanswered?: boolean;
   taskId?: number;
+  /** A series' pattern in words. */
   displayTime?: string;
-  edit?: { revision: string; local: string; zone: string; offset: string };
+  /** Present while editable: `local` is `dueAt` in `zone`, as `YYYY-MM-DDTHH:mm`. */
+  edit?: { revision: string; local: string };
   recurrence?: { pattern: "daily" | "weekdays" | "weekly"; weekday?: number; time: string; zone: string; startDate?: string };
   last?: {
     dueAt: number;
@@ -41,20 +45,10 @@ export type Schedule = {
 };
 
 export type ScheduleSummary = { id: number; title: string; count: number; dueAt: number; late: boolean };
-export type ScheduleEditTime =
-  | { kind: "local"; local: string; zone: string; offset?: string }
-  | { kind: "recurring"; pattern: "daily" | "weekdays" | "weekly"; weekday?: typeof scheduleWeekdays[number];
-    time: string; zone: string; startDate?: string };
-
-export function scheduledFor(entry: Pick<EntryRecord, "kind" | "data">): number | undefined {
-  const { kind, data } = entry;
-  if (kind === scheduledEntryKind && data && typeof data === "object" && !Array.isArray(data)
-    && typeof data.dueAt === "number" && Number.isFinite(data.dueAt)) return data.dueAt;
-}
 
 /** Display provenance without replacing the stored message's user role. */
-export function scheduledPromptLabel(entry: Pick<EntryRecord, "kind" | "data">, role: string): string | undefined {
-  if (role === "user" && scheduledFor(entry) !== undefined) return "Scheduled prompt";
+export function scheduledPromptLabel(entry: Pick<EntryRecord, "kind">, role: string): string | undefined {
+  if (role === "user" && entry.kind === scheduledEntryKind) return "Scheduled prompt";
 }
 
 const MiB = 1024 * 1024;

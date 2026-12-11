@@ -4,7 +4,7 @@ import { on } from "node:events";
 import WebSocket, { type RawData } from "ws";
 import { LOOPBACK, readFaux, readPort } from "./config.ts";
 import type { BranchInfo, SearchMatch } from "./branches.ts";
-import { escapedControlText, failureText, messageText, operatorNotice, scheduledPromptLabel, shutdownHeader, upgradeCommand,
+import { failureText, messageText, operatorNotice, scheduledPromptLabel, shutdownHeader, upgradeCommand,
   type ConversationPage, type StreamFrame } from "./protocol.ts";
 import { branchLine } from "./tools.ts";
 
@@ -97,9 +97,7 @@ async function log(base: URL, root: string, limit?: number): Promise<void> {
     if (notice) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${notice.label}: ${notice.text}`);
     for (const message of entry.model ?? []) {
       const text = messageText(message);
-      const scheduled = scheduledPromptLabel(entry, message.role);
-      const shown = scheduled ? escapedControlText(text) ?? text : text;
-      if (text) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${scheduled ?? message.role}: ${shown}`);
+      if (text) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${scheduledPromptLabel(entry, message.role) ?? message.role}: ${text}`);
     }
   }
 }
@@ -179,10 +177,7 @@ async function main(): Promise<void> {
     const query = new URLSearchParams({ q: rest[2], ...(limit ? { limit: String(limit) } : {}) });
     const { matches } = await request<{ matches: SearchMatch[] }>(base, `${conversationPath(rest[1])}/search?${query}`);
     if (!matches.length) console.log("No matches");
-    for (const { entryId, label, role, excerpt } of matches) {
-      const shown = label ? escapedControlText(excerpt) ?? excerpt : excerpt;
-      console.log(`[${entryId}] ${label ?? role}: ${shown}`);
-    }
+    for (const match of matches) console.log(`[${match.entryId}] ${match.label ?? match.role}: ${match.excerpt}`);
   } else {
     throw new Error(usage);
   }

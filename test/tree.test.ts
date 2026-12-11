@@ -602,22 +602,6 @@ test("CLI lists, reads, searches, forks and renames branches, and sends to one",
   };
   assert.ok((await readBranch()).includes(line));
   assert.ok((await readBranch("sample trays")).includes(line));
-
-  const controlled = "Inspect the trays\r\u001b[2KCheck the labels";
-  const { id: entryId } = await branch.commit(tx => tx.appendEntry(branch.id, { kind: scheduledEntryKind,
-    data: { scheduleId: 2, dueAt: Date.now() }, model: [{ role: "user", content: controlled, timestamp: Date.now() }],
-  }), ctx);
-  const safe = 'Scheduled prompt: "Inspect the trays\\r\\u001b[2KCheck the labels"';
-  assert.ok((await cli("--branch", id, "log")).stdout.split("\n").includes(safe));
-  const safeLine = `[${entryId}] ${safe}`;
-  const safeExcerpt = `[${entryId}] Scheduled prompt: "Inspect the trays \\u001b[2KCheck the labels"`;
-  assert.ok((await cli("branches", "read", id)).stdout.split("\n").includes(safeLine));
-  assert.equal((await cli("branches", "search", id, "Inspect the trays")).stdout, `${safeExcerpt}\n`);
-  assert.ok((await readBranch()).includes(safeLine));
-  assert.ok((await readBranch("Inspect the trays")).includes(safeExcerpt));
-  const log = (await cli("log")).stdout;
-  assert.ok(log.includes(safeLine) && log.includes(safeExcerpt));
-  assert.ok(!log.includes("\u001b"), "logging read_branch results must not send scheduled terminal escapes to stdout");
 });
 
 test("interrupted work on a branch with an unavailable model blocks only until that branch switches", { timeout: 20_000 }, async t => {
