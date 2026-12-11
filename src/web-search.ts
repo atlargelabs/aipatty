@@ -1,6 +1,6 @@
 import type { Models } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
-import { CHATGPT_RESPONSES_BASE_URL } from "./models.ts";
+import { CHATGPT_RESPONSES_BASE_URL, ChatGPTRefreshHttpError } from "./models.ts";
 import { cleanWebText, MAX_WEB_SOURCES, safeWebLink } from "./web/shared.ts";
 
 export const WEB_SEARCH_MAX_QUERY = 2_000;
@@ -14,7 +14,8 @@ const SEARCH_TIMEOUT_MS = 45_000;
 const errors = {
   query: `Enter a web search query of 1–${WEB_SEARCH_MAX_QUERY} characters.`,
   unsupported: "Web search needs an OpenAI Responses model that supports native search with ChatGPT sign-in. Run 'aipatty models' and select one with 'aipatty model set <modelId>'.",
-  auth: "Web search needs a valid ChatGPT subscription login. Sign in with the pi CLI and try again.",
+  auth: "Web search needs a valid ChatGPT subscription login. Run 'auth login openai' in the configured Pi CLI and try again.",
+  refresh: "ChatGPT's sign-in service is temporarily unavailable. Try web search again later.",
   billing: "ChatGPT does not have quota or plan access for web search. Check your ChatGPT plan and usage; no API key fallback was used.",
   rate: "ChatGPT has reached a usage or rate limit. Check https://chatgpt.com/settings/usage or try again later.",
   cancelled: "Web search was cancelled.",
@@ -228,7 +229,15 @@ export async function searchWeb(
   const requestSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
   try {
     // Lookup by provider ID: no model headers, override URLs, or ambient API key.
-    const auth = await models.getAuth("openai", { signal: requestSignal }).catch(() => { throw new WebSearchError("auth"); });
+    const auth = await models.getAuth("openai", { signal: requestSignal }).catch((error: unknown) => {
+      // Pi Models wraps OAuth exchange failures. Read only our typed HTTP status, never the provider body.
+      const cause = error instanceof Error ? error.cause : undefined;
+      if (cause instanceof ChatGPTRefreshHttpError) {
+        if (cause.status === 429) throw new WebSearchError("rate");
+        if (cause.status === 408 || cause.status >= 500) throw new WebSearchError("refresh");
+      }
+      throw new WebSearchError("auth");
+    });
     const token = auth?.auth.apiKey;
     if (auth?.source !== "OAuth" || !token || !/^[!-~]+$/.test(token) || token.startsWith("sk-")) throw new WebSearchError("auth");
     requestSignal.throwIfAborted();

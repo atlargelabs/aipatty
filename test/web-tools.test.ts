@@ -114,6 +114,12 @@ test("a fetch preview and its read-more artifact work from ordinary codemode wit
   assert.ok(parsed);
   const args = { artifactId: parsed[1], offset: Number(parsed[2]) };
   assert.ok(args.offset > FETCH_PREVIEW_BYTES - 4 && args.offset <= FETCH_PREVIEW_BYTES);
+  const { result: continuation } = await faux.runCode(host, "root", `
+    console.log((await tools.web_fetch_read(${JSON.stringify(args)})).finalUrl);
+  `);
+  assert.ok(continuation?.role === "toolResult" && !continuation.isError, continuation && messageText(continuation));
+  assert.match(messageText(continuation), /http:\/\/article.invalid\/story/);
+  assert.deepEqual(readWebSources(continuation.details), [{ title: "Open source page", url: article }]);
   const other = await host.newBranch("Another conversation");
   const { result: denied } = await call("web_fetch_read", args, String(other.id));
   assert.ok(denied?.role === "toolResult" && denied.isError);

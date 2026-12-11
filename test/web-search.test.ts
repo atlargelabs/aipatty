@@ -237,6 +237,23 @@ test("concurrent searches use one pinned OAuth refresh and persist the rotated c
   assert.ok(stored.openai.expires > Date.now() + 3_000_000 && stored.openai.expires < Date.now() + 3_500_000);
 });
 
+test("OAuth refresh outages are retryable without a re-login or search request", async t => {
+  const { config, models } = await setup(t);
+  const initial = JSON.stringify({ openai: { ...credential(), expires: 0 } });
+  await writeFile(config.authFile, initial);
+  for (const status of [429, 503]) {
+    const fetch = t.mock.method(globalThis, "fetch", async (url: URL | Request | string) => {
+      assert.equal(url, tokenUrl);
+      return new Response("fixture-secret", { status });
+    });
+    try {
+      await assert.rejects(searchWeb({ query: "query" }, model, models), fails(status === 429 ? "rate" : "refresh"));
+      assert.equal(fetch.mock.callCount(), 1);
+      assert.equal(await readFile(config.authFile, "utf8"), initial);
+    } finally { fetch.mock.restore(); }
+  }
+});
+
 test("OAuth refresh rejects redirect replay, oversized responses and invalid grants without replacing credentials", async t => {
   const { config, models } = await setup(t);
   const initial = JSON.stringify({ openai: { ...credential(), expires: 0 } });

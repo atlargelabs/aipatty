@@ -105,6 +105,15 @@ function demoProvider(): Provider {
   };
 }
 
+/** Safe to classify without inspecting the token endpoint's response body. */
+export class ChatGPTRefreshHttpError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`ChatGPT OAuth token exchange failed (${status})`);
+    this.status = status;
+  }
+}
+
 // Pi 1.6's ChatGPT refresh follows redirects, which can resend the refresh token on a 307/308. Override only the
 // exchange; Pi Models still double-checks expiry under the credential lock and persists the rotated token.
 async function refreshChatGPT(credential: OAuthCredential, signal: AbortSignal): Promise<OAuthCredential> {
@@ -119,7 +128,7 @@ async function refreshChatGPT(credential: OAuthCredential, signal: AbortSignal):
   });
   if (!response.ok || !response.body) {
     void response.body?.cancel().catch(() => {});
-    throw new Error(`ChatGPT OAuth token exchange failed (${response.status})`);
+    throw new ChatGPTRefreshHttpError(response.status);
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

@@ -26,23 +26,31 @@ const afterCodemode = hook(ToolTask, {
     if (!details || typeof details !== "object" || Array.isArray(details) || !Array.isArray(details.calls)) return;
     // Like Pages receipts: the rows and child task details come from Durable, never the script's return value.
     const sources = new Map<string, { url: string; title: string }>();
+    let missingReceipt = false;
     for (const child of details.calls as CodemodeNestedCall[]) {
-      if (child.status !== "ok" || (child.name !== webSearchTool && child.name !== webFetchTool)) continue;
+      if (child.status !== "ok" || ![webSearchTool, webFetchTool, webFetchReadTool].some(name => name === child.name)) continue;
       const nested = await api.snapshot(NestedCallDoc, api.taskId, `c${child.id}`, context).catch(() => undefined);
       if (context.abortSignal?.aborted) break;
-      if (nested?.result?.isError !== false) continue;
+      if (nested?.result?.isError !== false) { missingReceipt = true; continue; }
       for (const source of readWebSources(nested.result.details)) {
         if (sources.size >= MAX_WEB_SOURCES) break;
         if (!sources.has(source.url)) sources.set(source.url, source);
       }
       if (sources.size >= MAX_WEB_SOURCES) break;
     }
-    if (sources.size) return { ...written, details: { ...details, [webSourcesField]: [...sources.values()] } };
+    if (!sources.size && !missingReceipt) return;
+    return {
+      ...written,
+      details: sources.size ? { ...details, [webSourcesField]: [...sources.values()] } : details,
+      diagnostics: missingReceipt ? [...(written.diagnostics ?? []), {
+        severity: "warn", message: "Could not verify all web source links from codemode tool receipts.",
+      }] : written.diagnostics,
+    };
   },
 });
 
 export function webTools() {
-  const artifacts = new Map<string, { branch: number; data: Buffer; timer: NodeJS.Timeout }>();
+  const artifacts = new Map<string, { branch: number; finalUrl: string; data: Buffer; timer: NodeJS.Timeout }>();
   const forget = (id: string) => {
     clearTimeout(artifacts.get(id)?.timer);
     artifacts.delete(id);
@@ -101,7 +109,7 @@ export function webTools() {
           if (artifacts.size >= artifactLimit && oldest !== undefined) forget(oldest);
           const artifactId = randomUUID();
           const timer = setTimeout(() => forget(artifactId), artifactTtlMs).unref();
-          artifacts.set(artifactId, { branch: api.conversationId, data, timer });
+          artifacts.set(artifactId, { branch: api.conversationId, finalUrl, data, timer });
           more = { artifactId, nextOffset: next };
         }
         const urls = [`Requested: ${url}`, `Final: ${finalUrl}`, ...(redirects.length ? ["Redirects: " + redirects.join(" → ")] : [])];
@@ -125,19 +133,21 @@ export function webTools() {
     description: "Read the next bounded byte chunk of an untrusted web_fetch Markdown artifact from this conversation. "
       + "Takes the artifact ID and byte offset from the previous result. No network access and no arbitrary paths.",
     parameters: obj({ artifactId: handle, offset }),
-    structuredOutputSchema: obj({ markdown: str(), nextOffset: opt(offset) }),
+    structuredOutputSchema: obj({ finalUrl: urlSchema, markdown: str(), nextOffset: opt(offset) }),
     replay: "safe",
-    outputLimits: { maxBytes: 5 * 1024, maxLines: 5 * 1024 },
+    outputLimits: { maxBytes: 7 * 1024, maxLines: 5 * 1024 },
     async execute(args, api) {
       const artifact = artifacts.get(args.artifactId);
       if (!artifact || artifact.branch !== api.conversationId) return failure("That fetch artifact is not available in this conversation (expired, evicted, or a server restart).");
       const chunk = utf8Chunk(artifact.data, args.offset, FETCH_PREVIEW_BYTES);
       if (!chunk) return failure("Invalid byte offset; use the nextOffset returned by the previous tool result.");
       const more = chunk.next < artifact.data.length;
-      const result: Record<string, string | number> = { markdown: chunk.text };
+      const { finalUrl } = artifact;
+      const result: Record<string, string | number> = { finalUrl, markdown: chunk.text };
       if (more) result.nextOffset = chunk.next;
       return {
-        ...text(`${evidence}\n${more ? `Continue at byte offset ${chunk.next}.` : "End of retained text."}\n\n${chunk.text}`),
+        ...text(`Source: ${finalUrl}\n${evidence}\n${more ? `Continue at byte offset ${chunk.next}.` : "End of retained text."}\n\n${chunk.text}`),
+        details: { [webSourcesField]: [{ url: finalUrl, title: "Open source page" }] },
         structuredOutput: result,
       };
     },
