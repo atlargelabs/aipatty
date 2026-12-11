@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { FETCH_PREVIEW_BYTES, fetchProxy, fetchUrl, MAX_MARKDOWN, utf8Chunk } from "../src/web-fetch-contract.ts";
 import { fetchWeb } from "../src/web-fetch.ts";
-import { article, blocked, chrome, denied, hanging, redirect, syntheticMarkdown, webFetchFixture } from "./fixtures/web-fetch.ts";
+import { article, blocked, canonicalArticle, chrome, denied, hanging, redirect, syntheticMarkdown, webFetchFixture, withHistory } from "./fixtures/web-fetch.ts";
 import { until } from "./helpers.ts";
 
 if (process.env.WEB_FETCH_TEST_REQUIRE_CHROME === "1") assert.ok(chrome, "Install Chrome or set CHROME_PATH");
@@ -60,6 +60,16 @@ test("sandboxed Chrome renders JS through the fixture proxy and extracts bounded
   const profile = args.find(arg => arg.startsWith("--user-data-dir="))!.split("=", 2)[1];
   assert.ok(profile.includes("aipatty-fetch-"));
   assert.equal(fixture.trapHits(), 0);
+});
+
+test("Chrome accepts same-document history changes and keeps the network redirect distinct", realChrome, async t => {
+  const fixture = await webFetchFixture(t);
+  const result = await fetchWeb(withHistory, undefined, fixture.env);
+  assert.equal(result.finalUrl, canonicalArticle);
+  assert.deepEqual(result.redirects, [`${article}?tracking=fixture`]);
+  assert.match(result.markdown, /^# Rendered fixture/);
+  assert.ok(fixture.calls.some(call => call.url === `${article}?tracking=fixture`));
+  assert.ok(!fixture.calls.some(call => call.url === article));
 });
 
 test("the runner reports missing tools and Chrome does not follow blocked redirects or bypass the proxy", realChrome, async t => {

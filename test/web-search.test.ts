@@ -1,3 +1,4 @@
+import { createModels } from "@earendil-works/pi-ai";
 import { getBuiltinModelDataGeneratedAt } from "@earendil-works/pi-ai/providers/all";
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
@@ -10,7 +11,7 @@ import { fauxConfig, fixture, realConfig } from "./helpers.ts";
 const model = { provider: "openai", modelId: "gpt-6.2-sol" };
 const responses = "https://api.openai.com/v1/responses";
 const tokenUrl = "https://auth.openai.com/api/accounts/oauth/token";
-const credential = () => ({ type: "oauth", access: "fixture-access", refresh: "fixture-refresh", clientId: "fixture-client",
+const credential = () => ({ type: "oauth" as const, access: "fixture-access", refresh: "fixture-refresh", clientId: "fixture-client",
   expires: Date.now() + 3_600_000 });
 const scope = "openid chatgpt.tokens.use.direct";
 const frame = (event: object) => `data: ${JSON.stringify(event)}\r\n\r\n`;
@@ -235,6 +236,29 @@ test("concurrent searches use one pinned OAuth refresh and persist the rotated c
   assert.deepEqual(stored.other, { type: "api_key", key: "fixture-unrelated" });
   assert.deepEqual({ ...stored.openai, expires: 0 }, { ...expired, access: "fixture-rotated-access", refresh: "fixture-rotated-refresh", scopes: scope.split(" ") });
   assert.ok(stored.openai.expires > Date.now() + 3_000_000 && stored.openai.expires < Date.now() + 3_500_000);
+});
+
+test("credential read and rotated-token write failures report server storage, not sign-in", async t => {
+  const { config, models: baseline } = await setup(t);
+  const fetch = t.mock.method(globalThis, "fetch", async (url: URL | Request | string) => {
+    assert.equal(url, tokenUrl);
+    return Response.json({ access_token: "fixture-rotated-access", refresh_token: "fixture-rotated-refresh", scope, expires_in: 3600 });
+  });
+  await writeFile(config.authFile, "{fixture-secret malformed json");
+  await assert.rejects(searchWeb({ query: "query" }, model, baseline), fails("credentialStore"));
+  assert.equal(fetch.mock.callCount(), 0);
+  const expired = { ...credential(), expires: 0 } as const;
+  const models = createModels({ credentials: {
+    read: async () => expired, list: async () => [], delete: async () => {},
+    modify: async (_provider, update) => {
+      const rotated = await update(expired);
+      assert.equal(rotated?.type === "oauth" && rotated.access, "fixture-rotated-access");
+      throw Object.assign(new Error("fixture-secret cannot write"), { code: "ENOSPC" });
+    },
+  } });
+  models.setProvider(baseline.getProvider("openai")!);
+  await assert.rejects(searchWeb({ query: "query" }, model, models), fails("credentialStore"));
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), [tokenUrl]);
 });
 
 test("OAuth refresh outages are retryable without a re-login or search request", async t => {

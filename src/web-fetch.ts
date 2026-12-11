@@ -67,7 +67,10 @@ function parseReply(payload: Buffer): FetchedPage {
     || typeof page.markdown !== "string" || !page.markdown.trim() || Buffer.byteLength(page.markdown) > MAX_MARKDOWN
     || typeof page.truncated !== "boolean") throw failure;
   const redirects = page.redirects.map(value => fetchUrl(value));
-  if (redirects.some(value => !value) || (redirects.length && redirects.at(-1) !== finalUrl)) throw failure;
+  if (redirects.some(value => !value)) throw failure;
+  // The last HTTP redirect can differ from the captured same-document URL, but not its origin.
+  const lastRedirect = redirects.at(-1);
+  if (lastRedirect && new URL(lastRedirect).origin !== new URL(finalUrl).origin) throw failure;
   return { finalUrl, redirects: redirects as string[], markdown: page.markdown, truncated: page.truncated };
 }
 

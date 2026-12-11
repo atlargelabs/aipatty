@@ -1,5 +1,6 @@
-import type { Models } from "@earendil-works/pi-ai";
+import { ModelsError, type Models } from "@earendil-works/pi-ai";
 import type { ModelRef } from "@earendil-works/pi-durable";
+import { UnsupportedApiKeyCredentialError } from "./credentials.ts";
 import { CHATGPT_RESPONSES_BASE_URL, ChatGPTRefreshHttpError, ChatGPTRefreshTransportError } from "./models.ts";
 import { cleanWebText, MAX_WEB_SOURCES, safeWebLink } from "./web/shared.ts";
 
@@ -15,6 +16,7 @@ const errors = {
   query: `Enter a web search query of 1–${WEB_SEARCH_MAX_QUERY} characters.`,
   unsupported: "Web search needs an OpenAI Responses model that supports native search with ChatGPT sign-in. Run 'aipatty models' and select one with 'aipatty model set <modelId>'.",
   auth: "Web search needs a valid ChatGPT subscription login. Run 'auth login openai' in the configured Pi CLI and try again.",
+  credentialStore: "Web search could not read or update the server's Pi credentials. Check auth.json, its permissions, and available disk space.",
   refresh: "ChatGPT's sign-in service is temporarily unavailable. Try web search again later.",
   billing: "ChatGPT does not have quota or plan access for web search. Check your ChatGPT plan and usage; no API key fallback was used.",
   rate: "ChatGPT has reached a usage or rate limit. Check https://chatgpt.com/settings/usage or try again later.",
@@ -230,8 +232,14 @@ export async function searchWeb(
   try {
     // Lookup by provider ID: no model headers, override URLs, or ambient API key.
     const auth = await models.getAuth("openai", { signal: requestSignal }).catch((error: unknown) => {
-      // Pi Models wraps OAuth exchange failures. Read only our typed HTTP status, never the provider body.
-      const cause = error instanceof Error ? error.cause : undefined;
+      if (!(error instanceof ModelsError)) throw error;
+      const cause = error.cause;
+      // This provider has no API-key handler. Storage errors (including policy rejects) are separate
+      // from token exchange and derivation. Never surface the underlying error text.
+      if (error.code === "auth") {
+        throw new WebSearchError(cause instanceof UnsupportedApiKeyCredentialError ? "auth" : "credentialStore");
+      }
+      if (error.code !== "oauth") throw error;
       if (cause instanceof ChatGPTRefreshTransportError) throw new WebSearchError("refresh");
       if (cause instanceof ChatGPTRefreshHttpError) {
         if (cause.status === 429) throw new WebSearchError("rate");

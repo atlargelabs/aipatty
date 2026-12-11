@@ -104,6 +104,12 @@ async function render(url: string, proxy: string, executablePath: string, extrac
     await page.setRequestInterception(true);
     const cdp = await page.createCDPSession();
     await cdp.send("Network.enable");
+    const { frameTree: initialFrame } = await cdp.send("Page.getFrameTree");
+    const mainFrameId = initialFrame.frame.id;
+    let mainDocument: { requestId: string; loaderId: string } | undefined;
+    cdp.on("Network.responseReceived", ({ type, frameId, loaderId, requestId }) => {
+      if (type === "Document" && frameId === mainFrameId) mainDocument = { requestId, loaderId };
+    });
     let pageBytes = 0;
     cdp.on("Network.dataReceived", ({ dataLength }) => {
       if ((pageBytes += dataLength) > MAX_PAGE_BYTES) budget.abort();
@@ -122,28 +128,40 @@ async function render(url: string, proxy: string, executablePath: string, extrac
     });
     const response = await page.goto(url, { waitUntil: "networkidle2", timeout: 13_000 });
     snapshot = true;
-    const finalUrl = fetchUrl(response?.url());
-    if (!response?.ok() || !finalUrl || !/^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(response.headers()["content-type"] ?? "")) {
+    const responseUrl = fetchUrl(response?.url());
+    if (!response?.ok() || !responseUrl || !/^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(response.headers()["content-type"] ?? "")) {
       return { error: "html" };
     }
     const chain = response.request().redirectChain();
-    const redirects = chain.length ? [...chain.slice(1).map(request => request.url()), finalUrl] : [];
+    const redirects = chain.length ? [...chain.slice(1).map(request => request.url()), responseUrl] : [];
     if (redirects.length > MAX_REDIRECTS || redirects.some(value => !fetchUrl(value))) return { error: "limit" };
-    // Evaluate in the isolated world, not with page-defined globals. Do not send a giant DOM back over CDP.
-    const { frameTree } = await cdp.send("Page.getFrameTree");
-    const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "aipatty-extract" });
-    const readDocument = (limit: number, expected: string) => {
-      if (location.href.split("#", 1)[0] !== expected) return null;
-      const source = document.documentElement?.outerHTML ?? "";
-      return source.length <= limit && new TextEncoder().encode(source).length <= limit ? source : null;
+    // Bind the isolated-world capture to the HTTP response's document loader, not its URL. History and
+    // fragment updates keep the loader, but a different document must not inherit the response metadata.
+    const loadedDocument = mainDocument;
+    const request = response.request();
+    // The pinned CDP implementation carries the CDP request ID. Refuse a response we can't bind.
+    if (!loadedDocument?.loaderId || !("id" in request) || request.id !== loadedDocument.requestId) return { error: "navigation" };
+    const stillLoaded = async () => {
+      const { frameTree: { frame } } = await cdp.send("Page.getFrameTree");
+      return frame.id === mainFrameId && frame.loaderId === loadedDocument.loaderId;
     };
-    const expected = JSON.stringify(finalUrl.split("#", 1)[0]);
+    if (!await stillLoaded()) return { error: "navigation" };
+    const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: mainFrameId, worldName: "aipatty-extract" });
+    const readDocument = (limit: number) => {
+      const source = document.documentElement?.outerHTML ?? "";
+      // Capture the source URL with the DOM, and do not send a giant DOM back over CDP.
+      return { url: location.href, html: source.length <= limit && new TextEncoder().encode(source).length <= limit ? source : null };
+    };
     const { result } = await cdp.send("Runtime.evaluate", {
-      contextId: executionContextId, expression: `(${readDocument})(${MAX_HTML_BYTES}, ${expected})`,
-      returnByValue: true, timeout: 2_000,
+      contextId: executionContextId, expression: `(${readDocument})(${MAX_HTML_BYTES})`, returnByValue: true, timeout: 2_000,
     });
-    const html: unknown = result.value;
-    if (typeof html !== "string") return { error: "limit" };
+    if (!await stillLoaded()) return { error: "navigation" };
+    const captured = result.value as { url?: unknown; html?: unknown } | undefined;
+    const finalUrl = fetchUrl(captured?.url);
+    if (!finalUrl || new URL(finalUrl).origin !== new URL(responseUrl).origin) return { error: "navigation" };
+    const html = captured?.html;
+    if (html === null) return { error: "limit" };
+    if (typeof html !== "string") return { error: "navigation" };
     await browser.close();
     browser = undefined;
     signal.throwIfAborted();

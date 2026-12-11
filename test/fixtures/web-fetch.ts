@@ -11,6 +11,8 @@ export const chrome = [process.env.CHROME_PATH, "/Applications/Google Chrome.app
   "/usr/bin/google-chrome", "/usr/bin/chromium"].find(isExecutable);
 export const article = "http://article.invalid/story";
 export const redirect = "http://article.invalid/redirect";
+export const withHistory = "http://article.invalid/redirect-history";
+export const canonicalArticle = "http://article.invalid/story#rendered";
 export const blocked = "http://article.invalid/blocked";
 export const hanging = "http://article.invalid/hanging";
 export const denied = "http://denied.invalid/story";
@@ -30,6 +32,7 @@ export async function webFetchFixture(t: TestContext) {
     const url = URL.parse(req.url ?? "");
     if (url?.hostname !== "article.invalid") { res.writeHead(403).end(); return; }
     if (url.pathname === "/redirect") { res.writeHead(302, { Location: article }).end(); return; }
+    if (url.pathname === "/redirect-history") { res.writeHead(302, { Location: `${article}?tracking=fixture` }).end(); return; }
     if (url.pathname === "/blocked") {
       res.writeHead(302, { Location: `http://127.0.0.1:${port(trap)}/trap` }).end();
       return;
@@ -41,6 +44,7 @@ export async function webFetchFixture(t: TestContext) {
       res.end(`<!doctype html><html><body><article><h1 id="title"></h1><script>
         fetch('/data', {headers: {Authorization: 'Bearer fixture-site-token'}}).then(r => r.text()).then(text => {
           document.querySelector('#title').textContent = text;
+          if (location.search) history.replaceState({}, '', '/story#rendered');
           Object.defineProperty(Element.prototype, 'outerHTML', { get() { return 'wrong realm'; } });
         });
       </script></article></body></html>`);

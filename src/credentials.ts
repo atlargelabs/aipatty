@@ -35,6 +35,10 @@ async function acquire(path: string, signal: AbortSignal | undefined, onCompromi
   }
 }
 
+export class UnsupportedApiKeyCredentialError extends Error {
+  constructor() { super("API keys are not supported. Sign in to the ChatGPT subscription with the pi CLI."); }
+}
+
 /** The pi CLI's auth.json format and cross-process lock, with atomic writes. */
 export class FileCredentialStore implements CredentialStore {
   private readonly path: string;
@@ -130,7 +134,7 @@ export class FileCredentialStore implements CredentialStore {
     return this.locked(false, async data => {
       const value = credential(data[providerId]);
       if (value?.type === "api_key") {
-        throw new Error("API keys are not supported. Sign in to the ChatGPT subscription with the pi CLI.");
+        throw new UnsupportedApiKeyCredentialError();
       }
       return { value };
     }, options);
