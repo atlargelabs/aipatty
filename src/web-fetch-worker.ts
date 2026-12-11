@@ -40,10 +40,11 @@ function receiveUrl(signal: AbortSignal): Promise<string | undefined> {
 }
 
 function extract(html: string, path: string, dir: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
-  return new Promise<{ markdown: string; truncated: boolean } | undefined>(resolve => {
+  return new Promise<{ markdown: string; truncated: boolean } | { error: "timeout" | "extract" }>(resolve => {
+    const timeout = AbortSignal.timeout(8_000);
     const child = spawn(path, ["--markdown", "--formatting"], {
       cwd: dir, env: { ...env, PYTHONIOENCODING: "utf-8" }, stdio: ["pipe", "pipe", "ignore"],
-      signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]), killSignal: "SIGKILL",
+      signal: AbortSignal.any([signal, timeout]), killSignal: "SIGKILL",
     });
     let size = 0, truncated = false;
     const chunks: Buffer[] = [];
@@ -61,12 +62,13 @@ function extract(html: string, path: string, dir: string, env: NodeJS.ProcessEnv
       }
     });
     child.once("close", code => {
-      if (!(code === 0 || truncated) || signal.aborted) return resolve(undefined);
+      if (timeout.aborted) return resolve({ error: "timeout" });
+      if (!(code === 0 || truncated) || signal.aborted) return resolve({ error: "extract" });
       try {
         // Trafilatura emits UTF-8. Drop a partial final code point only when the byte cap cut it.
         const markdown = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size), { stream: truncated }).trim();
-        resolve(markdown ? { markdown, truncated } : undefined);
-      } catch { resolve(undefined); }
+        resolve(markdown ? { markdown, truncated } : { error: "extract" });
+      } catch { resolve({ error: "extract" }); }
     });
   });
 }
@@ -80,9 +82,9 @@ async function render(url: string, proxy: string, executablePath: string, extrac
   for (const name of Object.keys(process.env)) delete process.env[name];
   Object.assign(process.env, env);
   process.chdir(dir);
+  const { launch, TimeoutError } = await import("puppeteer"); // release-pinned puppeteer-core; no config or browser downloads
   let browser: Browser | undefined;
   try {
-    const { launch } = await import("puppeteer"); // release-pinned puppeteer-core; no config or browser downloads
     const profile = join(dir, "chrome");
     const preferences = join(profile, "Default");
     await mkdir(preferences, { recursive: true });
@@ -91,7 +93,8 @@ async function render(url: string, proxy: string, executablePath: string, extrac
     browser = await launch({
       executablePath, env, headless: true, pipe: true, userDataDir: profile,
       ignoreDefaultArgs: ["--disable-popup-blocking", "--disable-ipc-flooding-protection"],
-      timeout: 8_000, protocolTimeout: 12_000, signal,
+      // Keep the CDP cap above goto's deadline so a pending Page.navigate reports a navigation timeout.
+      timeout: 8_000, protocolTimeout: 15_000, signal,
       args: [
         "--proxy-server=" + proxy, "--proxy-bypass-list=<-loopback>", "--disable-quic",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-component-update",
@@ -126,7 +129,7 @@ async function render(url: string, proxy: string, executablePath: string, extrac
       for (const name of ["authorization", "cookie", "proxy-authorization"]) delete headers[name];
       void (blocked ? request.abort() : request.continue({ headers })).catch(() => {});
     });
-    const response = await page.goto(url, { waitUntil: "networkidle2", timeout: 13_000 });
+    const response = await page.goto(url, { waitUntil: "networkidle2", timeout: 13_000, signal });
     snapshot = true;
     const responseUrl = fetchUrl(response?.url());
     if (!response?.ok() || !responseUrl || !/^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(response.headers()["content-type"] ?? "")) {
@@ -166,9 +169,12 @@ async function render(url: string, proxy: string, executablePath: string, extrac
     browser = undefined;
     signal.throwIfAborted();
     const extracted = await extract(html, extractor, dir, env, signal);
-    return extracted ? { page: { finalUrl, redirects, ...extracted } } : { error: "extract" };
-  } catch {
-    return { error: budget.signal.aborted ? "limit" : deadline.aborted ? "timeout" : browser ? "navigation" : "worker" };
+    signal.throwIfAborted();
+    return "error" in extracted ? extracted : { page: { finalUrl, redirects, ...extracted } };
+  } catch (error) {
+    if (budget.signal.aborted) return { error: "limit" };
+    if (deadline.aborted || error instanceof TimeoutError) return { error: "timeout" };
+    return { error: browser ? "navigation" : "worker" };
   } finally {
     await browser?.close().catch(() => {});
   }

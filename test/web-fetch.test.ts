@@ -88,6 +88,16 @@ test("the runner reports missing tools and Chrome does not follow blocked redire
   await assert.rejects(fetchWeb(article, undefined, { ...fixture.env, PATTY_WEB_FETCH_PROXY: "http://127.0.0.1:0" }), /PATTY_WEB_FETCH_PROXY/);
 });
 
+test("navigation and extractor stage deadlines are reported as timeouts", realChrome, async t => {
+  const fixture = await webFetchFixture(t, { slowExtractor: true });
+  await Promise.all([
+    assert.rejects(fetchWeb(hanging, undefined, fixture.env), /Web fetch timed out/),
+    assert.rejects(fetchWeb(article, undefined, fixture.env), /Web fetch timed out/),
+  ]);
+  assert.ok(fixture.calls.some(call => call.url === hanging));
+  assert.ok(fixture.calls.some(call => call.url === "http://article.invalid/data"));
+});
+
 test("cancellation stops a live Chrome fetch; the runner deadline also bounds startup", realChrome, async t => {
   const fixture = await webFetchFixture(t);
   const abort = new AbortController();

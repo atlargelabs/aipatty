@@ -20,7 +20,7 @@ export const denied = "http://denied.invalid/story";
 export const syntheticMarkdown = "# Rendered fixture\n\n" + "🌿 synthetic sentence.\n".repeat(5_000);
 
 /** No external requests: this stand-in proxy generates all responses and refuses every CONNECT. */
-export async function webFetchFixture(t: TestContext) {
+export async function webFetchFixture(t: TestContext, { slowExtractor = false } = {}) {
   const dir = await fixture(t);
   const args = join(dir, "chrome-args");
   const calls: { url: string; headers: IncomingMessage["headers"] }[] = [];
@@ -78,7 +78,7 @@ exec ${quote(process.execPath)} --input-type=module -e ${quote(`
     import { readFileSync } from 'node:fs';
     const html = readFileSync(0, 'utf8');
     if (!html.includes('<h1 id="title">Rendered fixture</h1>') || !process.env.HOME.includes('aipatty-fetch-')) process.exit(3);
-    process.stdout.write('# Rendered fixture\\n\\n' + '🌿 synthetic sentence.\\n'.repeat(5_000));
+    ${slowExtractor ? "setInterval(() => {}, 60_000);" : "process.stdout.write('# Rendered fixture\\n\\n' + '🌿 synthetic sentence.\\n'.repeat(5_000));"}
   `)}
 `, { mode: 0o700 });
   const env = {
