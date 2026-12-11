@@ -61,9 +61,16 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
   <span id="cost" title="This branch / all branches"></span>
 </header>
 <div id="layout">
-  <nav id="branches" aria-label="Branches">
-    <h2 class="nav-heading">Branches</h2>
-    <div class="branch-forest"><ul id="branch-list"></ul></div>
+  <nav id="branches" aria-label="Branches and schedules">
+    <div id="sidebar-tabs" role="tablist" aria-label="Sidebar">
+      <button id="branches-tab" type="button" role="tab" aria-selected="true" aria-controls="branch-forest">Branches</button>
+      <button id="schedules-tab" type="button" role="tab" aria-selected="false" aria-controls="schedule-overview" tabindex="-1">Schedules</button>
+    </div>
+    <div id="branch-forest" class="branch-forest" role="tabpanel" aria-labelledby="branches-tab"><ul id="branch-list"></ul></div>
+    <div id="schedule-overview" role="tabpanel" aria-labelledby="schedules-tab" hidden>
+      <p id="schedule-overview-status" role="status"></p>
+      <ul id="schedule-branches" aria-label="Branches with scheduled prompts"></ul>
+    </div>
   </nav>
   <main>
     <div id="controls">
@@ -112,6 +119,50 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
       <p class="schedule-help">Pending prompts and recent outcomes. Cancelling stops future occurrences but does not withdraw any already queued or submitted.</p>
       <p id="schedules-status" role="status"></p>
       <ul id="schedule-jobs" aria-label="Scheduled prompts"></ul>
+    </dialog>
+    <dialog id="schedule-editor" class="schedule-dialog" aria-labelledby="schedule-editor-heading" aria-describedby="schedule-editor-branch schedule-editor-next">
+      <h2 id="schedule-editor-heading">Edit schedule</h2>
+      <p id="schedule-editor-branch" class="schedule-branch"></p>
+      <p id="schedule-editor-next" class="schedule-state"></p>
+      <form id="schedule-edit-form">
+        <fieldset id="schedule-edit-fields" aria-labelledby="schedule-editor-heading">
+          <label>Scheduled prompt <textarea id="schedule-edit-prompt" rows="4" required></textarea></label>
+          <label>Repeat
+            <select id="schedule-edit-pattern">
+              <option value="once">One time</option><option value="daily">Daily</option>
+              <option value="weekdays">Weekdays (Mon–Fri)</option><option value="weekly">Weekly</option>
+            </select>
+          </label>
+          <label id="schedule-edit-local-field">Local date and time
+            <input id="schedule-edit-local" type="text" placeholder="YYYY-MM-DDTHH:mm:ss.sss" aria-describedby="schedule-edit-local-help" spellcheck="false">
+            <small id="schedule-edit-local-help">Enter as YYYY-MM-DDTHH:mm (seconds and milliseconds optional).</small>
+          </label>
+          <div id="schedule-edit-recurrence" hidden>
+            <label id="schedule-edit-weekday-field">Day of week
+              <select id="schedule-edit-weekday">
+                <option value="">Choose a day</option>
+              </select>
+            </label>
+            <label>Local time <input id="schedule-edit-clock" type="time"></label>
+            <label>Start date (optional) <input id="schedule-edit-start" type="date"></label>
+            <p class="schedule-help">The server finds the first eligible run. Skipped slots aren’t made up; a clock change skips nonexistent times and uses the earlier instant for repeated hours.</p>
+          </div>
+          <label>Time zone
+            <input id="schedule-edit-zone" type="text" aria-describedby="schedule-edit-zone-help" required spellcheck="false">
+            <small id="schedule-edit-zone-help">Use a name like America/New_York, or UTC.</small>
+          </label>
+          <label id="schedule-edit-offset-field">UTC offset (optional)
+            <input id="schedule-edit-offset" type="text" aria-describedby="schedule-edit-offset-help" spellcheck="false">
+            <small id="schedule-edit-offset-help">For a repeated local hour, enter its offset (e.g. -04:00 or -05:00), or choose UTC.</small>
+          </label>
+          <p class="schedule-help">Prompt-only edits keep the next run as shown, even if overdue. Already queued or posted prompts won’t change.</p>
+        </fieldset>
+        <p id="schedule-edit-status" role="status"></p>
+        <div class="schedule-edit-actions">
+          <button id="schedule-edit-discard" type="button">Discard</button>
+          <button id="schedule-edit-save" class="primary" type="submit">Save</button>
+        </div>
+      </form>
     </dialog>
   </main>
   <aside id="pi-run" aria-labelledby="pi-run-heading" hidden>
@@ -786,7 +837,10 @@ const composer = attachmentComposer({
   input: $("input"), picker: $("file-picker"), attach: $("attach"), send: $("send"),
   chips: $("draft-files"), status: $("draft-status"), reflow: keepChatPlace, post: sendMessage,
 });
-const scheduler = scheduleControls({ api, current });
+const scheduler = scheduleControls({ api, current, followBranch: () => {
+  showBranches(false);
+  if (menu.getClientRects().length) menu.focus();
+} });
 $("composer").addEventListener("submit", guard(async event => {
   event.preventDefault();
   await composer.submit();
@@ -868,6 +922,7 @@ const branches = $("branches");
 function showBranches(open) {
   branches.classList.toggle("open", open);
   menu.ariaExpanded = String(open);
+  scheduler.sidebarVisibility();
 }
 const branchTree = createBranchTree($("branch-list"), id => {
   selectBranch(id);
@@ -877,13 +932,13 @@ const branchTree = createBranchTree($("branch-list"), id => {
 menu.addEventListener("click", () => {
   const open = menu.ariaExpanded !== "true";
   showBranches(open);
-  if (open) branchTree.focus();
+  if (open && !scheduler.focusSidebar()) branchTree.focus();
 });
 document.addEventListener("focusin", event => {
-  if (menu.ariaExpanded === "true" && event.target !== menu && !branches.contains(event.target)) showBranches(false);
+  if (menu.ariaExpanded === "true" && event.target !== menu && !branches.contains(event.target) && !scheduler.isOpen()) showBranches(false);
 });
 document.addEventListener("keydown", event => {
-  if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length || runInspector.isOpen()) return;
+  if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length || runInspector.isOpen() || scheduler.isOpen()) return;
   showBranches(false);
   menu.focus();
 });

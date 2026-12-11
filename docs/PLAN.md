@@ -221,10 +221,13 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   download and the agent's local path lookup check the message's branch ancestry.
   See [retention and limits](INSTALL.md#chat-attachments).
 - **Scheduled prompts:** chat prepares an immutable review and requires a later, matching operator reply before
-  arming. **⋯ → Schedules** lists or cancels without a model turn. One background Durable task per schedule stays
-  in SQLite; recurring tasks keep one next due time and admit a normal follow-up with an occurrence-specific request
-  ID in the same commit that advances the cursor. No backfill, fork inheritance, OS scheduler, edits, attachments
-  or external notifications.
+  arming. The sidebar shows pending schedules across branches without downloading their prompts. The branch
+  dialog lists, edits and cancels without a model turn. A schedule keeps its logical ID and one active background
+  Durable task. Edits update its definition and cursor in SQLite; moving a parked run earlier atomically puts a
+  replacement task in the outstanding index. A superseded task cannot admit even before cleanup, which is retried
+  on startup and during normal work. Recurrence admits a normal follow-up with a logical-ID/slot request ID in
+  the same commit that advances the cursor. No browser creation, backfill, fork inheritance, OS scheduling,
+  attachments or external notifications.
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
   must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match,

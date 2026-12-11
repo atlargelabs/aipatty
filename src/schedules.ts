@@ -1,16 +1,17 @@
 import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
-import { defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, LiveDoc, ToolTask,
-  type Conversation, type ConversationId, type InputSubmissionDraft, type SubmissionId, type SubmissionRecord, type TaskId,
+import { defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, LiveDoc, ROOT_CONVERSATION_ID, ToolTask,
+  type Conversation, type ConversationId, type Cursor, type InputSubmissionDraft, type SubmissionId, type SubmissionRecord, type TaskId,
   type TaskRecord, type ToolTaskInput, type Tx,
 } from "@earendil-works/pi-durable";
-import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { bool, compile, int, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
-import { BranchDoc, type BranchState } from "./branches.ts";
+import { BranchDoc, ROOT_TITLE, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
 import { appCommand, escapedControlText, isUpgradeCommand, jsonWithEscapedControls } from "./protocol.ts";
-import { displayInstant, displayPattern, nextOccurrence, resolveScheduleTime, scheduleTimeSchema, type ResolvedTime, type ScheduleTime } from "./schedule-time.ts";
+import { displayInstant, displayPattern, localValues, nextOccurrence, resolveEditedTime, resolveScheduleTime, scheduleEditTimeSchema,
+  scheduleTimeSchema, type ResolvedTime, type ScheduleTime } from "./schedule-time.ts";
 import { queued } from "./tools.ts";
-import { attachmentEntryKind, scheduledEntryKind, scheduledPromptBytes, type Schedule } from "./web/shared.ts";
+import { attachmentEntryKind, scheduledEntryKind, scheduledPromptBytes, type Schedule, type ScheduleSummary } from "./web/shared.ts";
 
 export const scheduleTaskKind = "aipatty.schedule-dispatch";
 export const scheduleRequestPrefix = "aipatty:schedule:";
@@ -35,20 +36,30 @@ const Proposal = defineDocFamily<{ review?: Review; confirmed?: { id: TaskId; by
   kind: "aipatty.schedule-proposal", version: 1, scope: "session", family: true,
   initial: () => ({}), checkpointWhen: () => true,
 });
-const Source = defineDocFamily<{ cancelledAt?: number; nextDueAt?: number; last?: Checkpoint["last"] }, null>({
+// Config and cursor live here so an edit need only replace a task which is parked *later* than its new due.
+// The generation pointer fences superseded sleepers even if the process stops before their abort mark commits.
+const Source = defineDocFamily<SourceState, null>({
   kind: "aipatty.schedule-source", version: 1, scope: "session", family: true,
   initial: () => ({}), checkpointWhen: () => true,
 });
 const Cancel = defineSignal({ name: "aipatty.schedule-cancel", version: 1, schema: bool() });
 const operatorEntry = "aipatty.schedule-operator";
 
-type Input = { key: string; content: string; dueAt: number; displayTime?: string; recurrence?: Schedule["recurrence"] };
+type Definition = { content: string; dueAt: number; displayTime?: string; zone?: string; recurrence?: Schedule["recurrence"] };
+type Input = Definition & { key: string; logicalId?: TaskId };
+type SourceState = { activeTask?: TaskId; superseded?: TaskId[]; definition?: Definition; revision?: number; cancelledAt?: number;
+  nextDueAt?: number; last?: Checkpoint["last"]; lastAdmitted?: SubmissionId; lastAdmittedDueAt?: number };
 type Review = ResolvedTime & { id: string; branchId: ConversationId; content: string; proposedAt: number; expiresAt: number };
 type Skip = Extract<NonNullable<Schedule["last"]>["status"], `skipped_${string}`>;
 type Checkpoint = { phase: "wake"; park: number; nextDueAt?: number; lastAdmitted?: SubmissionId;
   last?: { dueAt: number; skipped: Skip } | { dueAt: number; admittedAt?: number; submissionId: SubmissionId } };
 type Receipt = { admittedAt?: number };
 type Job = TaskRecord<Input, Checkpoint, Receipt>;
+const logicalId = (job: Job) => job.input.logicalId ?? job.id;
+const isActive = (job: Job, source: SourceState) => (source.activeTask ?? logicalId(job)) === job.id;
+const dueOf = (job: Job, source: SourceState) => source.nextDueAt ?? job.state.checkpoint?.nextDueAt ?? job.input.dueAt;
+const revisionOf = (job: Job, source: SourceState) => `${source.revision ?? 0}:${dueOf(job, source)}`;
+const lastAdmittedOf = (job: Job, source: SourceState) => source.lastAdmitted ?? job.state.checkpoint?.lastAdmitted;
 
 type DispatchGate = "ready" | "unavailable";
 /** Same host line as abort, model/app changes and upgrade, including the check and admission commit. */
@@ -108,14 +119,20 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
     name: scheduleTaskKind, version: 1,
     initial: () => ({ phase: "wake", park: 0 }),
     phases: {
-      async wake({ id, conversationId, input, state }, runtime, context) {
+      async wake(job, runtime, context) {
+        const { conversationId, input, state } = job;
+        const id = logicalId(job);
         await queued(dispatch(conversationId, context, async (branch, gate) => {
           let submitted: SubmissionId | undefined;
           await runtime.commit(async tx => {
+            const source = await tx.doc(Source, input.key, null);
+            if (!isActive(job, source) || source.cancelledAt !== undefined) return terminal();
             const checkpoint = state.checkpoint;
-            const rule = input.recurrence;
+            const definition = source.definition ?? input;
+            const rule = definition.recurrence;
+            const lastAdmitted = lastAdmittedOf(job, source);
             const now = runtime.now();
-            const cursor = checkpoint.nextDueAt ?? input.dueAt;
+            const cursor = dueOf(job, source);
             let dueAt = cursor;
             if (rule && now > cursor + recurringWindowMs) {
               // Drop old slots, but still take a newer slot if it is inside the normal on-time window. Look
@@ -127,14 +144,8 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
             const existing = await tx.submissionByRequest(conversationId, key);
             const doc = await tx.doc(BranchDoc, conversationId);
             // One-shot admission wins over cancellation, even if its turn was aborted or never posted.
-            if (!rule && existing) {
-              await rememberOutcomes(tx, doc, [{ id, at: now }]);
-              return terminal();
-            }
-            const source = await tx.doc(Source, input.key, null);
-            if (source.cancelledAt !== undefined) return terminal();
-            if (doc.archived) {
-              await rememberOutcomes(tx, doc, [{ id, at: now }]);
+            if ((!rule && existing) || doc.archived) {
+              await rememberOutcomes(tx, doc, [{ id: job.id, at: now }]);
               return terminal();
             }
             const sleep = (until: number, saved = checkpoint) => {
@@ -145,18 +156,19 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
               return { status: "sleeping", until, checkpoint: { ...saved, park }, signals: [Cancel.key(String(park))] } as const;
             };
             if (now < dueAt) return sleep(dueAt);
-            if (!rule && gate !== "ready") {
+            const priorQueued = lastAdmitted !== undefined && (await tx.submission(lastAdmitted))?.status === "queued";
+            if (!rule && (gate !== "ready" || priorQueued)) {
               return { status: "sleeping", until: now + retryMs, checkpoint };
             }
             async function admit() {
               // Durable admission, the cursor and the receipt all publish in the same SQLite transaction.
-              submitted = await branch.submit(tx, { type: "input", content: input.content, requestId: key, whenBusy: "followUp",
+              submitted = await branch.submit(tx, { type: "input", content: definition.content, requestId: key, whenBusy: "followUp",
                 entry: { kind: scheduledEntryKind, data: { scheduleId: id, dueAt } } });
               doc.lastInput = { id: submitted, operator: false };
               return submitted;
             }
             if (!rule) {
-              await rememberOutcomes(tx, doc, [{ id, at: now }]);
+              await rememberOutcomes(tx, doc, [{ id: job.id, at: now }]);
               await admit();
               return terminal(now);
             }
@@ -164,21 +176,18 @@ export function scheduling(dispatch: ScheduleDispatch, tools: () => ScheduleTool
             if (!existing) {
               if (now > dueAt + recurringWindowMs) skipped = "skipped_late";
               else if (gate !== "ready") skipped = "skipped_unavailable";
-              else if (checkpoint.lastAdmitted !== undefined && (await tx.submission(checkpoint.lastAdmitted))?.status === "queued") skipped = "skipped_queued";
+              else if (priorQueued) skipped = "skipped_queued";
             }
-            const nextDueAt = nextOccurrence(rule, now);
-            const next: Checkpoint = { phase: "wake", park: 0, nextDueAt };
-            if (skipped) {
-              next.last = { dueAt, skipped };
-              if (checkpoint.lastAdmitted !== undefined) next.lastAdmitted = checkpoint.lastAdmitted;
-            } else {
-              next.lastAdmitted = existing?.id ?? await admit();
-              next.last = { dueAt, submissionId: next.lastAdmitted, ...(existing ? {} : { admittedAt: now }) };
+            const next = nextOccurrence(rule, now);
+            if (skipped) source.last = { dueAt, skipped };
+            else {
+              source.lastAdmitted = existing?.id ?? await admit();
+              source.lastAdmittedDueAt = dueAt;
+              source.last = { dueAt, submissionId: source.lastAdmitted, ...(existing ? {} : { admittedAt: now }) };
             }
-            // A fault discards the task checkpoint, but the last processed slot still belongs in history.
-            source.nextDueAt = nextDueAt;
-            source.last = next.last;
-            return sleep(nextDueAt, next);
+            // A fault discards the task checkpoint; the cursor and last slot still belong in history.
+            source.nextDueAt = next;
+            return sleep(next, checkpoint);
           }, context);
           return submitted;
         }), context);
@@ -253,43 +262,93 @@ export async function createScheduleTask(tx: Tx, task: ScheduleTask, branch: Con
   return id;
 }
 
-async function liveJobs(tx: Tx, conversationId?: ConversationId): Promise<Job[]> {
-  // Bounded by confirmation limits, with no history walk even for a long-lived series.
-  const pages = await Promise.all((["pending", "running", "sleeping", "completing"] as const).map(status =>
-    tx.scanTasks({ kind: scheduleTaskKind, conversationId, status }, (conversationId ? branchLimit : totalLimit) + 1)));
-  return pages.flatMap(page => page.items) as Job[];
+async function* unmarkedJobs(tx: Tx) {
+  // Never walk terminal history. Edits bound the number of live generations per schedule, even while paused.
+  for (const status of ["pending", "running", "sleeping", "completing"] as const) {
+    let cursor: Cursor | undefined;
+    do {
+      const page = await tx.scanTasks({ kind: scheduleTaskKind, status, abortRequested: false }, totalLimit, cursor);
+      yield* page.items as Job[];
+      cursor = page.next;
+    } while (cursor);
+  }
 }
 
-/** Reclaim timer-only jobs if the last process stopped after committing cancellation but before its abort mark. */
-export async function cancelledSeries(tx: Tx) {
+async function isPending(tx: Tx, job: Job, source: SourceState) {
+  return isActive(job, source) && source.cancelledAt === undefined && !job.abortRequested && !job.state.outcome
+    && ((source.definition ?? job.input).recurrence !== undefined
+      || !await tx.submissionByRequest(job.conversationId, requestId(logicalId(job))));
+}
+
+/** Reclaim jobs left by a crash after the durable edit/cancel decision but before their abort mark. */
+export async function retiredSchedules(tx: Tx) {
   const ids: TaskId[] = [];
-  for (const job of await liveJobs(tx)) {
-    if (job.input.recurrence && !job.abortRequested && (await tx.doc(Source, job.input.key, null)).cancelledAt !== undefined) ids.push(job.id);
+  for await (const job of unmarkedJobs(tx)) {
+    const source = await tx.doc(Source, job.input.key, null);
+    if (!isActive(job, source) || source.cancelledAt !== undefined) ids.push(job.id);
   }
   return ids;
+}
+
+export async function scheduleSummary(tx: Tx, now: number) {
+  const rows = new Map<ConversationId, ScheduleSummary>();
+  for await (const job of unmarkedJobs(tx)) {
+    const source = await tx.doc(Source, job.input.key, null);
+    if (!await isPending(tx, job, source)) continue;
+    const id = job.conversationId;
+    const dueAt = dueOf(job, source);
+    const row = rows.get(id);
+    if (row) {
+      row.count++;
+      row.dueAt = Math.min(row.dueAt, dueAt);
+      row.late ||= dueAt < now;
+    } else {
+      const [doc, record] = await Promise.all([tx.doc(BranchDoc, id), tx.conversation(id)]);
+      if (!record || record.owner || doc.archived) continue;
+      rows.set(id, { id, title: doc.title || (id === ROOT_CONVERSATION_ID ? ROOT_TITLE : `Branch ${id}`), count: 1, dueAt, late: dueAt < now });
+    }
+  }
+  return { branches: [...rows.values()].sort((a, b) => a.dueAt - b.dueAt || a.id - b.id) };
 }
 
 function queuedState(submission: SubmissionRecord | undefined) {
   return submission?.status === "queued" ? "queued" : submission?.entry !== undefined ? "submitted" : "not_posted";
 }
 
-async function view(tx: Tx, job: Job, now: number): Promise<Schedule> {
-  const { id, conversationId: branchId, input: { content, key, recurrence }, state } = job;
-  const source = await tx.doc(Source, key, null);
-  const dueAt = state.checkpoint?.nextDueAt ?? source.nextDueAt ?? job.input.dueAt;
-  const displayTime = job.input.displayTime ?? (recurrence && displayPattern(recurrence));
-  const base: Omit<Schedule, "status" | "late"> = { id, branchId, content, dueAt, ...(displayTime ? { displayTime } : {}) };
-  if (recurrence) {
-    base.recurrence = recurrence;
-    const last = state.checkpoint?.last ?? source.last;
-    if (last && "skipped" in last) base.last = { dueAt: last.dueAt, status: last.skipped };
-    else if (last) {
-      const submission = await tx.submission(last.submissionId);
-      base.last = { dueAt: last.dueAt, status: queuedState(submission), ...(last.admittedAt === undefined ? {} : { admittedAt: last.admittedAt }),
-        unanswered: submission?.status === "unanswered" };
-    }
-  } else {
-    const submission = await tx.submissionByRequest(branchId, requestId(id));
+function details(job: Job, source: SourceState) {
+  const { content, recurrence, displayTime = recurrence && displayPattern(recurrence) } = source.definition ?? job.input;
+  return { id: logicalId(job), branchId: job.conversationId, content, dueAt: dueOf(job, source),
+    ...(displayTime ? { displayTime } : {}), ...(recurrence ? { recurrence: { ...recurrence } } : {}) };
+}
+
+function editState(job: Job, source: SourceState): NonNullable<Schedule["edit"]> {
+  const definition = source.definition ?? job.input;
+  return { revision: revisionOf(job, source), ...localValues(dueOf(job, source), definition.recurrence?.zone ?? definition.zone ?? "UTC") };
+}
+
+async function lookup(tx: Tx, branchId: ConversationId, id: number) {
+  const original = await tx.task(id as TaskId) as Job | undefined;
+  if (!original || original.kind !== scheduleTaskKind || original.conversationId !== branchId || original.input.logicalId !== undefined) {
+    throw new HttpError(404, "Schedule not found in this branch");
+  }
+  const source = await tx.doc(Source, original.input.key, null);
+  return source.activeTask === undefined ? original : await tx.task(source.activeTask) as Job;
+}
+
+async function view(tx: Tx, job: Job, now: number, editable = false): Promise<Schedule> {
+  const { conversationId: branchId, state } = job;
+  const source = await tx.doc(Source, job.input.key, null);
+  const base: Omit<Schedule, "status" | "late"> = details(job, source);
+  const { id, dueAt, recurrence } = base;
+  const last = source.last ?? state.checkpoint?.last;
+  if (last && "skipped" in last) base.last = { dueAt: last.dueAt, status: last.skipped };
+  else if (last) {
+    const submission = await tx.submission(last.submissionId);
+    base.last = { dueAt: last.dueAt, status: queuedState(submission), ...(last.admittedAt === undefined ? {} : { admittedAt: last.admittedAt }),
+      unanswered: submission?.status === "unanswered" };
+  }
+  if (!recurrence) {
+    const submission = await tx.submissionByRequest(branchId, requestId(logicalId(job)));
     const admittedAt = state.outcome?.result?.admittedAt;
     if (submission) return {
       ...base, submissionId: submission.id, ...(submission.entry === undefined ? {} : { entryId: submission.entry }),
@@ -298,8 +357,9 @@ async function view(tx: Tx, job: Job, now: number): Promise<Schedule> {
     };
   }
   if (source.cancelledAt !== undefined) return { ...base, status: "cancelled", late: false, cancelledAt: source.cancelledAt };
-  if (state.outcome !== undefined || job.abortRequested) return { ...base, status: "failed", late: false };
-  return { ...base, status: "pending", late: now > dueAt };
+  if (state.outcome !== undefined || job.abortRequested) return { ...base, status: "failed", late: false,
+    ...(job.id === id ? {} : { taskId: job.id }) };
+  return { ...base, status: "pending", late: now > dueAt, ...(editable ? { edit: editState(job, source) } : {}) };
 }
 
 function affirmative(text: string) {
@@ -440,42 +500,113 @@ export function confirmSchedule(task: ScheduleTask, branch: Conversation, call: 
       throw new HttpError(409, "Ask for a separate, fresh 'yes' or 'confirm' to this exact proposal. Prepare a new proposal if its review is no longer the latest reply.");
     }
     if (proposal.confirmed?.by === submission.id) {
-      return view(tx, await tx.task(proposal.confirmed.id) as Job, now);
+      return view(tx, await lookup(tx, branch.id, proposal.confirmed.id), now);
     }
     if (doc.archived) throw new HttpError(409, "Cannot confirm a schedule in an archived branch");
     if (proposal.confirmed || doc.scheduleReview?.id !== id || doc.lastInput?.id !== submission.id || now >= review.expiresAt) {
       throw new HttpError(409, "This proposal was already used, superseded or has elapsed. Present a fresh proposal before saving.");
     }
     assertRecentDecision(acceptedAt, now);
-    const jobs = await liveJobs(tx);
-    if (jobs.length >= totalLimit || jobs.filter(job => job.conversationId === branch.id).length >= branchLimit) {
-      throw new HttpError(409, `Schedule limit reached (${branchLimit} per branch, ${totalLimit} total); cancel an existing schedule or wait for it to settle`);
+    let total = 0;
+    let local = 0;
+    for await (const job of unmarkedJobs(tx)) {
+      if (!await isPending(tx, job, await tx.doc(Source, job.input.key, null))) continue;
+      if (++total >= totalLimit || (job.conversationId === branch.id && ++local >= branchLimit)) {
+        throw new HttpError(409, `Schedule limit reached (${branchLimit} per branch, ${totalLimit} total); cancel an existing schedule or wait for it to settle`);
+      }
     }
     const job: Input = { key: id, content: review.content, dueAt: review.dueAt, displayTime: review.displayTime,
-      ...(review.recurrence ? { recurrence: { ...review.recurrence } } : {}) };
+      ...(review.recurrence ? { recurrence: { ...review.recurrence } } : {}), ...(review.zone ? { zone: review.zone } : {}) };
     const jobId = await createScheduleTask(tx, task, branch.id, job);
     proposal.confirmed = { id: jobId, by: submission.id };
-    const { key: _key, ...saved } = job;
+    const { key: _key, zone: _zone, ...saved } = job;
     return { ...saved, branchId: branch.id, id: jobId, status: "pending", late: false } satisfies Schedule;
   }, context);
 }
 
 export function listSchedules(branch: Conversation, now: number, context = ctx) {
   return branch.commit(async tx => {
-    const live = await liveJobs(tx, branch.id);
     const doc = await tx.doc(BranchDoc, branch.id);
     await reconcileOutcomes(tx, doc);
-    const indexed = (await Promise.all((doc.recentSchedules ?? []).map(id => tx.task(id)))) as (Job | undefined)[];
-    const jobs = new Map([...live, ...indexed.filter(job => job !== undefined)].map(job => [job.id, job]));
-    const items = await Promise.all([...jobs.values()].map(async job => {
-      const item = await view(tx, job, now);
-      return { item, id: job.id, at: item.cancelledAt ?? item.admittedAt ?? job.endedAt ?? 0 };
-    }));
+    const indexed = new Set([...(doc.outstandingSchedules ?? []), ...(doc.recentSchedules ?? [])]);
+    const items = (await Promise.all([...indexed].map(async id => {
+      const job = await tx.task(id) as Job | undefined;
+      if (!job) return;
+      const item = await view(tx, job, now, !doc.archived);
+      return { item, id: logicalId(job), at: item.cancelledAt ?? item.admittedAt ?? job.endedAt ?? 0 };
+    }))).filter(item => item !== undefined);
     const pending = items.filter(({ item }) => item.status === "pending").map(({ item }) => item)
       .sort((a, b) => a.dueAt - b.dueAt || a.id - b.id);
     const history = items.filter(({ item }) => item.status !== "pending")
       .sort(newestOutcome).slice(0, recentLimit).map(({ item }) => item);
     return { jobs: [...pending, ...history] };
+  }, context);
+}
+
+const editSchema = obj({ revision: str({ pattern: "^\\d{1,16}:-?\\d{1,16}$" }),
+  content: opt(str({ maxLength: scheduledPromptBytes })), time: opt(scheduleEditTimeSchema) });
+const editValidator = compile(editSchema);
+export type SchedulePatch = Static<typeof editSchema>;
+
+export function schedulePatch(body: unknown): SchedulePatch {
+  if (!editValidator.check(body)) throw new HttpError(400, "Expected a schedule revision and optional prompt or date/time and recurrence changes");
+  return body;
+}
+
+export function editSchedule(task: ScheduleTask, branch: Conversation, id: number, patch: SchedulePatch, now: number, context = ctx) {
+  return branch.commit(async tx => {
+    const job = await lookup(tx, branch.id, id);
+    const doc = await tx.doc(BranchDoc, branch.id);
+    if (doc.archived) throw new HttpError(409, "Cannot edit a schedule in an archived branch");
+    const source = await tx.doc(Source, job.input.key, null);
+    const current = await view(tx, job, now, true);
+    if (current.submissionId !== undefined) throw new HttpError(409, "This prompt was already admitted and cannot be edited");
+    if (!current.edit) throw new HttpError(409, "This schedule is no longer pending");
+    if (patch.revision !== current.edit.revision) throw new HttpError(409, "This schedule changed or ran since you opened it");
+    const old = source.definition ?? job.input;
+    const lastAdmitted = lastAdmittedOf(job, source);
+    // Older checkpoints have the submission ID but not the due instant; its recurring request ID encodes both.
+    let lastDue = source.lastAdmittedDueAt;
+    if (patch.time && lastAdmitted !== undefined && lastDue === undefined) {
+      const prefix = `${requestId(logicalId(job))}:`;
+      const key = (await tx.submission(lastAdmitted))?.requestId;
+      if (key?.startsWith(prefix)) lastDue = Number(key.slice(prefix.length));
+    }
+    const time = patch.time && resolveEditedTime(patch.time, { ...current, zone: old.zone }, now, lastDue);
+    const content = patch.content ?? old.content;
+    if (patch.content !== undefined) validPrompt(patch.content);
+    if (!time && content === old.content) return { schedule: current };
+
+    const { dueAt, displayTime, recurrence, zone } = time || { ...old, dueAt: current.dueAt };
+    const definition: Definition = { content, dueAt, ...(displayTime ? { displayTime } : {}),
+      ...(recurrence ? { recurrence: { ...recurrence } } : {}), ...(zone ? { zone } : {}) };
+    // In-place if unparked (including paused pending work), prompt-only, or an earlier wake already exists.
+    // A replacement has no sleep to inherit; it reads the committed cursor when it first runs and parks there.
+    const replace = time && job.state.status === "sleeping" && dueAt < (job.state.until ?? Infinity);
+    const superseded: TaskId[] = [];
+    if (replace) {
+      for (const id of source.superseded ?? []) {
+        const retired = await tx.task(id);
+        if (retired && retired.state.status !== "terminal") superseded.push(id);
+      }
+      if (superseded.length >= 2) throw new HttpError(503, "A previous edit is still being released; try saving again shortly");
+    }
+    source.revision = (source.revision ?? 0) + 1;
+    source.nextDueAt = dueAt;
+    source.definition = definition;
+    if (lastAdmitted !== undefined) source.lastAdmitted = lastAdmitted;
+    if (lastDue !== undefined) source.lastAdmittedDueAt = lastDue;
+    const schedule: Schedule = { ...details(job, source), ...(current.last ? { last: current.last } : {}),
+      status: "pending", late: now > dueAt, edit: editState(job, source) };
+    if (!replace) return { schedule };
+
+    const active = await tx.createTask(task, { ...definition, key: job.input.key, logicalId: logicalId(job) },
+      { ownership: { kind: "conversation" }, background: true });
+    source.activeTask = active;
+    source.superseded = [...superseded, job.id];
+    delete source.definition;
+    doc.outstandingSchedules = (doc.outstandingSchedules ?? []).map(id => id === job.id ? active : id);
+    return { schedule, retired: job.id };
   }, context);
 }
 
@@ -498,8 +629,7 @@ export function cancelSchedule(branch: Conversation, id: number, now: number, ca
   return branch.commit(async tx => {
     const decision = call && await operatorDecision(tx, call);
     if (decision && decision.data.cancelId !== id) throw new HttpError(409, `Ask the operator to send 'Cancel schedule #${id}' in a separate message`);
-    const job = await tx.task(id as TaskId) as Job | undefined;
-    if (!job || job.kind !== scheduleTaskKind || job.conversationId !== branch.id) throw new HttpError(404, "Schedule not found in this branch");
+    const job = await lookup(tx, branch.id, id);
     const result = await markCancelled(tx, job, now, decision ? async () => {
       assertRecentDecision(decision.acceptedAt, now);
       if ((await tx.doc(BranchDoc, branch.id)).lastInput?.id !== decision.submission.id) {
@@ -509,23 +639,25 @@ export function cancelSchedule(branch: Conversation, id: number, now: number, ca
     if (result.submissionId !== undefined) throw new HttpError(409, "This prompt was already admitted; normal queue and Abort rules apply");
     if (result.status !== "cancelled") throw new HttpError(409, "This schedule is no longer pending");
     await wakeCancelled(tx, job);
-    return result;
+    return { schedule: result, retired: job.id };
   }, context);
 }
 
 /** Called in the same commit that archives the branch, under the admission line. */
 export async function cancelBranchSchedules(tx: Tx, branch: Conversation, now: number) {
   const cancelled: Job[] = [];
-  for (const job of await liveJobs(tx, branch.id)) {
-    if ((await markCancelled(tx, job, now)).status === "cancelled") cancelled.push(job);
+  const doc = await tx.doc(BranchDoc, branch.id);
+  for (const id of doc.outstandingSchedules ?? []) {
+    const job = await tx.task(id) as Job | undefined;
+    if (job && (await markCancelled(tx, job, now)).status === "cancelled") cancelled.push(job);
   }
   // Start all signal reads before any stages a task table write.
   await Promise.all(cancelled.map(job => wakeCancelled(tx, job)));
-  return cancelled.filter(job => job.input.recurrence).map(job => job.id);
+  return cancelled.map(job => job.id);
 }
 
 export function scheduleChatList(jobs: Schedule[], now: number) {
-  return { serverTime: new Date(now).toISOString(), jobs: jobs.map(job => ({ ...job,
+  return { serverTime: new Date(now).toISOString(), jobs: jobs.map(({ edit: _edit, ...job }) => ({ ...job,
     ...(job.recurrence ? { nextRun: job.status === "pending" ? displayInstant(job.dueAt, job.recurrence.zone) : null } : {}),
   })) };
 }

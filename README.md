@@ -337,20 +337,32 @@ A proposal expires after 15 minutes or when its first run is due, whichever is e
 schedule ID after saving.
 Scheduled turns, tool results and model-authored fork prompts cannot supply chat approval.
 
-Ask “List my schedules” or “Cancel schedule #123” in the branch. You can also open **⋯ → Schedules** to list or
-cancel without the model, even while the branch is busy. The list shows next due times and recent outcomes, including
-queue, skip and failure states, not reply completion. If the browser cannot format the schedule's time zone, it shows
-the instant in UTC. A failed schedule has no future runs: check the server log by task ID and schedule it again in
-chat if needed. Cancelling a series or archiving a branch stops future occurrences; already queued prompts follow
-normal **Abort** rules. Delivered text is labelled **Scheduled prompt** in the browser, CLI, and branch reads. The
-browser renders it as text, not Markdown; the CLI and `read_branch` escape control characters in scheduled text
-for terminal display. Forks can inherit existing messages, not schedules or approvals.
+Use **Schedules** in the branch sidebar (or phone branch drawer) to see branches with pending prompts, overdue
+first. The branch name opens that conversation; **Manage** opens its schedules without leaving the current chat.
+**⋯ → Schedules** still opens the current branch's dialog. Both work while a branch is busy. Ask “List my schedules”
+or “Cancel schedule #123” in the branch if you prefer chat.
+
+In the dialog, **Edit** changes the text, date/time, zone or recurrence of a pending schedule without changing its ID.
+A prompt-only edit preserves the exact next run, even if overdue. Changing the time requires a future first run
+within 366 days; the dialog shows the server-confirmed next run after saving. A one-time local time in a spring
+clock gap is rejected; for an ambiguous fall hour, enter its explicit offset or switch to UTC. When no named zone
+was given in chat, the editor uses UTC without changing the instant. If a one-shot has already queued or a newer
+version was saved, the editor keeps your text and asks you to reload. Changes to future occurrences never withdraw
+or rewrite queued or posted prompts. A series converted to one time waits if its prior occurrence is still queued.
+
+The branch dialog also shows recent queue, skip and failure states, not reply completion. If the browser cannot
+format the schedule's time zone, it shows the instant in UTC. A failed schedule has no future runs: check the server
+log by the task ID shown and schedule it again in chat if needed. Cancelling a series or archiving a branch stops
+future occurrences; already queued prompts follow normal **Abort** rules. Delivered text is labelled **Scheduled
+prompt** in the browser, CLI, and branch reads. The browser renders it as text, not Markdown; the CLI and
+`read_branch` escape control characters in scheduled text for terminal display. Forks can inherit existing messages,
+not schedules or approvals.
 
 One-shots queue once when possible, even if late. Recurrences keep local wall time in the chosen IANA zone: a
 spring-forward gap is skipped and a repeated fall-back hour runs once at the earlier instant. A slot over one minute
 late, one the server cannot admit, or one whose previous occurrence is still queued is skipped without backfill.
 Queue admission never steers a busy turn. Schedules persist through restarts and upgrades without keeping a branch
-busy. No OS wake, attachments, schedule edits, shell/operator commands as payloads, or external notifications.
+busy. No OS wake, attachments, shell/operator commands as payloads, or external notifications.
 
 ## Connected apps: Gym
 
@@ -481,14 +493,20 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   acknowledges admission, not placement. Reuse the request ID only to retry the same send. The content `/upgrade` starts an [upgrade](#upgrade) instead: `202 { "upgrade": "started" }`, or 409 when the server
   is busy or not a managed install. `/connect`, `/connect <id>` and `/disconnect <id>` return `202 { notice }`
   without a model turn. App mutations are refused with 409 while the branch is busy.
-- `GET /api/conversations/:id/schedules` is private, same-origin and no-store. It returns `{ jobs }` with pending
-  prompts and up to 20 recent outcomes. A record has numeric `id`, `branchId`, `content`, `dueAt` (next due time for
-  a pending series, in epoch milliseconds), `displayTime`, `status` and `late`. Recurring records include `recurrence`
-  and, once a slot is processed, `last`. One-shots include `admittedAt`, `submissionId` and `entryId` when known.
-  `DELETE /api/conversations/:id/schedules/:jobId` cancels future occurrences; an already admitted one-shot returns
-  `409`, and a job in another branch is not found. There is no creation endpoint: chat uses durable prepare and
-  confirm tools, with text up to 8 KiB, first run within 366 days, and at most 20 live jobs per branch / 100 total.
-  Dispatch request IDs are reserved, not usable with `/messages`.
+- Schedule routes are private, same-origin and no-store. `GET /api/schedules` returns `{ branches }` sorted by
+  earliest pending `dueAt`, with only `id`, `title`, `count`, `dueAt` and `late` for each non-archived branch that
+  has pending work. `GET /api/conversations/:id/schedules` returns `{ jobs }` with pending prompts and up to 20
+  recent outcomes. Each has numeric `id`, `branchId`, `content`, `dueAt` (epoch milliseconds), `displayTime`, `status`
+  and `late`. Series include `recurrence`; the last processed slot, including after conversion to a one-shot, is
+  `last`. One-shots include `admittedAt`, `submissionId` and `entryId` when known. Pending editable rows have
+  `edit: { revision, local, zone, offset }`.
+- `PATCH /api/conversations/:id/schedules/:jobId` requires the matching browser `Origin` and JSON with `revision`
+  and optional `content` and `time`. Omit `time` to keep the due instant. `time` is `{ kind: "local", local, zone,
+  offset? }` or `{ kind: "recurring", pattern, time, zone, startDate?, weekday? }`. It returns the updated record, or
+  `409` if the revision is stale or the job is no longer editable. `DELETE` on the same URL cancels future runs
+  and returns `409` if a one-shot was admitted. A job from another branch is not found. There is no creation
+  endpoint: chat uses durable prepare and confirm tools, with text up to 8 KiB, first run within 366 days, and at
+  most 20 pending jobs per branch / 100 total. Dispatch request IDs are reserved, not usable with `/messages`.
 - `/api/conversations/:id/attachments` requires `X-Aipatty-Attachment: 1` and does not enable CORS.
   `POST` takes a raw `application/octet-stream` body and `X-Aipatty-Filename` (a percent-encoded UTF-8 label),
   returning `201 { id, name, size }`. `DELETE /attachments/:fileId` discards an unadmitted upload from this

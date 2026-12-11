@@ -25,9 +25,11 @@ import { openPages, type Pages } from "./pages/index.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, scheduledPromptLabel, usageCost, type AppCommand } from "./protocol.ts";
-import { admitBranchInput, cancelBranchSchedules, cancelSchedule, cancelledSeries, confirmSchedule, listSchedules,
-  proposeSchedule, scheduleChatList, scheduleTaskKind, scheduling, type ScheduleDispatch, type ScheduleTools,
+import { admitBranchInput, cancelBranchSchedules, cancelSchedule, confirmSchedule, editSchedule, listSchedules,
+  proposeSchedule, retiredSchedules, scheduleChatList, scheduleSummary, scheduleTaskKind, scheduling,
+  type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
 } from "./schedules.ts";
+import type { Schedule } from "./web/shared.ts";
 import { queued, treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
 import { Uploads, uploadsExtension } from "./uploads.ts";
@@ -88,7 +90,9 @@ export interface AgentHost {
   newBranch(title: unknown): Promise<BranchInfo>;
   archive(conversation: Conversation): Promise<void>;
   listSchedules(conversation: Conversation): ReturnType<typeof listSchedules>;
-  cancelSchedule(conversation: Conversation, id: number): ReturnType<typeof cancelSchedule>;
+  scheduleSummary(): Promise<Awaited<ReturnType<typeof scheduleSummary>>>;
+  editSchedule(conversation: Conversation, id: number, patch: SchedulePatch): Promise<Schedule>;
+  cancelSchedule(conversation: Conversation, id: number): Promise<Schedule>;
   enableSchedules(): void;
   /**
    * Start a branch from `from`'s history through entry `at`, with `from`'s current model and thinking level. Without
@@ -459,7 +463,8 @@ async function openOwnedHost(config: Config, {
       }, context));
     };
     function assertScheduleWrites() {
-      if (!schedulesReady) throw new HttpError(409, "Try again after the upgrade has finished");
+      if (harnessClosing) throw new HttpError(503, "Server is shutting down; try again after restart");
+      if (!schedulesReady || upgrading) throw new HttpError(409, "Try again after the upgrade has finished");
     }
     async function scheduleBranch(id: ConversationId) {
       const target = await conversation(String(id));
@@ -469,24 +474,27 @@ async function openOwnedHost(config: Config, {
     function scheduleWrite<T>(id: ConversationId, context: Context, write: (branch: Conversation) => Promise<T>) {
       return exclusive(async () => {
         assertScheduleWrites();
-        if (upgrading) throw new HttpError(409, "Try scheduling again after the upgrade has finished");
         return write(await scheduleBranch(id));
       }, context);
     }
     const logCleanup = (error: unknown) => {
-      if (!harnessClosing) console.error("Could not release cancelled schedules:", error);
+      if (!harnessClosing) console.error("Could not release retired schedules:", error);
     };
-    function cleanCancelled(id: number) {
-      // The flag is already durable. This only releases a timer-only recurring sleeper before its next wake.
-      void harness.abortTask(id as TaskId, ctx).catch(logCleanup);
+    function cleanRetired(id: TaskId) {
+      // The decision is already durable. Don't join task cleanup while holding any host/branch gate.
+      void harness.abortTask(id, ctx).catch(logCleanup);
     }
-    function recoverCancelled() {
-      void harness.commit(cancelledSeries, ctx).then(ids => ids.forEach(cleanCancelled), logCleanup);
+    let checkingRetired = false;
+    function recoverRetired() {
+      if (checkingRetired || harnessClosing) return;
+      checkingRetired = true;
+      void harness.commit(retiredSchedules, ctx).then(ids => ids.forEach(cleanRetired), logCleanup)
+        .finally(() => { checkingRetired = false; });
     }
     async function cancelInBranch(target: Conversation, id: number, call?: Parameters<typeof cancelSchedule>[3], context = ctx) {
-      const job = await cancelSchedule(target, id, now(), call, context);
-      if (job.status === "cancelled" && job.recurrence) cleanCancelled(job.id);
-      return job;
+      const { schedule, retired } = await cancelSchedule(target, id, now(), call, context);
+      cleanRetired(retired);
+      return schedule;
     }
     scheduleTools = {
       proposeSchedule: (call, args, context) => scheduleWrite(call.conversationId, context, target => proposeSchedule(target, call, args, now(), context)),
@@ -643,7 +651,7 @@ async function openOwnedHost(config: Config, {
             (await tx.doc(BranchDoc, target.id)).archived = true;
             return cancelBranchSchedules(tx, target, now());
           }, ctx);
-          cancelled.forEach(cleanCancelled);
+          cancelled.forEach(cleanRetired);
         });
         uploads.kick();
       },
@@ -651,9 +659,16 @@ async function openOwnedHost(config: Config, {
         if (schedulesReady) return;
         schedulesReady = true;
         scheduleActivation.resolve();
-        recoverCancelled();
+        recoverRetired();
       },
       listSchedules: target => listSchedules(target, now()),
+      scheduleSummary: () => harness.commit(tx => scheduleSummary(tx, now()), ctx),
+      editSchedule: (target, id, patch) => exclusive(async () => {
+        assertScheduleWrites();
+        const { schedule, retired } = await editSchedule(schedules.task, target, id, patch, now());
+        if (retired !== undefined) cleanRetired(retired);
+        return schedule;
+      }),
       cancelSchedule: (target, id) => exclusive(() => {
         assertScheduleWrites();
         return cancelInBranch(target, id);
@@ -739,12 +754,14 @@ async function openOwnedHost(config: Config, {
       },
       conversation,
     };
-    if (schedulesReady) recoverCancelled();
+    if (schedulesReady) recoverRetired();
     if (!blocked.size) harness.resume();
     // Durable owns the persisted deadlines and normal timers. A relative OS timer can lag a wall-clock jump;
     // periodically ask Durable whether work is due. Never re-enable its deliberately paused recovery scheduler.
     const clockCheck = setInterval(() => {
-      if (blocked.size || !schedulesReady) return;
+      if (!schedulesReady) return;
+      recoverRetired();
+      if (blocked.size) return;
       try { if (harness.wake().active) harness.resume(); }
       catch (error) { if (!harnessClosing) console.error("Could not check scheduled deadlines:", error); }
     }, scheduleClockCheckMs).unref();

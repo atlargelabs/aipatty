@@ -8,7 +8,8 @@ import { BranchDoc } from "../src/branches.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { agentForkEntryKind, messageText } from "../src/protocol.ts";
 import { nextOccurrence, resolveScheduleTime, type ScheduleTime } from "../src/schedule-time.ts";
-import { cancelBranchSchedules, createScheduleTask, scheduleRequestPrefix, scheduling } from "../src/schedules.ts";
+import { cancelBranchSchedules, createScheduleTask, editSchedule, scheduleRequestPrefix, scheduleTaskKind, scheduling,
+  type SchedulePatch } from "../src/schedules.ts";
 import { scheduledEntryKind, scheduledPromptBytes, type Schedule } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fixture, fauxConfig, until } from "./helpers.ts";
@@ -18,6 +19,7 @@ const model = { provider: "faux", modelId: "faux-1" };
 const start = Date.parse("2030-01-05T16:00:00Z");
 const minute = 60_000;
 const iso = (ms: number) => new Date(ms).toISOString();
+const utc = (at: number) => ({ kind: "local", local: iso(at).slice(0, -1), zone: "UTC" } as const);
 
 function clock() {
   let time = start;
@@ -243,6 +245,8 @@ test("overdue jobs stay pending during an upgrade or missing model, then use the
   assert.equal((await status(host, root, job.id, "pending")).late, true);
   await until(() => host.harness.getTask(job.id as TaskId, ctx), task => task?.state.status === "running");
   await assert.rejects(host.cancelSchedule(root, job.id), /upgrade has finished/);
+  const pending = await status(host, root, job.id, "pending");
+  await assert.rejects(host.editSchedule(root, job.id, { revision: pending.edit!.revision, content: "Not during upgrade" }), /upgrade has finished/);
   const side = (await host.conversation(String((await host.newBranch("Pending candidate")).id)))!;
   await assert.rejects(host.archive(side), /upgrade has finished/);
   host.enableSchedules();
@@ -268,7 +272,7 @@ test("startup leaves overdue jobs intact while a different branch's interrupted 
   const initialModels = createModels();
   initialModels.setProvider(initialFaux.provider);
   const before = await openHost(config, { models: initialModels, ...time.options });
-  let sideId: number, job: Schedule;
+  let sideId: number, job: Schedule, future: Schedule;
   try {
     const root = (await before.conversation("root"))!;
     await before.setModel(replacement, root);
@@ -276,7 +280,9 @@ test("startup leaves overdue jobs intact while a different branch's interrupted 
     await before.submit((await before.conversation(String(sideId)))!, { type: "input", content: "Do not replay this." });
     await interrupted.entered;
     job = await schedule(root, "while-away", due);
+    future = await schedule(root, "edit-while-paused", due + day);
     await time.armed(due);
+    await until(() => before.harness.getTask(future.id as TaskId, ctx), job => job?.state.status === "sleeping");
   } finally { await before.close(); }
   time.to(due + 5_000);
   const faux = fauxProvider({ models: [{ id: replacement.modelId }] });
@@ -287,7 +293,19 @@ test("startup leaves overdue jobs intact while a different branch's interrupted 
   t.after(() => host.close());
   const root = (await host.conversation("root"))!;
   await assert.rejects(host.assertRunning(), /interrupted work/);
-  assert.equal((await status(host, root, job.id, "pending")).late, true);
+  const overdue = await status(host, root, job.id, "pending");
+  assert.equal(overdue.late, true);
+  assert.equal((await host.editSchedule(root, job.id, { revision: overdue.edit!.revision, content: "Updated while overdue" })).dueAt, due);
+  let revised = await status(host, root, future.id, "pending");
+  for (let i = 0; i < 24; i++) {
+    const at = due + (180 - i) * minute;
+    revised = await host.editSchedule(root, future.id, { revision: revised.edit!.revision, time: utc(at) });
+    assert.equal(revised.dueAt, at);
+  }
+  const graph = (await host.harness.inspect(ctx)).tasks.filter(task => task.record.kind === scheduleTaskKind);
+  assert.ok(graph.length <= 3, "repeated earlier edits only replace the parked generation, not its pending successor");
+  assert.equal((await host.scheduleSummary()).branches[0].count, 2, "retired work does not count as active");
+  assert.equal((await host.cancelSchedule(root, future.id)).status, "cancelled");
   const cancelled = await schedule(root, "cancel-while-paused", due + day, "Cancel while paused", daily);
   assert.equal((await host.cancelSchedule(root, cancelled.id)).status, "cancelled");
   await assert.rejects(host.assertRunning(), /interrupted work/, "marking a series cancelled cannot resume blocked work");
@@ -296,7 +314,7 @@ test("startup leaves overdue jobs intact while a different branch's interrupted 
   await status(host, root, job.id, "submitted");
   await root.waitForIdle(ctx);
   assert.equal(faux.state.callCount, 1);
-  assert.equal((await scheduled(root)).length, 1);
+  assert.deepEqual((await scheduled(root)).map(entry => messageText(entry.model![0])), ["Updated while overdue"]);
 });
 
 const tool = (name: string, args: Parameters<typeof fauxToolCall>[1], id?: string) =>
@@ -432,7 +450,14 @@ test("proposal and confirmation each replay after a committed tool interruption;
     })]);
     assert.equal(job.dueAt, review.dueAt);
     assert.equal(job.content, review.content);
-    assert.deepEqual((await second.listSchedules(reopened)).jobs, [job]);
+    const [{ edit, ...listed }] = (await second.listSchedules(reopened)).jobs;
+    assert.deepEqual(listed, job);
+    assert.equal(edit?.zone, "America/New_York");
+    // Confirm is already durable, but its response hasn't been recorded. Commit a manual operator edit
+    // to the same saved ID before replay, using the production transaction without the paused host line.
+    const revised = await editSchedule(fixtureTask, reopened, job.id,
+      { revision: edit!.revision, content: "  Edited after confirmation.  " }, start + 2 * minute);
+    assert.equal(revised.schedule.id, job.id);
   } finally { await api.close(); await second.close(); savedJob.restore(); }
 
   // Replay after both the original reply's freshness and the scheduled instant have elapsed.
@@ -450,7 +475,9 @@ test("proposal and confirmation each replay after a committed tool interruption;
   assert.equal((await retry.wait(ctx)).status, "done");
   const confirmed = (await toolsUsed(target)).at(-1)!;
   assert.equal(confirmed.isError, false, messageText(confirmed));
-  assert.equal(JSON.parse(messageText(confirmed)).id, job.id);
+  const replayed = JSON.parse(messageText(confirmed));
+  assert.equal(replayed.id, job.id);
+  assert.equal(replayed.content, "  Edited after confirmation.  ");
   await target.waitForIdle(ctx);
   const admitted = await status(third, target, job.id, "submitted");
   assert.equal(admitted.dueAt, job.dueAt);
@@ -578,14 +605,15 @@ test("a committed chat cancellation replays after the approval window closes", {
   const firstApi = await startApi(first, health, 0);
   const branch = (await first.conversation("root"))!;
   const series = await schedule(branch, "cancellation-replay", start + 30 * minute, "Inspect plants", daily);
-  const paused = pauseAfterCommit<Schedule>(t, branch, jobPayload);
+  const paused = pauseAfterCommit<{ schedule: Schedule }>(t, branch, value => !!value && typeof value === "object"
+    && "schedule" in value && jobPayload(value.schedule));
   let cancellationId!: SubmissionId;
   try {
     faux.setResponses([tool("cancel_schedule", { id: series.id }), fauxAssistantMessage("The series was cancelled.")]);
     const sent = await send(`http://127.0.0.1:${firstApi.port}/api/conversations/`, first, branch, `Cancel schedule #${series.id}.`);
     cancellationId = sent.id;
     const beforeCut = await Promise.race([paused.published, sent.wait(ctx).then(() => assert.fail("Cancellation ended without committing"))]);
-    assert.equal(beforeCut.status, "cancelled");
+    assert.equal(beforeCut.schedule.status, "cancelled");
   } finally { await firstApi.close(); await first.close(); paused.restore(); }
   time.to(start + 20 * minute);
   const second = await openHost(config, options);
@@ -1249,4 +1277,239 @@ test("recent outcomes include older jobs that have just been admitted", { timeou
       jobs => jobs.filter(job => job.last?.status === "skipped_unavailable").length === 20);
     assert.equal(all.filter(job => job.status !== "pending")[0].id, old.id);
   } finally { resume(); }
+});
+
+test("editing sleepers earlier and later changes actual admission, while prompt-only edits keep the exact slot", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const host = await openHost(fauxConfig(await fixture(t)), time.options);
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const early = await schedule(root, "move-earlier", start + 10 * minute);
+  const late = await schedule(root, "move-later", start + 2 * minute);
+  await time.armed(late.dueAt);
+  await until(() => host.harness.getTask(early.id, ctx), job => job?.state.status === "sleeping");
+  const earlyAt = start + 4 * minute + 123;
+  const lateAt = start + 8 * minute + 987;
+  const revise = async (job: Schedule, patch: Omit<SchedulePatch, "revision">) => host.editSchedule(root, job.id, {
+    revision: (await status(host, root, job.id, "pending")).edit!.revision, ...patch,
+  });
+  const moved = await revise(early, { time: utc(earlyAt) });
+  assert.equal(moved.id, early.id);
+  const unchanged = await revise(early, { time: utc(earlyAt) });
+  assert.equal(unchanged.edit?.revision, moved.edit?.revision, "an identical edit must not create another revision or timer");
+  const movedLate = await revise(late, { time: utc(lateAt) });
+  assert.equal(movedLate.id, late.id);
+  const promptOnly = await revise(early, { content: "  First\nwith exact spacing.  " });
+  assert.equal(promptOnly.dueAt, earlyAt);
+  assert.equal(promptOnly.edit?.local, utc(earlyAt).local);
+  await assert.rejects(host.editSchedule(root, early.id, { revision: moved.edit!.revision, content: "Stale" }), /changed or ran/);
+  assert.equal((await host.scheduleSummary()).branches[0].count, 2);
+
+  time.to(late.dueAt);
+  await time.armed(earlyAt);
+  time.to(earlyAt - 1);
+  assert.deepEqual(await scheduled(root), []);
+  time.to(earlyAt);
+  const admitted = await status(host, root, early.id, "submitted");
+  assert.equal(admitted.edit, undefined);
+  await assert.rejects(host.editSchedule(root, early.id, { revision: promptOnly.edit!.revision, content: "Too late" }), /already admitted/);
+  await time.armed(lateAt);
+  time.to(lateAt);
+  await status(host, root, late.id, "submitted");
+  time.to(early.dueAt); // No old-generation admission at the original deadline.
+  assert.deepEqual((await scheduled(root)).toReversed().map(entry => [entry.data, messageText(entry.model![0])]), [
+    [{ scheduleId: early.id, dueAt: earlyAt }, promptOnly.content], [{ scheduleId: late.id, dueAt: lateAt }, late.content],
+  ]);
+});
+
+test("time and cadence edits share the calendar rules, including DST gaps, repeats and explicit offsets", { timeout: 25_000 }, async t => {
+  const time = clock();
+  time.to(Date.parse("2030-03-09T16:00:00Z"));
+  const host = await openHost(fauxConfig(await fixture(t)), time.options);
+  t.after(() => host.close());
+  const root = (await host.conversation("root"))!;
+  const job = await schedule(root, "calendar-edits", Date.parse("2030-03-12T09:00:00Z"));
+  const current = () => status(host, root, job.id, "pending");
+  const edit = async (patch: Omit<SchedulePatch, "revision">) => host.editSchedule(root, job.id, { revision: (await current()).edit!.revision, ...patch });
+  const zone = "America/New_York";
+  await time.armed(job.dueAt);
+  await assert.rejects(edit({ time: { kind: "local", local: "2030-03-10T02:30", zone } }), /does not exist/);
+  await assert.rejects(edit({ time: { kind: "local", local: "2030-03-10T02:30", zone, offset: "-05:00" } }), /disagree/);
+  const series = await edit({ time: { kind: "recurring", pattern: "daily", time: "02:30", zone, startDate: "2030-03-10" } });
+  const spring = Date.parse("2030-03-11T06:30:00Z");
+  assert.equal(series.dueAt, spring);
+  await time.armed(spring);
+  time.to(spring);
+  await time.armed(spring + day);
+  await root.waitForIdle(ctx);
+  const next = await edit({ time: { kind: "recurring", pattern: "weekly", weekday: "Sunday", time: "01:30", zone, startDate: "2030-11-03" } });
+  const fallEarlier = Date.parse("2030-11-03T05:30:00Z");
+  assert.equal(next.dueAt, fallEarlier);
+  assert.equal(next.last?.dueAt, spring);
+  const local = "2030-11-03T01:30:00.250";
+  await assert.rejects(edit({ time: { kind: "local", local, zone } }), /occurs twice/);
+  await assert.rejects(edit({ time: { kind: "local", local, zone, offset: "-06:00" } }), /disagree/);
+  const once = await edit({ content: "One exact autumn check", time: { kind: "local", local, zone, offset: "-05:00" } });
+  const fallLater = Date.parse("2030-11-03T06:30:00.250Z");
+  assert.equal(once.dueAt, fallLater);
+  assert.equal(once.recurrence, undefined);
+  assert.equal(once.last?.dueAt, spring);
+  assert.deepEqual(once.edit && { local: once.edit.local, zone: once.edit.zone, offset: once.edit.offset }, { local, zone, offset: "-05:00" });
+  const preserved = await edit({ content: "Keep the later instant", time: { kind: "local", local, zone } });
+  assert.equal(preserved.dueAt, fallLater, "preserve the exact existing instant in an ambiguous hour");
+  time.to(fallEarlier);
+  await time.armed(fallLater);
+  assert.equal((await scheduled(root)).length, 1);
+  time.to(fallLater);
+  const settled = await status(host, root, job.id, "submitted");
+  assert.equal(settled.last?.dueAt, spring);
+  assert.deepEqual((await scheduled(root)).toReversed().map(entry => entry.data), [
+    { scheduleId: job.id, dueAt: spring }, { scheduleId: job.id, dueAt: fallLater },
+  ]);
+});
+
+test("a converted one-shot waits behind the old queued occurrence without changing either prompt", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const held = holdTurn();
+  const faux = fauxProvider();
+  faux.setResponses([held.response, fauxAssistantMessage("Answered the old run."), fauxAssistantMessage("Answered the new run.")]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models, ...time.options });
+  t.after(async () => { held.release(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  await host.submit(root, { type: "input", content: "Busy turn" });
+  await held.entered;
+  const job = await schedule(root, "queued edit", start + minute, "Old occurrence", daily);
+  await time.armed(job.dueAt);
+  time.to(job.dueAt);
+  await time.armed(job.dueAt + day);
+  const series = await status(host, root, job.id, "pending");
+  assert.equal(series.last?.status, "queued");
+  const at = start + 2 * minute;
+  const edit = await host.editSchedule(root, job.id, { revision: series.edit!.revision, content: "New occurrence", time: utc(at) });
+  assert.equal(edit.last?.status, "queued");
+  await assert.rejects(host.editSchedule(root, job.id, { revision: series.edit!.revision, content: "Old editor" }), /changed or ran/);
+  await time.armed(at);
+  time.to(at);
+  await time.armed(at + 30_000);
+  assert.equal(await root.commit(tx => tx.submissionByRequest(root.id, `${scheduleRequestPrefix}${job.id}`), ctx), undefined);
+  assert.deepEqual(await scheduled(root), []);
+  held.release();
+  await root.waitForIdle(ctx);
+  time.to(at + 30_000);
+  await status(host, root, job.id, "submitted");
+  assert.deepEqual((await scheduled(root)).toReversed().map(entry => [entry.data, messageText(entry.model![0])]), [
+    [{ scheduleId: job.id, dueAt: job.dueAt }, "Old occurrence"], [{ scheduleId: job.id, dueAt: at }, "New occurrence"],
+  ]);
+});
+
+test("restart after an earlier edit commits but before cleanup fences the old wake and keeps IDs cancellable", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const config = fauxConfig(await fixture(t));
+  const first = await openHost(config, time.options);
+  const root = (await first.conversation("root"))!;
+  const original = start + 10 * minute;
+  const edited = start + 5 * minute;
+  const keep = await schedule(root, "edit-before-crash", original);
+  const cancel = await schedule(root, "cancel-after-crash", original + minute);
+  try {
+    await time.armed(original);
+    await until(() => first.harness.getTask(cancel.id, ctx), job => job?.state.status === "sleeping");
+    t.mock.method(first.harness, "abortTask", async () => "marked" as const);
+    for (const job of [keep, cancel]) {
+      const { edit } = await status(first, root, job.id, "pending");
+      await first.editSchedule(root, job.id, { revision: edit!.revision, time: utc(edited), content: `Edited ${job.content}` });
+      const originalTask = await first.harness.getTask(job.id, ctx);
+      assert.equal(originalTask?.state.status, "sleeping");
+      assert.equal(originalTask?.abortRequested, false);
+    }
+    await time.armed(edited);
+    assert.equal((await first.scheduleSummary()).branches[0].count, 2);
+  } finally { await first.close(); }
+
+  const second = await openHost(config, { ...time.options, deferSchedules: true });
+  try {
+    const reopened = (await second.conversation("root"))!;
+    // Deliberately prevent cleanup on both sides of the crash. Both timer generations can run their phase.
+    t.mock.method(second.harness, "abortTask", async () => "marked" as const);
+    second.enableSchedules();
+    assert.deepEqual((await second.listSchedules(reopened)).jobs.map(job => [job.id, job.dueAt]), [[keep.id, edited], [cancel.id, edited]]);
+    await second.cancelSchedule(reopened, cancel.id);
+    time.to(original + minute);
+    await status(second, reopened, keep.id, "submitted");
+    await until(() => second.harness.getTask(keep.id, ctx), task => task?.state.status === "terminal");
+    assert.deepEqual((await scheduled(reopened)).map(entry => entry.data), [{ scheduleId: keep.id, dueAt: edited }]);
+  } finally { await second.close(); }
+  const third = await openHost(config, time.options);
+  t.after(() => third.close());
+  const reopened = (await third.conversation("root"))!;
+  assert.equal((await third.cancelSchedule(reopened, cancel.id)).status, "cancelled");
+  assert.equal((await third.listSchedules(reopened)).jobs.length, 2);
+  assert.equal((await scheduled(reopened)).length, 1);
+});
+
+test("the bounded schedule summary is sorted and private; racing PATCH, cancel and archive use the stable branch-scoped ID", { timeout: 25_000 }, async t => {
+  const time = clock();
+  const host = await openHost(fauxConfig(await fixture(t)), time.options);
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const branch = async (title: string) => (await host.conversation(String((await host.newBranch(title)).id)))!;
+  const first = await branch("Overdue plans");
+  const second = await branch("Upcoming plans");
+  const archived = await branch("Archived plans");
+  const empty = await branch("Nothing scheduled");
+  const original = await schedule(first, "overdue", start + minute, "Synthetic private prompt, not in summary");
+  const later = await schedule(second, "later", start + 4 * minute);
+  const soon = await schedule(second, "soon", start + 3 * minute);
+  await schedule(archived, "archive", start + 2 * minute);
+  await host.archive(archived);
+  const base = `http://127.0.0.1:${api.port}`;
+  const summary = `${base}/api/schedules`;
+  const path = (target: Conversation, id: number) => `${base}/api/conversations/${target.id}/schedules/${id}`;
+  const patch = (url: string, body: object, headers: Record<string, string> = { Origin: base }) => fetch(url, {
+    method: "PATCH", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
+  });
+  const release = await host.reserveUpgrade();
+  time.to(start + 2 * minute);
+  const pending = await status(host, first, original.id, "pending");
+  const request = { revision: pending.edit!.revision, content: "Something new" };
+  try {
+    const response = await fetch(summary);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { branches: [
+      { id: first.id, title: "Overdue plans", count: 1, dueAt: original.dueAt, late: true },
+      { id: second.id, title: "Upcoming plans", count: 2, dueAt: soon.dueAt, late: false },
+    ] });
+    assert.equal((await patch(path(first, original.id), request)).status, 409);
+  } finally { release(); }
+  assert.equal((await fetch(summary, { headers: { "Sec-Fetch-Site": "cross-site" } })).status, 403);
+  assert.equal((await patch(path(first, original.id), request, {})).status, 403);
+  assert.equal((await patch(path(first, original.id), request, { Origin: "https://another.invalid" })).status, 403);
+  assert.equal((await patch(path(empty, original.id), request)).status, 404);
+  assert.equal((await patch(path(first, original.id), { ...request, branchId: empty.id })).status, 400);
+  assert.equal((await patch(path(first, original.id), { ...request, content: "/upgrade" })).status, 400);
+  assert.equal((await patch(path(first, original.id), { ...request, content: "x".repeat(60_000) })).status, 413);
+  const saves = await Promise.all([patch(path(first, original.id), request), patch(path(first, original.id), { ...request, content: "Other editor" })]);
+  assert.deepEqual(saves.map(res => res.status).sort(), [200, 409]);
+  const saved = await saves.find(res => res.ok)!.json() as Schedule;
+  assert.equal(saved.id, original.id);
+  assert.equal(saved.dueAt, original.dueAt, "overdue pending time is not recomputed");
+  assert.equal(saved.late, true);
+
+  const rev = (await status(host, second, later.id, "pending")).edit!.revision;
+  const [cancelled, lostEdit] = await Promise.allSettled([
+    host.cancelSchedule(second, later.id), host.editSchedule(second, later.id, { revision: rev, content: "Lost to cancel" }),
+  ]);
+  assert.equal(cancelled.status, "fulfilled");
+  assert.equal(lostEdit.status, "rejected");
+  const rev2 = (await status(host, second, soon.id, "pending")).edit!.revision;
+  const [archiving, archivedEdit] = await Promise.allSettled([
+    host.archive(second), host.editSchedule(second, soon.id, { revision: rev2, time: utc(start + 10 * minute) }),
+  ]);
+  assert.equal(archiving.status, "fulfilled");
+  assert.equal(archivedEdit.status, "rejected");
+  assert.deepEqual((await host.listSchedules(second)).jobs.map(job => [job.id, job.status, job.edit]),
+    [[soon.id, "cancelled", undefined], [later.id, "cancelled", undefined]]);
+  assert.deepEqual((await host.scheduleSummary()).branches.map(branch => branch.id), [first.id]);
 });

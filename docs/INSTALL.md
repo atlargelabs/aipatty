@@ -273,9 +273,12 @@ or send the server `SIGTERM`. These all use the same cleanup; see [CLI shutdown 
 ## Scheduled prompts
 
 There is no setup or separate process. Scheduling uses the existing `aipatty.sqlite` and normal conversation
-backup; no browser, cron, launchd or wake configuration is needed. The **⋯ → Schedules** dialog shows pending,
-overdue, admitted and skipped work. A one-shot waits for recovery if its model is unavailable (the scheduler checks
-again about every 30 seconds while running). Cancel a still-pending one-shot first if you want to send it manually.
+backup; no browser, cron, launchd or wake configuration is needed. **Schedules** in the branch sidebar/drawer
+shows pending work across branches. **Manage** opens that branch's dialog without switching chat; **⋯ → Schedules**
+opens the same dialog for the current branch. It shows pending, overdue, admitted and skipped work. An overdue
+one-shot can still be edited; changing only the prompt leaves its original due time. It waits for recovery if
+its model is unavailable (the scheduler checks again about every 30 seconds while running). Cancel a still-pending
+one-shot first if you want to send it manually.
 A recurring series skips slots more than one minute late, rather than replaying work missed during downtime.
 If a schedule is marked **Failed**, it will not run again. Look up its task ID in server stderr (`$ROOT/upgrade/server.log`
 for a supervisor-started server), then make a fresh request in chat if needed.
@@ -288,7 +291,7 @@ pending can queue on return; recurring schedules roll forward past missed slots.
 To regenerate the synthetic Chrome captures from the project checkout (no live data or provider login):
 
 ```sh
-SCHEDULE_SCREENSHOTS="$PWD/docs/screenshots" node --test --test-name-pattern='chat reviews schedules' test/page.test.ts
+SCHEDULE_SCREENSHOTS="$PWD/docs/screenshots" node --test --test-name-pattern='chat reviews schedules|schedule sidebar routes' test/page.test.ts
 ```
 
 ## Gym pilot

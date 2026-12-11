@@ -26,7 +26,9 @@ export type Schedule = {
   submissionId?: number;
   entryId?: number;
   unanswered?: boolean;
+  taskId?: number;
   displayTime?: string;
+  edit?: { revision: string; local: string; zone: string; offset: string };
   recurrence?: { pattern: "daily" | "weekdays" | "weekly"; weekday?: number; time: string; zone: string; startDate?: string };
   last?: {
     dueAt: number;
@@ -35,6 +37,12 @@ export type Schedule = {
     unanswered?: boolean;
   };
 };
+
+export type ScheduleSummary = { id: number; title: string; count: number; dueAt: number; late: boolean };
+export type ScheduleEditTime =
+  | { kind: "local"; local: string; zone: string; offset?: string }
+  | { kind: "recurring"; pattern: "daily" | "weekdays" | "weekly"; weekday?: "Monday" | "Tuesday" | "Wednesday"
+    | "Thursday" | "Friday" | "Saturday" | "Sunday"; time: string; zone: string; startDate?: string };
 
 export function scheduledFor(entry: Pick<EntryRecord, "kind" | "data">): number | undefined {
   const { kind, data } = entry;
