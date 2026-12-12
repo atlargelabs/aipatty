@@ -46,6 +46,12 @@ export interface BranchInfo {
   cost: number;
 }
 
+/** Per-ID result of the guarded archive tool. */
+export type ArchiveOutcome = { id: number } & (
+  | { status: "archived" | "already_archived" }
+  | { status: "refused"; reason: string }
+);
+
 /** One search hit: the entry, the role of the matching message and an excerpt around the match. */
 export interface SearchMatch {
   entryId: number;

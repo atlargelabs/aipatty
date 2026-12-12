@@ -15,7 +15,7 @@ Nothing reports back between branches. **Archive** hides a branch from listings 
 interrupting its work, or changing total spend. Archived branches remain accessible by ID. The root ("Main") cannot
 be archived. Each branch has its own title, model, thinking level and cost; the page and CLI show `$<branch> / $<total>`.
 
-The model gets four tools for the tree: `list_branches`, `read_branch` (paging and case-insensitive text search over
+The model gets `list_branches`, `archive_branches`, `read_branch` (paging and case-insensitive text search over
 any branch), `fork_branch` (optionally with a first message the new branch starts on), and `set_model`. A branch it
 forks gets the model it has; its `set_model` on another branch is refused while that branch is busy. Forks at an
 incomplete tool exchange are rejected: fork before the call or after its last result. A tool's default self-fork
@@ -23,6 +23,16 @@ ends before its own call. Its optional first message is shown as **Assistant** i
 starts the new branch's model turn as user input. This attribution applies only to new tool-authored first messages;
 existing history is unchanged. If the first message cannot be admitted, the tool reports the created branch ID and
 the admission error; the branch remains available.
+
+To archive from chat, use `list_branches` to review the targets, then `archive_branches({ ids: [...] })` with 1–20
+explicit positive integer conversation IDs. The tool reports `archived`, `already_archived`, or `refused` (with a
+reason) per ID, in input order. A refusal doesn't stop the rest of the batch, but malformed arguments are rejected
+before any changes. No patterns or automatic archiving of descendants. This is narrower than the manual UI/API
+Archive: it refuses the root, the calling branch, branches with active or queued work, and branches with pending
+schedules. It doesn't cancel a schedule or stop work on your behalf. Wait for the blocker to clear (or explicitly
+cancel a schedule yourself) before retrying the specific IDs.
+Use this tool rather than shell or API workarounds. It is also available to codemode; see the
+[archive workflow](docs/INSTALL.md#archiving-branches-from-chat) for interrupted calls.
 
 ## Tools
 
@@ -372,7 +382,8 @@ What is not handled, as decisions:
   occurs twice in autumn runs once, on its first pass.
 - **Edits and cancellation affect future runs only.** A prompt already queued or in the transcript follows the
   normal **Abort** rules.
-- **Archiving a branch cancels its pending schedules,** and a fork does not inherit them.
+- **Manual Archive cancels pending schedules.** `archive_branches` in chat instead refuses branches with pending
+  schedules. Forks never inherit schedules.
 - **A failed schedule has no further runs.** The dialog names the task to look up in the server log; ask for the
   schedule again in chat.
 - No OS wake, and no notifications outside the conversation.

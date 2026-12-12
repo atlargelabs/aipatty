@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT as ctx, withCancel } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, type JsonObject, type Tool } from "@earendil-works/pi-ai";
 import { UsageDoc } from "@earendil-works/pi-durable";
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { stripTypeScriptTypes } from "node:module";
@@ -211,6 +212,129 @@ test("archive hides a branch durably without touching history, spend, or parked 
   const open = t.mock.method(reopened.host, "conversation");
   await selfCheck(reopened.host, fauxConfig(dir));
   assert.ok(open.mock.calls.some(call => call.arguments[0] === String(id)), "startup still checks archived branches");
+});
+
+async function archiveFixture(t: TestContext) {
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const { host, call } = await server(t, undefined, { models });
+  async function turn(branch: string, name: string, args: Parameters<typeof fauxToolCall>[1]) {
+    const invocation = fauxToolCall(name, args);
+    let offered: Tool[] = [];
+    faux.setResponses([request => {
+      offered = getCurrentTools(request.messages);
+      return fauxAssistantMessage(invocation, { stopReason: "toolUse" });
+    }, fauxAssistantMessage("Done.")]);
+    await say(host, branch, `Test ${name}`);
+    const conversation = (await host.conversation(branch))!;
+    const result = (await conversation.entries({}, 10, undefined, ctx)).items.flatMap(entry => entry.model ?? [])
+      .find(message => message.role === "toolResult" && message.toolCallId === invocation.id);
+    assert.ok(result?.role === "toolResult");
+    return { result, offered };
+  }
+  return { host, faux, turn, call };
+}
+
+test("archive_branches reports a mixed batch, keeps blocked work and schedules, and preserves forks and history", { timeout: 20_000 }, async t => {
+  const release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  const { host, faux, turn, call } = await archiveFixture(t);
+  const root = (await host.conversation("root"))!;
+  const caller = String((await host.newBranch("Caller")).id);
+  const create = async (title: string) => (await host.conversation(String((await host.newBranch(title)).id)))!;
+  const source = await create("Archive this branch");
+  faux.setResponses([fauxAssistantMessage("History to retain")]);
+  await say(host, String(source.id), "Keep this prompt");
+  await source.commit(async tx => {
+    (await tx.doc(UsageDoc, source.id)).models.test = {
+      ...fauxAssistantMessage("").usage, cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+    };
+  }, ctx);
+  const child = await host.fork(source, { title: "Keep this fork listed" });
+  const other = await create("Also archive this branch");
+  const busy = await create("Busy with a follow-up");
+  const scheduled = await create("Has a pending schedule");
+  const schedule = await turn(String(scheduled.id), "schedule_prompt", {
+    content: "Keep this scheduled prompt", time: { kind: "relative", minutes: 60 },
+  });
+  assert.ok(!schedule.result.isError, messageText(schedule.result));
+  const pending = (await host.listSchedules(scheduled)).jobs;
+  assert.deepEqual(pending.map(job => job.status), ["pending"]);
+
+  const parked = Promise.withResolvers<void>();
+  faux.setResponses([async () => {
+    parked.resolve();
+    await release.promise;
+    return fauxAssistantMessage("Finished active work");
+  }]);
+  const active = await host.submit(busy, { type: "input", content: "Stay parked" });
+  await parked.promise;
+  const followUp = await host.submit(busy, { type: "input", content: "Stay queued" });
+
+  const unknown = Number.MAX_SAFE_INTEGER;
+  const { result, offered } = await turn(caller, "archive_branches", {
+    ids: [root.id, source.id, Number(caller), unknown, busy.id, scheduled.id, other.id, source.id],
+  });
+  const declaration = offered.find(tool => tool.name === "archive_branches");
+  assert.match(declaration?.description ?? "", /list_branches.*explicit.*pending schedules.*do not work around/s);
+  assert.ok(!result.isError, messageText(result));
+  const lines = messageText(result).split("\n");
+  assert.deepEqual(lines.map(line => line.split(" — ")[0]), [
+    `${root.id}: refused`, `${source.id}: archived`, `${caller}: refused`, `${unknown}: refused`,
+    `${busy.id}: refused`, `${scheduled.id}: refused`, `${other.id}: archived`, `${source.id}: already_archived`,
+  ]);
+  for (const [index, reason] of [[0, /root/], [2, /calling branch/], [3, /No conversation branch/],
+    [4, /busy.*queued work/], [5, /pending schedules/]] as const) assert.match(lines[index], reason);
+
+  const listing = await call<{ branches: BranchInfo[]; totalCost: number }>("/api/branches");
+  assert.deepEqual(listing.body.branches.map(branch => branch.id), [root.id, Number(caller), child.id, busy.id, scheduled.id]);
+  assert.equal(listing.body.totalCost, 1);
+  assert.deepEqual(listing.body.branches.find(branch => branch.id === child.id)?.parent, child.parent);
+  assert.equal((await call(`/api/conversations/${source.id}`)).status, 200);
+  for (const id of [source.id, child.id]) assert.deepEqual(await texts(host, String(id)), ["Keep this prompt", "History to retain"]);
+  assert.deepEqual((await host.listSchedules(scheduled)).jobs, pending);
+  assert.equal((await host.harness.inspect(ctx)).submissions.find(item => item.id === followUp.id)?.status, "queued");
+
+  faux.setResponses([fauxAssistantMessage("Finished queued work")]);
+  release.resolve();
+  for (const work of [active, followUp]) assert.equal((await work.wait(ctx)).status, "done");
+  await busy.waitForIdle(ctx);
+  assert.deepEqual(await texts(host, String(busy.id)), ["Stay parked", "Finished active work", "Stay queued", "Finished queued work"]);
+  await host.cancelSchedule(scheduled, pending[0].id);
+  const retry = await turn(caller, "archive_branches", { ids: [source.id, busy.id, scheduled.id] });
+  assert.equal(messageText(retry.result), `${source.id}: already_archived\n${busy.id}: archived\n${scheduled.id}: archived`);
+});
+
+test("archive_branches validates the whole list and accepts the bounded batch in codemode", { timeout: 20_000 }, async t => {
+  const { host, turn } = await archiveFixture(t);
+  const ids: number[] = [];
+  for (let i = 0; i < 20; i++) ids.push((await host.newBranch(`Archive candidate ${i}`)).id);
+  const [first] = ids;
+  const malformed: JsonObject[] = [{}, { ids: [] }, { ids: first }, { ids: [first, "*"] }, { ids: [first, String(first)] },
+    { ids: [first, 0] }, { ids: [first, -1] }, { ids: [first, 1.5] }, { ids: [first, Number.MAX_SAFE_INTEGER + 1] },
+    { ids: [...ids, first] }, { ids, descendants: true }];
+  for (const args of malformed) {
+    const { result } = await turn("root", "archive_branches", args);
+    assert.ok(result.isError, `accepted ${JSON.stringify(args)}: ${messageText(result)}`);
+  }
+  const root = (await host.conversation("root"))!;
+  const listed = async () => (await host.branches()).branches.map(branch => branch.id);
+  assert.deepEqual(await listed(), [root.id, ...ids]);
+
+  const { result } = await turn("root", CODEMODE_TOOL_NAME, { code: `
+    console.log(await api("archive_branches"));
+    try { await tools.archive_branches({ ids: ${first} }); } catch (error) { console.log(String(error)); }
+    const { outcomes } = await tools.archive_branches({ ids: ${JSON.stringify(ids)} });
+    console.log("outcomes=" + JSON.stringify(outcomes));
+  ` });
+  assert.ok(!result.isError, messageText(result));
+  assert.match(messageText(result), /list_branches.*explicit.*archive_branches\(/s);
+  assert.match(messageText(result), /positive safe integer IDs/);
+  const json = /^outcomes=(.*)$/m.exec(messageText(result));
+  assert.ok(json, messageText(result));
+  assert.deepEqual(JSON.parse(json[1]), ids.map(id => ({ id, status: "archived" })));
+  assert.deepEqual(await listed(), [root.id]);
 });
 
 test("HTTP and read_branch page the same fork history without gaps or duplicates", { timeout: 30_000 }, async t => {

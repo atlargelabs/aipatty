@@ -3,8 +3,8 @@ import {
   defineExtension, defineTool, ROOT_CONVERSATION_ID,
   type Conversation, type Cursor, type EntryId, type EntryRecord, type Page,
 } from "@earendil-works/pi-durable";
-import { int, obj, opt, str } from "@earendil-works/pi-schema";
-import { thinkingLevels, type BranchInfo } from "./branches.ts";
+import { arr, compile, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { thinkingLevels, type ArchiveOutcome, type BranchInfo } from "./branches.ts";
 import type { AgentHost } from "./host.ts";
 import { forkPromptEntryKind, messageText, promptAttribution } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
@@ -12,6 +12,10 @@ import { entryAttachments } from "./web/shared.ts";
 
 const maxReadEntries = 50;
 const maxEntryText = 4_000;
+const maxArchiveIds = 20;
+const archiveId = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Numeric conversation ID" });
+const archiveParameters = obj({ ids: arr(archiveId, { minItems: 1, maxItems: maxArchiveIds, description: `1 to ${maxArchiveIds} explicit branch IDs` }) });
+const archiveArguments = compile(archiveParameters);
 
 function text(value: string) {
   return { output: [{ type: "text" as const, text: value }] };
@@ -70,6 +74,33 @@ export function treeExtension(getHost: () => AgentHost) {
       const { branches, totalCost } = await awaitWithContext(getHost().branches(), context);
       const lines = branches.map(branch => `${branchLine(branch)}${branch.id === api.conversationId ? "  ← this branch" : ""}`);
       return text(`${lines.join("\n")}\nTotal spend: ${money(totalCost)}`);
+    },
+  });
+
+  const archiveBranches = defineTool({
+    name: "archive_branches",
+    description: "Use `list_branches` to review targets, then archive only the explicit conversation IDs the operator wants archived. "
+      + "Hides them from listings without deleting history or changing spend. No patterns or cascading to forks. "
+      + "Reports archived, already_archived, or refused per ID in input order; a refusal does not stop the batch. "
+      + "Refuses the root, the calling branch, busy branches, and branches with pending schedules. Does not stop work "
+      + "or cancel schedules. Report blockers and retry only when resolved; do not work around a refusal via shell or API.",
+    parameters: archiveParameters,
+    prepareArguments(args) {
+      // Durable normally coerces tool arguments (e.g. a scalar to a list). Require explicit IDs as sent.
+      if (!archiveArguments.check(args)) throw new Error(`Expected { ids: [...] } with 1 to ${maxArchiveIds} positive safe integer IDs and no other fields`);
+      return args;
+    },
+    structuredOutputSchema: obj({ outcomes: arr(obj({ id: archiveId,
+      status: oneOf(["archived", "already_archived", "refused"]), reason: opt(str()),
+    }), { minItems: 1, maxItems: maxArchiveIds }) }),
+    // A refused target could become eligible later; do not turn an interrupted call into an implicit retry.
+    replay: "unsafe",
+    async execute({ ids }, api, context) {
+      const host = getHost();
+      const outcomes: ArchiveOutcome[] = [];
+      for (const id of ids) outcomes.push(await queued(host.archiveForTool(id, api.conversationId, context), context));
+      const lines = outcomes.map(outcome => `${outcome.id}: ${outcome.status}${outcome.status === "refused" ? ` — ${outcome.reason}` : ""}`);
+      return { ...text(lines.join("\n")), structuredOutput: { outcomes } };
     },
   });
 
@@ -184,5 +215,5 @@ export function treeExtension(getHost: () => AgentHost) {
     },
   });
 
-  return defineExtension({ name: "aipatty-tree", tools: [listBranches, readBranch, forkBranch, setModel] });
+  return defineExtension({ name: "aipatty-tree", tools: [listBranches, archiveBranches, readBranch, forkBranch, setModel] });
 }

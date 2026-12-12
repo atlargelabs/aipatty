@@ -408,13 +408,26 @@ export function cancelSchedule(branch: Conversation, id: number, now: number, co
   }, context);
 }
 
-/** Called in the same commit that archives the branch, under the admission line. */
-export async function cancelBranchSchedules(tx: Tx, branch: Conversation, now: number) {
-  const cancelled: TaskId[] = [];
-  const doc = await tx.doc(BranchDoc, branch.id);
+async function* outstandingJobs(tx: Tx, doc: BranchState) {
   for (const id of [...doc.outstandingSchedules ?? []]) {
     const job = await tx.task(id) as Job | undefined;
-    if (job && (await markCancelled(tx, job, now)).status === "cancelled") cancelled.push(id);
+    if (job) yield job;
+  }
+}
+
+/** Use the same pending status as cancellation, not the size of the index (which can include ended tasks). */
+export async function hasPendingBranchSchedules(tx: Tx, doc: BranchState, now: number) {
+  for await (const job of outstandingJobs(tx, doc)) {
+    if ((await view(tx, job, now)).status === "pending") return true;
+  }
+  return false;
+}
+
+/** Called in the same commit that archives the branch, under the admission line. */
+export async function cancelBranchSchedules(tx: Tx, doc: BranchState, now: number) {
+  const cancelled: TaskId[] = [];
+  for await (const job of outstandingJobs(tx, doc)) {
+    if ((await markCancelled(tx, job, now)).status === "cancelled") cancelled.push(job.id);
   }
   return cancelled;
 }
