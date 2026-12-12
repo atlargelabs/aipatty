@@ -75,6 +75,9 @@ function messageDraft({ content, requestId, whenBusy }: Record<string, unknown>,
   if (requestId !== undefined && (typeof requestId !== "string" || !requestId.trim() || requestId.length > 256)) {
     throw new HttpError(400, "requestId must be a non-empty string of at most 256 characters");
   }
+  if (requestId !== undefined && (!requestId.isWellFormed() || requestId.includes("\0"))) {
+    throw new HttpError(400, "requestId must be well-formed Unicode without NUL characters");
+  }
   if (requestId?.startsWith(scheduleRequestPrefix)) throw new HttpError(400, "That requestId is reserved for scheduled prompts");
   if (whenBusy !== undefined && whenBusy !== "followUp" && whenBusy !== "steer") {
     throw new HttpError(400, 'whenBusy must be "followUp" or "steer"');
