@@ -274,6 +274,7 @@ path through `deploy/current` so it follows deployment and rollback between pinn
 releases with [`/upgrade`](#upgrade); by hand, stop and wait before repointing `current`. Follow
 [the runbook](docs/INSTALL.md) for first installs, migrating existing settings,
 rollback to releases with an unpinned reviewer, and development without `deploy/current`.
+Pi 1.10.0 migrates the conversation database; see [the storage rollback requirements](docs/INSTALL.md#pi-1100-storage-migration).
 
 The server also takes one environment variable, `AIPATTY_FAUX`: `1` uses the fake model. An empty value counts as unset.
 
@@ -285,8 +286,8 @@ The server listens on `127.0.0.1` only; there is no listen address to configure.
 A new root conversation starts with the model `gpt-6.2-sol` and the thinking level `high`. Both are saved with the
 conversation; change them with `model set` and `thinking set` (add `--branch <id>` for a branch).
 
-`gpt-6.2-sol` is in the catalog bundled with pi-ai 1.6.0. A model newer than that catalog resolves only if the pi
-CLI has cached a newer catalog in the pi directory. If a branch's saved model is missing from both, the server
+`gpt-6.2-sol` is in the catalog bundled with pi-ai 1.10.0. A model missing from the bundle can come from a Pi
+CLI catalog cache newer than the bundle. If a branch's saved model is missing from both, the server
 still serves transcripts, branches and model commands. `/health` returns HTTP 200, `modelStatus: "unavailable"`, and the
 model reference; sends return 409. Availability means present in the local catalog, not that a login or network call succeeded.
 A branch whose model is missing refuses sends; the others keep working. If a branch has *interrupted work* waiting

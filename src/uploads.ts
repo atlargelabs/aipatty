@@ -220,7 +220,7 @@ export class Uploads {
       if (selected.reduce((sum, file) => sum + file.size, 0) > attachmentLimits.messageBytes) {
         throw new HttpError(413, "Attachments exceed the 48 MiB per-message limit");
       }
-      const submission = await target.submit(tx, { ...draft, entry: { kind: attachmentEntryKind, data: { files: selected } } });
+      const submission = await target.admit(tx, { ...draft, entry: { kind: attachmentEntryKind, data: { files: selected } } });
       for (const { id } of selected) files[id].submission = submission;
       return submission;
     }, context));

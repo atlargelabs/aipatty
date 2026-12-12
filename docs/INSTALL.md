@@ -499,6 +499,23 @@ have none. Old releases stay in `$ROOT/deploy/`; delete the ones you no longer w
 before it. The [reviewer setting](#first-deploy-from-a-release-with-an-unpinned-reviewer) follows `current` and
 needs no change between pinned releases.
 
+### Pi 1.10.0 storage migration
+
+Pi Durable 1.10.0 automatically upgrades the conversation SQLite database (`aipatty.sqlite`) from schema 2 to 3
+on open. The migration rewrites indexed task kinds, request IDs, and document addresses as plain text. It refuses
+indexed strings with a NUL or a lone surrogate instead of changing them. The pinned CLI path, reviewer setting,
+and shared Pi auth and model cache paths do not change. As with any catalog update, an older `models-store.json`
+snapshot may be superseded by the bundled catalog; check `/health` for branches whose saved model is missing.
+
+Pi 1.6.0 cannot open schema 3. The upgrade supervisor restores the pre-switch database if startup fails; a
+manual rollback to 1.6.0 after a successful upgrade also needs a **pre-migration** database backup, not just a
+change to `deploy/current`. Keep a separate copy of that backup before another upgrade replaces `backup.sqlite`.
+If switching by hand, stop the old server and take a consistent backup before the new release first opens the
+database. To roll back after a successful migration, stop and wait, preserve the current database (including any
+WAL), and restore the pre-migration backup without the migrated database's SQLite sidecars before starting the
+old release. Restoring that backup loses conversation changes made since it was taken. Neither the backup nor
+its restore reverts the shared Pi directory, uploads, Pages, or app data.
+
 ## First deploy from a release with an unpinned reviewer
 
 For an existing root, stage the new release with `npm ci --ignore-scripts`, then [stop](#stop) the old
@@ -599,8 +616,8 @@ account's SSH keys and configuration, Git configuration, and `gh` login and sett
    Keep the previous release for rollback; preserve `$ROOT/data`,
    `$ROOT/pi`, `$ROOT/work`, and `$ROOT/runs` across both redeploy and rollback.
 5. `node src/cli.ts health` reports the new commit, and `node src/cli.ts log` still has the conversation. Send it
-   another message. For manual rollback, [drain and verify Pi run state](#pi-run-state-cutover-and-rollback),
-   repoint `current` at the retained release after shutdown and those checks, restart with the same root, and
-   verify its SHA and conversation. Keep the same reviewer setting
+   another message. For manual rollback, [drain and verify Pi run state](#pi-run-state-cutover-and-rollback) before
+   shutdown. Check [database compatibility](#pi-1100-storage-migration) before repointing `current` at the retained
+   release. Then restart with the same root and verify its SHA and conversation. Keep the same reviewer setting
    when rolling back between pinned releases; for an older release, restore its previous reviewer setting while
    stopped as described above. Ensure releases are compatible with the shared state.
