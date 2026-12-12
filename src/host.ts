@@ -520,7 +520,8 @@ async function openOwnedHost(config: Config, {
           }
           context.abortSignal?.throwIfAborted();
           doc.archived = true;
-          return { id, status: "archived" as const, cancelled: await cancelBranchSchedules(tx, doc, at) };
+          const cancelled = caller === undefined ? await cancelBranchSchedules(tx, doc, at) : [];
+          return { id, status: "archived" as const, cancelled };
         }, context);
         if (archived.status === "archived") archived.cancelled.forEach(cleanRetired);
         return archived;

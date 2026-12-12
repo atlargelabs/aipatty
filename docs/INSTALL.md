@@ -156,7 +156,8 @@ The tool won't archive Main, its own conversation, or branches with active work,
 It checks eligibility when it acts, not from the earlier list. If a branch is busy, wait for it to finish. If it has a
 pending schedule, let it finish or cancel it explicitly in **Schedules** before asking to retry. Don't bypass a
 refusal with shell or API calls. The manual Archive action is unchanged: it can hide a busy branch without stopping
-admitted work, and it cancels pending schedules. In either case, histories, forks and spend are retained.
+admitted work, and it cancels pending schedules. In either case, histories, forks and spend are retained. Archiving
+discards unsent attachment drafts but keeps attachments already on messages.
 
 Archives commit one ID at a time. An interrupted batch may have archived some IDs; it isn't automatically retried.
 Recheck with `list_branches` and retry only the IDs still intended for archive. Repeating an archived ID reports
