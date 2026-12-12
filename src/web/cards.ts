@@ -10,7 +10,7 @@
  */
 import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { EntryRecord, LiveState, RunFailure, ToolSlot } from "@earendil-works/pi-durable";
-import { entryAttachments, operatorNotice, scheduledPromptLabel } from "./shared.ts";
+import { entryAttachments, operatorNotice, promptAttribution } from "./shared.ts";
 
 /** What the pipeline reads: the selected branch's loaded entries, oldest first, and its live state. */
 export interface AgentData {
@@ -99,7 +99,12 @@ type MessageOf<Role extends Message["role"]> = Extract<Message, { role: Role }>;
  */
 export type Precard =
   /** The text of a user or system message, or a run of text in an assistant message. */
-  | Settled & { readonly kind: "prose"; readonly message: MessageOf<"user" | "assistant" | "system"> }
+  | Settled & {
+    readonly kind: "prose";
+    readonly message: MessageOf<"user" | "assistant" | "system">;
+    /** The role used for styling, independent of the message's model-facing role. */
+    readonly displayRole: "user" | "assistant" | "system";
+  }
   /** One tool call of an assistant message. */
   | Settled & { readonly kind: "toolCall"; readonly message: MessageOf<"assistant">; readonly call: ToolCall }
   /**
@@ -217,19 +222,23 @@ export function initial(data: AgentData, pane?: PaneRef): Derived {
         precards.push({ ...settled, kind: "toolResult", key, label, text: plainText(message.content), message, call });
         return;
       }
-      const label = scheduledPromptLabel(entry, message.role) ?? heading(message.role);
       if (message.role !== "assistant") {
         const text = plainText(message.content);
         if (text || (message.role === "user" && entryAttachments(entry).length)) {
-          precards.push({ ...settled, kind: "prose", key, label, text, message });
+          const attribution = promptAttribution(entry, message.role);
+          const displayRole = attribution?.displayRole ?? message.role;
+          const label = !attribution || attribution.displayRole ? heading(displayRole) : attribution.label;
+          precards.push({ ...settled, kind: "prose", key, label, text, message, displayRole });
         }
         return;
       }
+      const label = heading(message.role);
       const ids = new Set<string>();
       let lines: string[] = [];
       let first = 0;
       const prose = () => {
-        if (lines.length) precards.push({ ...settled, kind: "prose", key: `${key}:${first}`, label, text: lines.join("\n"), message });
+        if (lines.length) precards.push({ ...settled, kind: "prose", key: `${key}:${first}`, label, text: lines.join("\n"),
+          message, displayRole: message.role });
         lines = [];
       };
       message.content.forEach((block, at) => {

@@ -24,7 +24,7 @@ import { openModels } from "./models.ts";
 import { openPages, type Pages } from "./pages/index.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
-import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, scheduledPromptLabel, usageCost, type AppCommand } from "./protocol.ts";
+import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, promptAttribution, usageCost, type AppCommand } from "./protocol.ts";
 import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, listSchedules, scheduleChatList, scheduleRequestPrefix,
   scheduleSummary, scheduleTaskKind, scheduling, type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
 } from "./schedules.ts";
@@ -719,7 +719,7 @@ async function openOwnedHost(config: Config, {
               if (index < 0) continue;
               const start = Math.max(0, index - 80);
               const end = Math.min(text.length, index + needle.length + 80);
-              const label = scheduledPromptLabel(entry, message.role);
+              const label = promptAttribution(entry, message.role)?.label;
               matches.push({
                 entryId: entry.id, role: message.role, ...(label ? { label } : {}),
                 excerpt: `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`,

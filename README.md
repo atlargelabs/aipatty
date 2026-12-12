@@ -19,7 +19,9 @@ The model gets four tools for the tree: `list_branches`, `read_branch` (paging a
 any branch), `fork_branch` (optionally with a first message the new branch starts on), and `set_model`. A branch it
 forks gets the model it has; its `set_model` on another branch is refused while that branch is busy. Forks at an
 incomplete tool exchange are rejected: fork before the call or after its last result. A tool's default self-fork
-ends before its own call. If the optional first message cannot be admitted, the tool reports the created branch ID and
+ends before its own call. Its optional first message is shown as **Assistant** in transcripts and search, but still
+starts the new branch's model turn as user input. This attribution applies only to new tool-authored first messages;
+existing history is unchanged. If the first message cannot be admitted, the tool reports the created branch ID and
 the admission error; the branch remains available.
 
 ## Tools
@@ -496,8 +498,9 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
 - `PUT /api/conversations/:id/title` with `{ title }` (1 to 100 characters)
 - `PUT /api/conversations/:id/model` with `{ modelId, provider? }`; 409 while the branch has active work
 - `PUT /api/conversations/:id/thinking` with `{ level }`
-- `GET /api/conversations/:id/search?q=&limit=&before=`: `{ matches: [{ entryId, role, excerpt }], before }`,
-  newest first; pass `before` back for the next page
+- `GET /api/conversations/:id/search?q=&limit=&before=`: `{ matches: [{ entryId, role, label?, excerpt }], before }`,
+  newest first; pass `before` back for the next page. `role` is the saved model-facing role; prefer `label` for
+  display when present (`Assistant` for a tool-authored fork prompt, `Scheduled prompt` for a scheduled input).
 - `POST /api/conversations/:id/messages` with `{ content, requestId?, whenBusy?: "followUp" | "steer", attachments? }`.
   `attachments` is an array of staged IDs for this branch. With files, `requestId` is required, `content` can be
   an empty string, and operator commands are rejected before taking effect. The normal `202 { submissionId }`

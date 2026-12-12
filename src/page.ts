@@ -509,7 +509,8 @@ function linkNode({ label, href = "" }) {
 
 function drawCard(node, precard) {
   const toolError = precard.kind === "toolResult" && precard.message.isError;
-  const classes = new Set(["entry", precard.kind, precard.message?.role, precard.inherited && "inherited", toolError && "tool-error", precard.style]);
+  const roleClass = precard.kind === "prose" ? precard.displayRole : precard.message?.role;
+  const classes = new Set(["entry", precard.kind, roleClass, precard.inherited && "inherited", toolError && "tool-error", precard.style]);
   const className = [...classes].filter(Boolean).join(" ");
   if (node.className !== className) node.className = className;
   if (node.hidden !== precard.hidden) node.hidden = precard.hidden;

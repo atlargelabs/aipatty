@@ -4,7 +4,7 @@ import { on } from "node:events";
 import WebSocket, { type RawData } from "ws";
 import { LOOPBACK, readFaux, readPort } from "./config.ts";
 import type { BranchInfo, SearchMatch } from "./branches.ts";
-import { failureText, messageText, operatorNotice, scheduledPromptLabel, shutdownHeader, upgradeCommand,
+import { failureText, messageText, operatorNotice, promptAttribution, shutdownHeader, upgradeCommand,
   type ConversationPage, type StreamFrame } from "./protocol.ts";
 import { branchLine } from "./tools.ts";
 
@@ -97,7 +97,7 @@ async function log(base: URL, root: string, limit?: number): Promise<void> {
     if (notice) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${notice.label}: ${notice.text}`);
     for (const message of entry.model ?? []) {
       const text = messageText(message);
-      if (text) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${scheduledPromptLabel(entry, message.role) ?? message.role}: ${text}`);
+      if (text) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${promptAttribution(entry, message.role)?.label ?? message.role}: ${text}`);
     }
   }
 }

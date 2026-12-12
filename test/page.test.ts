@@ -15,7 +15,7 @@ import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
 import { runInspector } from "../src/pi-run-inspect.ts";
-import { messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
+import { forkPromptEntryKind, messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
 import { createScheduleTask, scheduling } from "../src/schedules.ts";
 import { brandStylePath } from "../src/web/brand.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
@@ -525,6 +525,67 @@ test("unread dots follow saved messages and the selected masthead follows the ru
   await browser.navigate(base);
   await waitFor(browser, "Main on reload", state => state.hash === `#${root.id}` && state.messages.length === 2);
   for (const id of [pi.id, notes.id]) assert.deepEqual(await row(id), neutralKeys);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("a tool-authored fork prompt is saved Assistant prose, but identical browser input is User", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}`;
+  const title = "Sample review";
+  const content = "Review the **sample** notes.";
+  await say(host, "root", `call fork_branch ${JSON.stringify({ title, message: content })}`);
+  const created = (await host.branches()).branches.find(info => info.title === title)!;
+  const branch = (await host.conversation(String(created.id)))!;
+  await branch.waitForIdle(ctx);
+  const { items } = await branch.entries({}, 10, undefined, ctx);
+  const seed = items.find(entry => entry.kind === forkPromptEntryKind)!;
+
+  const browser = await openBrowser(t);
+  await browser.navigate(`${base}/#${branch.id}`);
+  const reply = "Faux reply: Review the sample notes.";
+  await waitFor(browser, "the first fork reply", state => state.title === title && state.messages.at(-1) === reply);
+  // A browser can supply identical content, but extra author fields must not influence the saved attribution.
+  const body = JSON.stringify({ content, role: "assistant", entry: { kind: forkPromptEntryKind } });
+  assert.equal(await browser.evaluate(`fetch('/api/conversations/${branch.id}/messages', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: ${JSON.stringify(body)},
+  }).then(response => response.status)`), 202);
+  await waitFor(browser, "both fork replies", state => state.messages.filter(text => text === reply).length === 2);
+  const [prompt, answer, user, secondAnswer] = await browser.evaluate<{
+    key: string; label: string; classes: string; colors: string[]; strong: string;
+  }[]>(`[...document.querySelectorAll('#entries .entry:not(.inherited)')].map(card => {
+    const role = card.querySelector('.role');
+    const style = getComputedStyle(card);
+    return { key: card.dataset.key, label: role.textContent, classes: card.className,
+      colors: [style.borderInlineStartColor, style.backgroundColor, getComputedStyle(role).backgroundColor],
+      strong: card.querySelector('.card-body strong')?.textContent };
+  })`);
+  assert.equal(prompt.key, `${seed.id}:0`);
+  assert.equal(prompt.label, `Assistant · ${seed.id}`);
+  assert.equal(prompt.strong, "sample");
+  assert.equal(answer.classes, "entry prose assistant");
+  assert.match(answer.label, /^Assistant · \d+$/);
+  assert.equal(prompt.classes, answer.classes);
+  assert.deepEqual(prompt.colors, answer.colors);
+  assert.equal(user.classes, "entry prose user");
+  assert.match(user.label, /^User · \d+$/);
+  assert.equal(user.strong, prompt.strong);
+  assert.notDeepEqual(user.colors, prompt.colors);
+  assert.equal(secondAnswer.classes, answer.classes);
+
+  await browser.evaluate(`window.prompt = () => 'sample'; document.querySelector('#search').click()`);
+  const search = await until(() => browser.evaluate<string>("document.querySelector('#notice').textContent"), text => text.includes(content));
+  assert.ok(search.split("\n").includes(`[${seed.id}] Assistant: ${content}`));
+  assert.ok(search.split("\n").includes(`[${user.key.split(":")[0]}] user: ${content}`));
+
+  const forkHere = `#entries [data-key="${prompt.key}"] button[data-action="fork"]`;
+  await assertIconButtons(browser, forkHere, ["Fork here"]);
+  await browser.evaluate(`window.prompt = () => 'Inherited sample'; document.querySelector(${JSON.stringify(forkHere)}).click()`);
+  const inherited = await waitFor(browser, "the fork from the first prompt", state => state.title === "Inherited sample");
+  assert.equal(inherited.messages.at(-1), "Review the sample notes.");
+  const marker = `#entries .prose.assistant.inherited[data-key="${prompt.key}"] .inherited-marker:not([hidden])`;
+  assert.equal(await browser.evaluate(`!!document.querySelector(${JSON.stringify(marker)})`), true);
   assert.deepEqual(browser.errors, []);
 });
 
