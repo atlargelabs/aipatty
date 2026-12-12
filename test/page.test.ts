@@ -582,8 +582,8 @@ test("a tool-authored fork prompt is saved Assistant prose, but identical browse
   const forkHere = `#entries [data-key="${prompt.key}"] button[data-action="fork"]`;
   await assertIconButtons(browser, forkHere, ["Fork here"]);
   await browser.evaluate(`window.prompt = () => 'Inherited sample'; document.querySelector(${JSON.stringify(forkHere)}).click()`);
-  const inherited = await waitFor(browser, "the fork from the first prompt", state => state.title === "Inherited sample");
-  assert.equal(inherited.messages.at(-1), "Review the sample notes.");
+  await waitFor(browser, "the fork from the first prompt", state =>
+    state.title === "Inherited sample" && state.messages.at(-1) === "Review the sample notes.");
   const marker = `#entries .prose.assistant.inherited[data-key="${prompt.key}"] .inherited-marker:not([hidden])`;
   assert.equal(await browser.evaluate(`!!document.querySelector(${JSON.stringify(marker)})`), true);
   assert.deepEqual(browser.errors, []);
