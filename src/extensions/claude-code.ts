@@ -22,7 +22,7 @@ export default async function managedClaudeCode(pi: ExtensionAPI): Promise<void>
   }
   const provider = createClaudeCodeProvider();
 
-  // Pi CLI 1.6.0 does cache-only refresh before --model selection. Use the native provider's refresh hook
+  // The offline Pi CLI does cache-only refresh before --model selection. Use the native provider's refresh hook
   // in the async extension factory, publishing only to memory. Then register exactly the requested model
   // from the account's catalog, not the upstream static fallback or Pi's fuzzy/custom model selection.
   let refreshed = false;

@@ -105,7 +105,7 @@ async function wake(tx: Tx, job: Job, branch: Conversation, gate: DispatchGate, 
   }
   if (now < dueAt) return { state: sleepUntil(dueAt) };
   const priorQueued = source.lastAdmitted !== undefined && (await tx.submission(source.lastAdmitted.id))?.status === "queued";
-  const admit = () => branch.submit(tx, { type: "input", content, requestId: requestId(id, rule && dueAt), whenBusy: "followUp",
+  const admit = () => branch.admit(tx, { type: "input", content, requestId: requestId(id, rule && dueAt), whenBusy: "followUp",
     entry: { kind: scheduledEntryKind, data: { scheduleId: id, dueAt } } });
 
   if (!rule) {

@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { startApi } from "../src/api.ts";
 import { readConfig, type Config } from "../src/config.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
+import { runInspector } from "../src/pi-run-inspect.ts";
 import { openPiRuns, outcomeText, type RunOutcome, type RunRequest } from "../src/pi-run.ts";
 import { readReport, readReview } from "../src/pi-trace.ts";
 import { listProcesses, newOwned, remember, runProcesses, stopRun } from "../src/processes.ts";
@@ -639,6 +640,7 @@ test("pinned Pi writes live nested, verification, continuation and review logs d
   const outcome = JSON.parse(stdout) as RunOutcome;
   assert.equal(outcome.status, "completed", JSON.stringify(outcome));
   assert.equal(outcome.usageComplete, true, JSON.stringify(outcome));
+  assert.ok(outcome.usage.totalTokens > 0, "the real CLI trace contributes usage");
   assert.equal(await readFile(join(config.pi.agentDir, "settings.json"), "utf8"), settings);
   assert.deepEqual(await readdir(config.runsDir), []);
   assert.deepEqual(await pendingRecords(config), []);
@@ -655,7 +657,14 @@ test("pinned Pi writes live nested, verification, continuation and review logs d
   }));
   assert.equal(manifests.find(job => job.id === id)?.summary, "Continued candidate.");
   assert.equal(manifests.filter(job => job.parentId === id && job.summary === "Research result.").length, 2);
-  assert.equal(manifests.find(job => job.profileName === "crmanager")?.summary, "Overall verdict: correct");
+  const reviewJob = manifests.find(job => job.profileName === "crmanager");
+  assert.equal(reviewJob?.summary, "Overall verdict: correct");
+  const inspect = runInspector(config.dataDir, repo, () => undefined);
+  const { inspection } = await inspect(outcome.runId, "inspect", new URLSearchParams());
+  const recorded = inspection?.page?.events ?? [];
+  assert.ok(recorded.some(event => event.kind === "end" && event.name === "delegate" && event.jobs?.includes(reviewJob.id)),
+    "the inspector links the reviewer from the real JSON tool result");
+  assert.ok(recorded.some(event => event.kind === "text" && event.output.text.includes("Offline delegates finished.")));
 });
 
 test("abort and timeout stop Pi and its delegates' processes, keep the logs, and delete the workspace and delegate clones", { timeout: 60_000 }, async t => {

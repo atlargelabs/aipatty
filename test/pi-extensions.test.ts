@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import packageJson from "../package.json" with { type: "json" };
 import { readConfig } from "../src/config.ts";
 import { checkout } from "./helpers.ts";
 
@@ -45,6 +46,12 @@ function events(stdout: string) {
     toolName?: string; result?: { content: unknown; details?: unknown; structuredContent?: unknown };
   });
 }
+
+test("the configured Pi executable reports the exact release pin", async t => {
+  const { pi, cwd, env } = await setup(t);
+  assert.equal(execFileSync(pi.node, [pi.cli, "--version"], { cwd, env, encoding: "utf8", timeout: 10_000 }).trim(),
+    packageJson.dependencies["@earendil-works/pi-coding-agent"]);
+});
 
 test("bundled Pi loads the pinned web tools, ignores executable discovery, and keeps coding with missing fetch prerequisites", { timeout: 30_000 }, async t => {
   const { dir, agentDir, cwd, pi, run, env } = await setup(t);

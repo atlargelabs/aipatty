@@ -69,7 +69,7 @@ const EPHEMERAL_DIR = join(DATA_DIR, "ephemeral");
 
   // Only the two patched modules are staged. Resolve every other sibling against the pinned release rather
   // than against the worktree or a temporary project's node_modules. The bundled CLI's loader (not Node's
-  // native TS loader) supplies the legacy Pi imports as virtual aliases to the *running* 1.6.0 modules.
+  // native TS loader) supplies the legacy Pi imports as virtual aliases to the running Pi modules.
   const siblings = (source: string) => source.replace(/from "\.\/([\w-]+)\.js"/g, (_, name: string) =>
     name === "browser-pool" ? 'from "./browser-pool.ts"' : `from ${JSON.stringify(join(upstream, `${name}.ts`))}`);
   const temp = tmpdir();

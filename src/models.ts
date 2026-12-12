@@ -118,7 +118,7 @@ export class ChatGPTRefreshTransportError extends Error {
   constructor() { super("Could not reach the pinned ChatGPT OAuth token endpoint"); }
 }
 
-// Pi 1.6's ChatGPT refresh follows redirects, which can resend the refresh token on a 307/308. Override only the
+// Pi's ChatGPT refresh follows redirects, which can resend the refresh token on a 307/308. Override only the
 // exchange; Pi Models still double-checks expiry under the credential lock and persists the rotated token.
 async function refreshChatGPT(credential: OAuthCredential, signal: AbortSignal): Promise<OAuthCredential> {
   const { clientId, refresh } = credential;

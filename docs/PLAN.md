@@ -28,7 +28,7 @@ running release, which replaces that process with the latest `main` or puts it b
 no daemon and no service registration.
 
 - **Stack:** TypeScript on Node 26. The Pi packages (`pi-durable`, `pi-ai`, `pi-codemode`, `chord`, `pi-schema`, and
-  the `pi-coding-agent` CLI) are pinned at exactly 1.6.0 from npm, all at the same version so the host and the CLI share
+  the `pi-coding-agent` CLI) are pinned at exactly 1.10.0 from npm, all at the same version so the host and the CLI share
   one `pi-ai`. Later bumps are normal reviewed PRs.
 - **Service installation layout:** the recommended root is `~/aipatty` in the service account's own home
   (`ROOT="$HOME/aipatty"`). Another writable absolute path is fine. The first release step creates the root
@@ -61,10 +61,11 @@ new HTTP routes. See [INSTALL.md](INSTALL.md#native-web-tools-in-chat) for prere
 
 ### Pi installation
 
-Aipatty installs its own copy of the upstream `@earendil-works/pi-coding-agent` 1.6.0 as an exact-version runtime
+Aipatty installs its own copy of the upstream `@earendil-works/pi-coding-agent` 1.10.0 as an exact-version runtime
 npm dependency. Commit the lockfile and install with `npm ci --ignore-scripts`. Launch the executable from the
 running release by absolute path, never via `PATH` or `npx`. Do not fork Pi or update it in place with `pi update`;
 bump the dependency through a reviewed PR so rolling back aipatty also rolls back its Pi CLI.
+The [1.10.0 SQLite migration](INSTALL.md#pi-1100-storage-migration) requires a pre-upgrade database to roll back to 1.6.0.
 
 Use a dedicated Pi agent directory owned by the `aipatty` account, outside the release and run directories. The
 legacy default is `~/.pi/agent`; the root install derives `$ROOT/pi`. Point the host and CLI at the same

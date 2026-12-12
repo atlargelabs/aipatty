@@ -31,7 +31,18 @@ export default function (pi: ExtensionAPI) {
       if (!JSON.stringify(messages).includes("Delegated scope: Uncommitted snapshot")) throw new Error("Missing pinned review prompt");
       return message("Overall verdict: correct");
     }]);
+  } else if (task.includes("continued candidate attempt")) {
+    faux.setResponses([message("Continued candidate.")]);
   } else {
-    faux.setResponses([message(task.includes("continued candidate attempt") ? "Continued candidate." : "Research result.")]);
+    faux.setResponses([
+      message(call("codemode", { code: 'console.log(await tools.read({path:"README.md"}))' })),
+      ({ messages }) => {
+        const result = messages.findLast(entry => entry.role === "toolResult");
+        if (!result || result.isError || !JSON.stringify(result.content).includes("fixture")) {
+          throw new Error("The explicitly loaded codemode builtin could not read the fixture");
+        }
+        return message("Research result.");
+      },
+    ]);
   }
 }

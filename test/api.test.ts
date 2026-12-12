@@ -117,7 +117,7 @@ test("the stream delivers the answer, and a late joiner gets the current state",
 
 test("a retried request with the same requestId is not submitted twice", async t => {
   const { base } = await server(t);
-  const body = { content: "once", requestId: "retry-1" };
+  const body = { content: "once", requestId: "retry-🌱" };
   const first = await (await post(base, body)).json() as { submissionId: number };
   const second = await (await post(base, body)).json() as { submissionId: number };
   assert.equal(second.submissionId, first.submissionId);
@@ -171,6 +171,11 @@ test("invalid requests and foreign origins are rejected", async t => {
 
   assert.equal(await status(post(base, { content: "" })), 400);
   assert.equal(await status(post(base, { content: "x", whenBusy: "never" })), 400);
+  for (const requestId of ["test\0id", "test\uD800id"]) {
+    const response = await post(base, { content: "x", requestId });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "requestId must be well-formed Unicode without NUL characters" });
+  }
   assert.equal(await status(post(base, "{not json")), 400);
   assert.equal(await status(post(base, { content: "x" }, { "Content-Type": "text/plain" })), 415);
   assert.equal(await status(post(base, { content: "x".repeat(70_000) })), 413);
