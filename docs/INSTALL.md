@@ -511,10 +511,14 @@ Pi 1.6.0 cannot open schema 3. The upgrade supervisor restores the pre-switch da
 manual rollback to 1.6.0 after a successful upgrade also needs a **pre-migration** database backup, not just a
 change to `deploy/current`. Keep a separate copy of that backup before another upgrade replaces `backup.sqlite`.
 If switching by hand, stop the old server and take a consistent backup before the new release first opens the
-database. To roll back after a successful migration, stop and wait, preserve the current database (including any
-WAL), and restore the pre-migration backup without the migrated database's SQLite sidecars before starting the
-old release. Restoring that backup loses conversation changes made since it was taken. Neither the backup nor
-its restore reverts the shared Pi directory, uploads, Pages, or app data.
+database. Restoring that backup loses conversation changes made since it was taken. A prompt that was pending
+in the backup can run again even if it fired or was canceled after the backup. Before rolling back, account for
+those schedules; if repeating one would be unsafe, fix forward on 1.10.0 instead.
+
+For a manual rollback, [drain Pi runs, stop, and verify pending checkpoints after shutdown](#pi-run-state-cutover-and-rollback)
+before restoring. Preserve the migrated database and any SQLite sidecars together, then put the pre-migration
+backup in its place without the migrated sidecars. Only then point `current` at the old release and start it.
+Neither the backup nor its restore reverts the shared Pi directory, uploads, Pages, or app data.
 
 ## First deploy from a release with an unpinned reviewer
 
