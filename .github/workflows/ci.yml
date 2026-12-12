@@ -27,3 +27,5 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
+        env:
+          WEB_FETCH_TEST_REQUIRE_CHROME: "1"

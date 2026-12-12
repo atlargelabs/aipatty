@@ -3,7 +3,7 @@
  * The page loads this file as it is, so it may import types only, or the other modules in this directory.
  */
 import type { PaneRef, Step } from "./cards.ts";
-import { piRunId } from "./shared.ts";
+import { piRunId, readWebSources, webFetchReadTool, webFetchTool, webSearchTool } from "./shared.ts";
 
 /** The Pi run a `pi` call's progress or result names, if it names one. */
 export function runIdOf(details: unknown): string | undefined {
@@ -52,5 +52,20 @@ const markdownStep: Step = {
     }
   },
 };
+
+export function webEvidenceStep(codemodeTool: string): Step {
+  return {
+    name: "web-evidence",
+    card(precard) {
+      if (precard.kind !== "toolResult") return;
+      const { toolName, details } = precard.message;
+      const direct = toolName === webSearchTool || toolName === webFetchTool || toolName === webFetchReadTool;
+      if (!direct && toolName !== codemodeTool) return;
+      const links = readWebSources(details).map(({ url, title }) => ({ href: url, label: title }));
+      // A codemode batch can also have Pages previews or unrelated output; leave its body alone.
+      return direct ? { format: "web-evidence", links } : links.length ? { links } : undefined;
+    },
+  };
+}
 
 export const builtInSteps: Step[] = [piRunStep, markdownStep];

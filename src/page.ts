@@ -193,11 +193,13 @@ import { mathMarkdown } from "/web/math.ts";
 import { createRunInspector } from "/web/pi-run.ts";
 import { scheduleControls } from "/web/schedules.ts";
 import { entryAttachments, isOwnMessage } from "/web/shared.ts";
-import { builtInSteps, runIdOf } from "/web/steps.ts";
+import { builtInSteps as baseSteps, runIdOf, webEvidenceStep } from "/web/steps.ts";
 ${pagesAvailable ? `import { pagePreviews } from "${pagesPreviewScript}";` : ""}
 
 const $ = id => document.getElementById(id);
 const rootId = ${ROOT_CONVERSATION_ID};
+const codemodeTool = ${JSON.stringify(CODEMODE_TOOL_NAME)};
+const builtInSteps = [...baseSteps, webEvidenceStep(codemodeTool)];
 const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 // What the page holds: the agent data of the selected branch (entries, live), and what the reader has done to the
 // view (the pane they opened and the button that opened it).
@@ -432,11 +434,34 @@ function renderTableCell(tokens, index, options, _env, renderer) {
 markdown.renderer.rules.th_open = renderTableCell;
 markdown.renderer.rules.td_open = renderTableCell;
 
-// Only draw a body when its text or format changes, so nested nodes survive stream updates.
+// Only draw a body when its inputs change, so nested nodes survive stream updates.
 const bodyText = new WeakMap();
+function webEvidenceLabel(card) {
+  const args = card.call?.arguments;
+  const input = args?.query ?? args?.url;
+  const label = typeof input === "string" ? input.replace(/\\s+/g, " ").trim() : "";
+  return card.message.toolName + (label ? " · " + label.slice(0, 160) + (label.length > 160 ? "…" : "") : "");
+}
 const formats = {
   text(body, text) { body.textContent = text; },
   markdown: mathMarkdown(markdown, katex),
+  "web-evidence"(body, text, card) {
+    const details = document.createElement("details");
+    details.open = body.querySelector("details")?.open === true;
+    const summary = document.createElement("summary");
+    summary.textContent = webEvidenceLabel(card);
+    const evidence = document.createElement("div");
+    evidence.textContent = text;
+    const links = document.createElement("ul");
+    for (const source of card.links) {
+      if (!markdown.validateLink(source.href)) continue;
+      const item = document.createElement("li");
+      item.append(linkNode(source));
+      links.append(item);
+    }
+    details.append(summary, ...(links.childElementCount ? [links] : []), evidence);
+    body.replaceChildren(details);
+  },
 };
 
 function sendMessage(branch, message, signal) {
@@ -492,12 +517,14 @@ function drawCard(node, precard) {
   const [role, inherited] = head.firstChild.children;
   setText(role, precard.label);
   inherited.hidden = !precard.inherited;
-  const controls = JSON.stringify([precard.links, precard.buttons]);
+  const headerLinks = precard.format === "web-evidence" ? [] : precard.message?.toolName === codemodeTool
+    ? precard.links.filter(source => markdown.validateLink(source.href)) : precard.links;
+  const controls = JSON.stringify([headerLinks, precard.buttons]);
   if (node.dataset.controls !== controls) {
     node.dataset.controls = controls;
-    head.replaceChildren(head.firstChild, ...precard.links.map(linkNode), ...precard.buttons.map(buttonNode));
+    head.replaceChildren(head.firstChild, ...headerLinks.map(linkNode), ...precard.buttons.map(buttonNode));
   }
-  head.hidden = !precard.label && !precard.links.length && !precard.buttons.length;
+  head.hidden = !precard.label && !headerLinks.length && !precard.buttons.length;
   const attached = precard.kind === "prose" && precard.message.role === "user" ? entryAttachments(precard.entry) : [];
   let files = node.children[2];
   const renderedFiles = attached.length ? JSON.stringify(attached) : "";
@@ -524,10 +551,11 @@ function drawCard(node, precard) {
   }
   ${pagesAvailable ? "if (drawPagePreview(body, precard)) return;" : ""}
   const format = Object.hasOwn(formats, precard.format) ? precard.format : "text";
-  if (body.dataset.format !== format || bodyText.get(body) !== precard.text) {
-    formats[format](body, precard.text);
+  const key = format === "web-evidence" ? JSON.stringify([precard.text, webEvidenceLabel(precard), precard.links]) : precard.text;
+  if (body.dataset.format !== format || bodyText.get(body) !== key) {
+    formats[format](body, precard.text, precard);
     body.dataset.format = format;
-    bodyText.set(body, precard.text);
+    bodyText.set(body, key);
   }
 }
 
@@ -638,7 +666,7 @@ function keepAtBottom(change) {
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
-${pagesAvailable ? `const drawPagePreview = pagePreviews(keepAtBottom, ${JSON.stringify(CODEMODE_TOOL_NAME)});` : ""}
+${pagesAvailable ? "const drawPagePreview = pagePreviews(keepAtBottom, codemodeTool);" : ""}
 
 /** Change the transcript above what is shown, and keep what is shown where it is. */
 function keepBelow(change) {

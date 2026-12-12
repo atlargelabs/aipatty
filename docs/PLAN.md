@@ -50,6 +50,15 @@ no daemon and no service registration.
   rollback; see [INSTALL.md](INSTALL.md) for the first install, upgrades and fresh cutover.
 - **Conversations:** one root plus forks. Each has a title, its own model, and an ordered list of connected apps.
 
+### Native chat web tools
+
+The Durable host registers `web_search`, `web_fetch` and the scoped `web_fetch_read` like other chat tools, so
+codemode gets the same registry and permission boundaries. Search uses single-request OpenAI Responses native
+search with existing Models OAuth. Fetch is a one-shot release worker in an externally provisioned, proxy-only
+isolated unit, with sandboxed Chrome and preinstalled extraction. The preview is durable; the rest is bounded,
+branch-local and in memory only. Interrupted network calls are not replayed. These are not Pi CLI extensions or
+new HTTP routes. See [INSTALL.md](INSTALL.md#native-web-tools-in-chat) for prerequisites, limits and privacy.
+
 ### Pi installation
 
 Aipatty installs its own copy of the upstream `@earendil-works/pi-coding-agent` 1.6.0 as an exact-version runtime

@@ -1,12 +1,17 @@
 import {
   contentText, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getModelType,
-  type AnyModel, type Api, type Model, type Models, type Provider,
+  type AnyModel, type Api, type Model, type Models, type OAuthCredential, type Provider,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModelDataGeneratedAt } from "@earendil-works/pi-ai/providers/all";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { readFile } from "node:fs/promises";
 import type { Config } from "./config.ts";
 import { FileCredentialStore } from "./credentials.ts";
+
+export const CHATGPT_RESPONSES_BASE_URL = "https://api.openai.com/v1";
+const CHATGPT_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token";
+const CHATGPT_DIRECT_SCOPE = "chatgpt.tokens.use.direct";
+const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -100,6 +105,71 @@ function demoProvider(): Provider {
   };
 }
 
+/** Safe to classify without inspecting the token endpoint's response body. */
+export class ChatGPTRefreshHttpError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`ChatGPT OAuth token exchange failed (${status})`);
+    this.status = status;
+  }
+}
+
+export class ChatGPTRefreshTransportError extends Error {
+  constructor() { super("Could not reach the pinned ChatGPT OAuth token endpoint"); }
+}
+
+// Pi 1.6's ChatGPT refresh follows redirects, which can resend the refresh token on a 307/308. Override only the
+// exchange; Pi Models still double-checks expiry under the credential lock and persists the rotated token.
+async function refreshChatGPT(credential: OAuthCredential, signal: AbortSignal): Promise<OAuthCredential> {
+  const { clientId, refresh } = credential;
+  if (!nonempty(clientId) || !nonempty(refresh)) throw new Error("Invalid stored ChatGPT OAuth credential");
+  const response = await fetch(CHATGPT_TOKEN_URL, {
+    method: "POST", redirect: "error", signal,
+    headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token", client_id: clientId, refresh_token: refresh, resource: CHATGPT_RESPONSES_BASE_URL,
+    }),
+  }).catch(() => { throw new ChatGPTRefreshTransportError(); });
+  if (!response.ok || !response.body) {
+    void response.body?.cancel().catch(() => {});
+    throw new ChatGPTRefreshHttpError(response.status);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let body = "";
+  let bytes = 0;
+  try {
+    for (;;) {
+      if (signal.aborted) throw new ChatGPTRefreshTransportError();
+      const { done, value } = await reader.read().catch(() => { throw new ChatGPTRefreshTransportError(); });
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_TOKEN_RESPONSE_BYTES) throw new Error("ChatGPT OAuth token response is too large");
+      body += decoder.decode(value, { stream: true });
+    }
+    body += decoder.decode();
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  let token: unknown;
+  try { token = JSON.parse(body); } catch { throw new Error("Invalid ChatGPT OAuth token response"); }
+  if (!record(token) || !nonempty(token.access_token) || !nonempty(token.refresh_token) || !nonempty(token.scope)
+    || typeof token.expires_in !== "number" || !Number.isFinite(token.expires_in * 1000) || token.expires_in <= 0) {
+    throw new Error("Invalid ChatGPT OAuth token response");
+  }
+  const scopes = token.scope.trim().split(/\s+/);
+  if (!scopes.includes(CHATGPT_DIRECT_SCOPE)) throw new Error("ChatGPT OAuth grant lacks direct Responses access");
+  return {
+    type: "oauth", access: token.access_token, refresh: token.refresh_token, clientId, scopes,
+    expires: Date.now() + token.expires_in * 1000 - 3 * 60 * 1000, // Same expiry margin as Pi.
+  };
+}
+
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 /** Build the local chat catalog. Startup never refreshes a catalog or token over the network. */
 export async function openModels(config: Config): Promise<Models> {
   if (config.faux) {
@@ -111,6 +181,7 @@ export async function openModels(config: Config): Promise<Models> {
   const catalog = await readCatalog(config.modelsStore);
   const base = openaiProvider();
   // Don't fall back to OPENAI_API_KEY when the subscription login is missing.
-  models.setProvider({ ...withOverlay(base, cachedModels(catalog, base)), auth: { oauth: base.auth.oauth } });
+  const oauth = base.auth.oauth!;
+  models.setProvider({ ...withOverlay(base, cachedModels(catalog, base)), auth: { oauth: { ...oauth, refresh: refreshChatGPT } } });
   return models;
 }

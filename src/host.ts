@@ -32,6 +32,7 @@ import type { Schedule } from "./web/shared.ts";
 import { queued, treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
 import { Uploads, uploadsExtension } from "./uploads.ts";
+import { webTools } from "./web-tools.ts";
 
 /** Reviewed modules only; not runtime configuration. */
 const connectedApps: readonly ConnectedApp[] = [gymApp, accountsApp];
@@ -190,6 +191,8 @@ async function openOwnedHost(config: Config, {
   registry.install(createCodingTools());
   registry.install(createCodemodeExtension({ sandbox }));
   registry.install(createToolSearchExtension());
+  const web = webTools();
+  registry.install(web.extension);
   registry.install(piExtension(() => runs));
   let uploads: Uploads;
   registry.install(uploadsExtension(() => uploads, (id, context) => harness.conversation(id, context)));
@@ -253,6 +256,7 @@ async function openOwnedHost(config: Config, {
     }
   }
   const closeResources = async () => {
+    web.close();
     for (const [id, { opened }] of apps) closeApp(id, opened);
     try { pages?.close(); } finally { await sandbox.close(); }
   };

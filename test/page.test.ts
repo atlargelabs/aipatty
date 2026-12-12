@@ -1029,6 +1029,51 @@ $$${wide}$$`;
   }
 });
 
+test("web evidence opens in ordinary tool cards with literal content and safe source links", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  const call = fauxToolCall("web_search", { query: "fixture moon timetable" });
+  await root.commit(async tx => {
+    await tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage(call, { stopReason: "toolUse" })] });
+    await tx.appendEntry(root.id, { kind: "test", model: [{
+      role: "toolResult", toolName: call.name, toolCallId: call.id, isError: false, timestamp: 0,
+      content: [{ type: "text", text: "<img src=/api/branches onerror=alert(1)> Untrusted provider output" }],
+      details: { webSources: [
+        { url: "https://sources.invalid/timetable", title: "<em>Fixture timetable</em>" },
+        { url: "javascript:alert(1)", title: "unsafe scheme" },
+        { url: "https://user:pass@sources.invalid/", title: "credentialed" },
+        { url: "http://127.0.0.1:8790/", title: "local address" },
+      ] },
+    }] });
+    await tx.appendEntry(root.id, { kind: "test", model: [{
+      role: "toolResult", toolName: "codemode", toolCallId: "fixture-batch", isError: false, timestamp: 0,
+      content: [{ type: "text", text: "Fetched from codemode" }],
+      details: { webSources: [{ url: "https://sources.invalid/batch", title: "Batch source" }] },
+    }] });
+    await tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage("See the [fixture source](https://sources.invalid/timetable).")] });
+  }, ctx);
+  const browser = await openBrowser(t);
+  await browser.navigate(`http://127.0.0.1:${api.port}/`);
+  const card = "document.querySelector('.toolResult details')";
+  await until(() => browser.evaluate(`!!${card}`));
+  assert.equal(await browser.evaluate(`${card}.open`), false);
+  assert.equal(await browser.evaluate(`${card}.querySelector('summary').textContent`), "web_search · fixture moon timetable");
+  await browser.evaluate(`${card}.querySelector('summary').click()`);
+  assert.equal(await browser.evaluate(`${card}.open`), true);
+  assert.match(await browser.evaluate<string>(`${card}.innerText`), /<img src=\/api\/branches onerror=alert\(1\)> Untrusted provider output/);
+  assert.equal(await browser.evaluate(`${card}.querySelector('img, em')`), null);
+  assert.deepEqual(await browser.evaluate(`[...${card}.querySelectorAll('a')].map(a => [a.href, a.textContent, a.rel, a.target])`), [
+    ["https://sources.invalid/timetable", "<em>Fixture timetable</em>", "noopener noreferrer", "_blank"],
+  ]);
+  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('.toolResult .card-head a')].map(a => [a.href, a.textContent])`), [
+    ["https://sources.invalid/batch", "Batch source"],
+  ]);
+  assert.equal(await browser.evaluate("document.querySelector('.prose.assistant a').href"), "https://sources.invalid/timetable");
+  assert.deepEqual(browser.errors, []);
+});
+
 test("Pi calls open the exact archive across pages and forks, without rebuilding the chat", { skip: !chrome, timeout: 60_000 }, async t => {
   const dir = await fixture(t);
   const host = await openHost(fauxConfig(dir));
