@@ -35,7 +35,7 @@ the conversation:
 
 | `kind` | Made from | Extra data on the precard |
 | --- | --- | --- |
-| `prose` | The text of a user or system message, or a run of text in an assistant message | `entry`, `message` |
+| `prose` | The text of a user or system message, or a run of text in an assistant message | `entry`, `message`, `displayRole` |
 | `toolCall` | One tool call of an assistant message | `entry`, `message`, `call` |
 | `toolResult` | A tool's result | `entry`, `message`, and `call` when it is known |
 | `notice` | An entry for people and not the model, such as an upgrade's report | `entry` |
@@ -44,7 +44,8 @@ the conversation:
 | `runFailure` | Why the newest run ended without an answer | `failure` |
 
 An assistant message that says something, calls two tools and says something more is four cards, in that order.
-Thinking is not shown.
+Thinking is not shown. A tool-authored fork prompt is a user input to the model, but its saved entry kind gives
+it the Assistant heading and `displayRole` for styling. It is still one prose card.
 
 The first four kinds are **settled**: they have an `entry`, come from the saved transcript, and never change. The
 last three are **live**: they come from the live state, are always after the settled ones, and come and go with

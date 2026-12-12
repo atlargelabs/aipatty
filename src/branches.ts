@@ -49,7 +49,9 @@ export interface BranchInfo {
 /** One search hit: the entry, the role of the matching message and an excerpt around the match. */
 export interface SearchMatch {
   entryId: number;
+  /** The saved, model-facing role. */
   role: string;
+  /** Display attribution when it differs from the model-facing role. */
   label?: string;
   excerpt: string;
 }

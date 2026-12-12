@@ -9,6 +9,7 @@ import type { PiRunArtifact } from "../protocol.ts";
 export const upgradeEntryKind = "aipatty.upgrade";
 export const appEntryKind = "aipatty.app";
 export const attachmentEntryKind = "aipatty.attachments";
+export const forkPromptEntryKind = "aipatty.fork-prompt";
 export const scheduledEntryKind = "aipatty.scheduled-prompt";
 export const scheduledPromptBytes = 8 * 1024;
 export const scheduleHorizonMs = 366 * 24 * 60 * 60 * 1000;
@@ -46,9 +47,12 @@ export type Schedule = {
 
 export type ScheduleSummary = { id: number; title: string; count: number; dueAt: number; late: boolean };
 
-/** Display provenance without replacing the stored message's user role. */
-export function scheduledPromptLabel(entry: Pick<EntryRecord, "kind">, role: string): string | undefined {
-  if (role === "user" && entry.kind === scheduledEntryKind) return "Scheduled prompt";
+/** Attribute trusted inputs in the transcript without replacing their model-facing user role. */
+export function promptAttribution(entry: Pick<EntryRecord, "kind">, role: string):
+  { label: string; displayRole?: "assistant" } | undefined {
+  if (role !== "user") return;
+  if (entry.kind === forkPromptEntryKind) return { label: "Assistant", displayRole: "assistant" };
+  if (entry.kind === scheduledEntryKind) return { label: "Scheduled prompt" };
 }
 
 export const webSearchTool = "web_search";

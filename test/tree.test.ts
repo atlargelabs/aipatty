@@ -7,11 +7,11 @@ import { stripTypeScriptTypes } from "node:module";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { startApi } from "../src/api.ts";
-import type { BranchInfo } from "../src/branches.ts";
+import type { BranchInfo, SearchMatch } from "../src/branches.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pageModules } from "../src/page.ts";
 import { pagesPath, pagesPreviewScript } from "../src/pages/shared.ts";
-import { messageText, type ConversationPage } from "../src/protocol.ts";
+import { forkPromptEntryKind, messageText, type ConversationPage } from "../src/protocol.ts";
 import { selfCheck } from "../src/upgrade.ts";
 import { scheduledEntryKind } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
@@ -32,7 +32,8 @@ async function server(t: TestContext, dir?: string, options?: Parameters<typeof 
     });
     return { status: response.status, body: await response.json() as T };
   };
-  return { host, base, call, close };
+  const cli = (...args: string[]) => exec(process.execPath, ["src/cli.ts", "--port", String(api.port), ...args], { cwd: checkout, env: {} });
+  return { host, base, call, cli, close };
 }
 
 /** Send and wait for the answer. */
@@ -384,34 +385,58 @@ test("search finds text in a branch, including what it inherited, newest first a
 });
 
 test("the model's tree tools list, read, search, fork and set models", { timeout: 20_000 }, async t => {
-  const { host, call } = await server(t);
+  const { host, call, cli } = await server(t);
   await say(host, "root", "remember the walrus");
   await say(host, "root", "call list_branches {}");
   assert.match((await texts(host, "root")).at(-1)!, /Faux tool result: 1: Main \(faux\/faux-1, \$0\.00, busy\)  ← this branch\nTotal spend: \$0\.00/);
 
-  await say(host, "root", 'call fork_branch {"title":"Walrus research","message":"look into walruses"}');
+  const content = "look into walruses";
+  const instruction = `call fork_branch ${JSON.stringify({ title: "Walrus research", message: content })}`;
+  await say(host, "root", instruction);
   assert.match((await texts(host, "root")).at(-1)!, /Created branch (\d+), "Walrus research"\. It is working on the message\./);
   const { body } = await call<{ branches: BranchInfo[] }>("/api/branches");
   const created = body.branches.find(branch => branch.title === "Walrus research")!;
   assert.ok(created);
   const id = String(created.id);
-  await until(async () => (await texts(host, id)).at(-1) === "Faux reply: look into walruses");
+  const reply = `Faux reply: ${content}`;
+  // Faux echoes the last user-role message it receives, so this checks the model-facing input as well as admission.
+  await until(async () => (await texts(host, id)).at(-1) === reply);
   // The new branch starts before the call that created it: that call has no result yet, and would read as a failed one.
   const inherited = (await (await host.conversation(id))!.context(ctx)).messages;
   assert.deepEqual(inherited.flatMap(message => message.role === "assistant"
     ? message.content.flatMap(content => content.type === "toolCall" ? [content.name] : []) : []), ["list_branches"]);
   assert.ok(!inherited.some(message => message.role === "toolResult" && message.isError), JSON.stringify(inherited));
-  assert.deepEqual((await texts(host, id)).slice(-3), [
-    'call fork_branch {"title":"Walrus research","message":"look into walruses"}', "look into walruses", "Faux reply: look into walruses",
-  ]);
+  assert.deepEqual((await texts(host, id)).slice(-3), [instruction, content, reply]);
+  const { body: { entries } } = await call<ConversationPage>(`/api/conversations/${id}`);
+  const [forkPoint, seed, answer] = entries.slice(-3);
+  assert.deepEqual(created.parent, { id: forkPoint.conversationId, at: forkPoint.id });
+  assert.notEqual(forkPoint.conversationId, created.id);
+  assert.equal(seed.conversationId, created.id);
+  assert.equal(seed.kind, forkPromptEntryKind);
+  assert.deepEqual(seed.model?.map(message => [message.role, messageText(message)]), [["user", content]]);
+  const root = (await host.conversation("root"))!;
+  assert.equal(forkPoint.conversationId, root.id);
+  assert.ok(!(await root.entries({}, 100, undefined, ctx)).items.some(entry => entry.kind === forkPromptEntryKind));
 
+  const line = `[${seed.id}] Assistant: ${content}`;
+  const answerLine = `[${answer.id}] assistant: ${reply}`;
   await say(host, "root", `call read_branch {"branch":${id},"limit":2}`);
   const read = (await texts(host, "root")).at(-1)!;
   assert.match(read, /Older entries exist: continue with before=\d+\./);
-  assert.match(read, /user: look into walruses\n\[\d+\] assistant: Faux reply: look into walruses$/);
+  assert.deepEqual(read.split("\n").slice(-2), [line, answerLine]);
 
   await say(host, "root", `call read_branch {"branch":${id},"query":"WALRUS"}`);
-  assert.match((await texts(host, "root")).at(-1)!, /assistant: Faux reply: look into walruses/);
+  const search = (await texts(host, "root")).at(-1)!;
+  assert.ok(search.includes(answerLine));
+  assert.ok(search.includes(line));
+  assert.ok((await cli("--branch", id, "log")).stdout.split("\n").includes(`Assistant: ${content}`));
+  assert.equal((await cli("branches", "read", id, "--limit", "2")).stdout, `${line}\n${answerLine}\n`);
+  assert.deepEqual((await cli("branches", "search", id, "WALRUSES")).stdout.split("\n").slice(0, 2), [answerLine, line]);
+  const results = await call<{ matches: SearchMatch[] }>(`/api/conversations/${id}/search?q=walruses`);
+  assert.deepEqual(results.body.matches.slice(0, 2), [
+    { entryId: answer.id, role: "assistant", excerpt: reply },
+    { entryId: seed.id, role: "user", label: "Assistant", excerpt: content },
+  ]);
   await say(host, "root", 'call read_branch {"branch":999}');
   assert.match((await texts(host, "root")).at(-1)!, /No branch 999/);
 
@@ -562,9 +587,7 @@ test("a task-owned conversation is not a branch, and an unknown ID is 404", asyn
 });
 
 test("CLI lists, reads, searches, forks and renames branches, and sends to one", { timeout: 15_000 }, async t => {
-  const dir = await fixture(t);
-  const { host, base } = await server(t, dir);
-  const cli = (...args: string[]) => exec(process.execPath, ["src/cli.ts", "--port", new URL(base).port, ...args], { cwd: checkout, env: {} });
+  const { host, cli } = await server(t);
   await say(host, "root", "hello there");
   const forked = JSON.parse((await cli("fork", "From the CLI")).stdout) as BranchInfo;
   assert.equal(forked.title, "From the CLI");
@@ -585,12 +608,15 @@ test("CLI lists, reads, searches, forks and renames branches, and sends to one",
   // Exercise the same transcript entry kind the scheduler posts, without waiting on a timer here.
   const branch = (await host.conversation(id))!;
   const content = "Check the sample trays";
+  await say(host, id, content);
   const posted = await (await branch.submit({ type: "input", content,
     entry: { kind: scheduledEntryKind, data: { scheduleId: 1, dueAt: Date.now() } } }, ctx)).wait(ctx);
   assert.equal(posted.status, "done");
   const label = `Scheduled prompt: ${content}`;
   const line = `[${posted.entry}] ${label}`;
-  assert.ok((await cli("--branch", id, "log")).stdout.split("\n").includes(label));
+  const log = (await cli("--branch", id, "log")).stdout.split("\n");
+  assert.ok(log.includes(label));
+  assert.ok(log.includes(`user: ${content}`));
   assert.ok((await cli("branches", "read", id)).stdout.split("\n").includes(line));
   assert.ok((await cli("branches", "search", id, "sample trays")).stdout.split("\n").includes(line));
   const root = (await host.conversation("root"))!;

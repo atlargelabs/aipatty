@@ -6,7 +6,7 @@ import {
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { thinkingLevels, type BranchInfo } from "./branches.ts";
 import type { AgentHost } from "./host.ts";
-import { messageText, scheduledPromptLabel } from "./protocol.ts";
+import { forkPromptEntryKind, messageText, promptAttribution } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
 import { entryAttachments } from "./web/shared.ts";
 
@@ -106,7 +106,7 @@ export function treeExtension(getHost: () => AgentHost) {
           if (!body && !files) continue;
           if (body.length > maxEntryText) body = `${body.slice(0, maxEntryText)}… (${body.length - maxEntryText} more characters)`;
           if (files) body += `${body ? " " : ""}[${files} attached ${files === 1 ? "file" : "files"}]`;
-          lines.push(`[${entry.id}] ${scheduledPromptLabel(entry, message.role) ?? message.role}: ${body}`);
+          lines.push(`[${entry.id}] ${promptAttribution(entry, message.role)?.label ?? message.role}: ${body}`);
         }
       }
       return text(lines.length ? lines.join("\n") : `Branch ${conversation.id} has no messages${args.before ? " before that entry" : ""}.`);
@@ -141,7 +141,9 @@ export function treeExtension(getHost: () => AgentHost) {
       if (args.message === undefined) return text(summary);
       try {
         const conversation = (await host.conversation(String(created.id)))!;
-        await queued(host.submit(conversation, { type: "input", content: args.message }, context), context);
+        await queued(host.submit(conversation, {
+          type: "input", content: args.message, entry: { kind: forkPromptEntryKind },
+        }, context), context);
       } catch (error) {
         context.abortSignal?.throwIfAborted();
         throw new Error(`${summary} First message admission failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
