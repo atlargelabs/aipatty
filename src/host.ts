@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { accountsApp } from "./apps/accounts/index.ts";
 import { appId, type ConnectedApp, type OpenApp } from "./apps/app.ts";
 import { gymApp } from "./apps/gym/index.ts";
-import { BranchDoc, ROOT_TITLE, thinkingLevels, validTitle, type BranchInfo, type SearchMatch } from "./branches.ts";
+import { BranchDoc, ROOT_TITLE, thinkingLevels, validTitle, type ArchiveOutcome, type BranchInfo, type SearchMatch } from "./branches.ts";
 import type { Config } from "./config.ts";
 import { HttpError } from "./http.ts";
 import { ownDataDir } from "./ownership.ts";
@@ -25,7 +25,7 @@ import { openPages, type Pages } from "./pages/index.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, promptAttribution, usageCost, type AppCommand } from "./protocol.ts";
-import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, listSchedules, scheduleChatList, scheduleRequestPrefix,
+import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, hasPendingBranchSchedules, listSchedules, scheduleChatList, scheduleRequestPrefix,
   scheduleSummary, scheduleTaskKind, scheduling, type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
 } from "./schedules.ts";
 import type { Schedule } from "./web/shared.ts";
@@ -89,6 +89,8 @@ export interface AgentHost {
   branch(conversation: Conversation): Promise<BranchInfo>;
   newBranch(title: unknown): Promise<BranchInfo>;
   archive(conversation: Conversation): Promise<void>;
+  /** The narrower chat policy: protect the caller, and never cancel schedules or hide active work. */
+  archiveForTool(id: number, caller: ConversationId, context: Context): Promise<ArchiveOutcome>;
   listSchedules(conversation: Conversation): ReturnType<typeof listSchedules>;
   scheduleSummary(): Promise<Awaited<ReturnType<typeof scheduleSummary>>>;
   editSchedule(conversation: Conversation, id: number, patch: SchedulePatch): Promise<Schedule>;
@@ -481,6 +483,53 @@ async function openOwnedHost(config: Config, {
       if (harnessClosing) throw new HttpError(503, "Server is shutting down; try again after restart");
       if (!schedulesReady || upgrading) throw new HttpError(409, "Try again after the upgrade has finished");
     }
+    async function archiveBranch(id: ConversationId, caller?: ConversationId, context = ctx): Promise<ArchiveOutcome> {
+      const refuse = (reason: string) => ({ id, status: "refused" as const, reason });
+      if (id === ROOT_CONVERSATION_ID) {
+        const reason = "The root branch cannot be archived";
+        if (caller === undefined) throw new HttpError(400, reason);
+        return refuse(reason);
+      }
+      if (id === caller) return refuse("Cannot archive the calling branch; call from another branch");
+
+      // Serialize with input admission, abort, archive and schedule writes/dispatch. In particular, an admitted
+      // one-shot stops being pending but is now work, even if its submission has not started running yet.
+      const result = await exclusive(async () => {
+        try { assertScheduleWrites(); }
+        catch (error) {
+          if (caller !== undefined && error instanceof HttpError) return refuse(error.message);
+          throw error;
+        }
+        const work = caller === undefined ? undefined : await inspectWork();
+        const archived = await harness.commit(async tx => {
+          const at = now();
+          if (work) {
+            const record = await tx.conversation(id);
+            if (!record || record.owner) return refuse("No conversation branch with this ID; use list_branches to review IDs");
+          }
+          const doc = await tx.doc(BranchDoc, id);
+          if (work) {
+            if (doc.archived) return { id, status: "already_archived" as const };
+            if (aborting.has(id) || runs.hasActive(id) || work.tasks.some(t => t.record.conversationId === id)
+              || work.submissions.some(s => s.conversationId === id)) {
+              return refuse("Branch is busy with active or queued work; wait for it to finish and retry");
+            }
+            if (await hasPendingBranchSchedules(tx, doc, at)) {
+              return refuse("Branch has pending schedules; let them finish or have the operator cancel them explicitly, then retry");
+            }
+          }
+          context.abortSignal?.throwIfAborted();
+          doc.archived = true;
+          const cancelled = caller === undefined ? await cancelBranchSchedules(tx, doc, at) : [];
+          return { id, status: "archived" as const, cancelled };
+        }, context);
+        if (archived.status === "archived") archived.cancelled.forEach(cleanRetired);
+        return archived;
+      }, context);
+      if (result.status !== "archived") return result;
+      uploads.kick();
+      return { id, status: "archived" };
+    }
     async function scheduleBranch(id: ConversationId) {
       const target = await conversation(String(id));
       if (!target) throw new HttpError(404, "Conversation not found");
@@ -651,18 +700,8 @@ async function openOwnedHost(config: Config, {
         }, ctx);
         return branch(created);
       },
-      async archive(target) {
-        if (target.id === ROOT_CONVERSATION_ID) throw new HttpError(400, "The root branch cannot be archived");
-        await exclusive(async () => {
-          assertScheduleWrites();
-          const cancelled = await target.commit(async tx => {
-            (await tx.doc(BranchDoc, target.id)).archived = true;
-            return cancelBranchSchedules(tx, target, now());
-          }, ctx);
-          cancelled.forEach(cleanRetired);
-        });
-        uploads.kick();
-      },
+      async archive(target) { await archiveBranch(target.id); },
+      archiveForTool: (id, caller, context) => archiveBranch(id as ConversationId, caller, context),
       enableSchedules() {
         if (schedulesReady) return;
         schedulesReady = true;

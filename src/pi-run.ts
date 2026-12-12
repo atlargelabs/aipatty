@@ -343,8 +343,8 @@ export function outcomeText(outcome: RunOutcome): string {
 }
 
 export interface PiRuns {
-  /** Whether there is any run in progress, for the all-idle maintenance gate. */
-  hasActive(): boolean;
+  /** Whether a Pi run is in progress (including cleanup), on the given branch or anywhere if omitted. */
+  hasActive(conversationId?: number): boolean;
   /**
    * Run Pi once. Rejects at once when this branch is active or held for cleanup, or when ownership is unknown;
    * otherwise resolves when this run is over and cleaned up.
@@ -1232,7 +1232,7 @@ export async function openPiRuns(config: Config): Promise<PiRuns> {
     return run ? Date.parse(run.saved.startedAt) : undefined;
   };
   return {
-    hasActive: () => active.size > 0,
+    hasActive: conversationId => conversationId === undefined ? active.size > 0 : active.has(conversationId),
     snapshot: runId => readPiRunSnapshot(config.dataDir, pi.repo, runId, () => activeSince(runId)),
     inspect: runInspector(config.dataDir, pi.repo, activeSince),
     async run(request, signal, onStart) {

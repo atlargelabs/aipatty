@@ -145,6 +145,24 @@ node src/cli.ts health          # compare the commit with the expected release S
 Chat, Gym and the Pages library serve their bundled Source Code Pro fonts from the same listener. No system
 font installation or access to a font CDN is needed.
 
+## Archiving branches from chat
+
+Ask aipatty to review candidates with `list_branches`, then archive only the selected IDs using `archive_branches`
+(for example, `{ "ids": [212, 219] }`). The same built-in is available as `tools.archive_branches` in codemode,
+where it returns `{ outcomes: [...] }`. Each input gets an `id`, `status` and, if refused, a `reason`. No setup or
+API call is needed.
+
+The tool won't archive Main, its own conversation, or branches with active work, queued input or pending schedules.
+It checks eligibility when it acts, not from the earlier list. If a branch is busy, wait for it to finish. If it has a
+pending schedule, let it finish or cancel it explicitly in **Schedules** before asking to retry. Don't bypass a
+refusal with shell or API calls. The manual Archive action is unchanged: it can hide a busy branch without stopping
+admitted work, and it cancels pending schedules. In either case, histories, forks and spend are retained. Archiving
+discards unsent attachment drafts but keeps attachments already on messages.
+
+Archives commit one ID at a time. An interrupted batch may have archived some IDs; it isn't automatically retried.
+Recheck with `list_branches` and retry only the IDs still intended for archive. Repeating an archived ID reports
+`already_archived`.
+
 ## Chat attachments
 
 No extra service or configuration is needed. The server writes file bytes under `--data-dir` (`$ROOT/data`

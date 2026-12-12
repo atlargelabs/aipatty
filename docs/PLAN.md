@@ -14,7 +14,7 @@ conversation.
 | Upgrade | Explicit, never automatic: Steve sends `/upgrade`. If rollback also fails, Steve uses SSH or remote desktop. |
 | GitHub identity | The `pattycaik` account with write access, behind a ruleset on `main`. Other repos only when Steve directs it. |
 | Coding | Aipatty has pi-durable's built-in tools for inspection, scratch work and `gh`. Work intended for a PR goes to its own pinned Pi CLI in a disposable workspace, with the `delegates` and `pi-review` extensions installed. Pi can write the change directly or through a delegate. Every PR is reviewed by a `crmanager` delegate, and Pi keeps fixing until no important finding remains. |
-| Tree | Branches are independent workstreams. Steve can start blank branches and both Steve and aipatty can fork. Steve can archive non-root branches to hide them from listings without deleting history or stopping work. No automatic report-back. |
+| Tree | Branches are independent workstreams. Steve can start blank branches and both Steve and aipatty can fork. Steve can manually archive non-root branches without deleting history or stopping work; aipatty can archive explicit idle branches that have no pending schedules and are not its own branch. No automatic report-back. |
 | Models | Default `openai/gpt-6.2-sol`, on the `openai` provider with the OpenAI subscription, for aipatty's conversations and for Pi runs. Per-branch model, set by Steve or by aipatty. Spark later. Claude through the `pi` CLI only, for now. |
 | Cost | Shown per branch and in total as `$<branch> / $<total>`. No spend limit. |
 | macOS account | An existing standard service user `aipatty`; manual app installation needs no macOS administrator access. Steve retains administrator access for separate machine provisioning. |
@@ -136,6 +136,7 @@ changing the setting. See [INSTALL.md](INSTALL.md) for the first pinned deploy a
 | `read`, `write`, `edit`, `bash`, `codemode`, `tool_search` | pi-durable built-ins, working in `work/`. |
 | `pi` | Runs one Pi session on a bounded coding or research task and returns the result to the calling branch. A project checkout and a reviewed PR are the defaults; no-PR runs can also opt out of the checkout. One active run at a time per conversation branch, including cleanup; branches run independently. |
 | `fork_branch`, `list_branches`, `read_branch`, `set_model` | Tree management, plus paging and text search over any branch. |
+| `archive_branches` | Review using `list_branches`, then archive 1–20 explicit IDs with a result per ID. Refuses root, self, busy branches and pending schedules. Reuses Archive, serializing each decision with admission and schedule changes. Available in chat and codemode; narrower than manual Archive. |
 | `publish_page` | Publish sandboxed standalone HTML from any branch, or update its title or HTML in place by `pageId`. Edits keep the URL, library position and execution mode; no revision history. Organize or delete links in the instance-wide [Pages library](INSTALL.md#pages), not in Git or the transcript. |
 | `mcp_status`, `mcp_reload`, `mcp_sign_in` | Later: server state, re-reading `mcp.json`, and OAuth by link. |
 
