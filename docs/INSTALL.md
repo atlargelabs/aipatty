@@ -540,10 +540,14 @@ Poppler tools on `PATH`; CI installs it explicitly. The tests use faux or interc
 The ledger, rules and label queue live at `$ROOT/data/apps/accounts/accounts.sqlite` (`$ROOT/faux/apps/accounts/`
 in Faux mode) and are **not** included in `/upgrade`'s backup. Stop the server cleanly and wait for it to exit before copying
 `accounts.sqlite` to a private backup. Take a backup before a large import; the app doesn't delete or undo imports.
-Check `/connect` or `aipatty health` (`appProblems`) if Accounts is unavailable. Before a manual downgrade that
-keeps the current conversation database, `/disconnect accounts` from each connected branch if the older release
-omits Accounts or lacks the private label queue. Older SQL tools lack the queue's privacy restriction, so do not
-reconnect Accounts chat on that release with the upgraded ledger. Disconnecting does not delete the ledger or queue.
+Check `/connect` or `aipatty health` (`appProblems`) if Accounts is unavailable. Older Accounts SQL tools lack the
+label queue's privacy restriction. Before running a release without queue support against an upgraded Accounts
+file, ensure Accounts is disconnected on every branch in the conversation database that release will actually use.
+This applies to both a retained database and a restored backup: a backup can bring back Accounts connections, while
+`accounts.sqlite` is separate and retains its queue. Use `/disconnect accounts` on those branches while still on a
+queue-capable release. If you can't ensure the restored connections are disconnected, keep a queue-capable release
+with the upgraded Accounts file. Don't reconnect Accounts chat on a pre-queue release with that file.
+Disconnecting does not delete the ledger or queue.
 
 Keep aipatty behind its existing private access. On the Accounts page, only the optional PDF extraction step needs a model.
 See [Accounts-connected chat privacy](ACCOUNTS-APP.md#in-accounts-connected-chat) for scoped ledger queries, classification

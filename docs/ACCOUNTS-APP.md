@@ -206,8 +206,9 @@ index without changing existing ledger rows or rules. Any old in-memory proposal
 migration also leaves ledger rows untouched and keeps existing exact rules and their IDs. Exact rule IDs are not reused
 after conversion or reset.
 Releases before regex support use only exact rules. Releases before label-queue support cannot review the new queue
-and lack the chat SQL exclusion for its table. Disconnect Accounts from chat before rolling back to those releases.
-A ledger reset also removes queue records on older releases with Accounts.
+and lack the chat SQL exclusion for its table. Before rolling back, [disconnect Accounts in the conversation database
+that the older release will use](INSTALL.md#accounts), including if restoring a backup. A ledger reset also removes
+queue records on older releases with Accounts.
 
 Use only the existing private SSH forward or tailnet access. Accounts uses aipatty's same Host, Origin and content
 security policy; there is no extra login, port, external analytics or public link. In the Accounts page, CSV,
