@@ -16,7 +16,7 @@ import { readReport, readReview } from "../src/pi-trace.ts";
 import { listProcesses, newOwned, remember, runProcesses, stopRun } from "../src/processes.ts";
 import { messageText, piRunApiPath, piRunInspectionHeader, type PiRunInspection, type PiRunSnapshot } from "../src/protocol.ts";
 import { endTool, jsonLine, startTool } from "./fixtures/pi-run-view.ts";
-import { checkout, connect, fauxConfig, fixture, until } from "./helpers.ts";
+import { alive, checkout, connect, fauxConfig, fixture, until } from "./helpers.ts";
 
 const exec = promisify(execFile);
 const repo = "atlargelabs/aipatty";
@@ -105,14 +105,6 @@ const request = (fields: Partial<RunRequest> = {}): RunRequest => ({
   thinking: "high", timeoutMs: 60_000, ...fields,
 });
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 const launches = async (config: Config) => (await readFile(join(config.pi.agentDir, "fake-launches.jsonl"), "utf8"))
   .trim().split("\n").map(line => JSON.parse(line) as { argv: string[]; cwd: string; prompt: string; pid: number; env: Record<string, string> });
 const spawned = async (config: Config) => (await readFile(join(config.pi.agentDir, "fake-pids.txt"), "utf8").catch(() => ""))

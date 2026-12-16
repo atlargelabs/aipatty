@@ -534,7 +534,7 @@ export interface Health {
  */
 export async function startApi(agent: AgentHost, health: Health, port: number, {
   heartbeatMs = defaultHeartbeatMs, tailscaleOrigin, onShutdown, onUpgrade,
-}: { heartbeatMs?: number; tailscaleOrigin?: string; onShutdown?: () => void; onUpgrade?: (conversation: Conversation) => Promise<void> } = {}) {
+}: { heartbeatMs?: number; tailscaleOrigin?: string; onShutdown?: (() => void) | "launch-agent"; onUpgrade?: (conversation: Conversation) => Promise<void> } = {}) {
   const tailscale = tailscaleOrigin === undefined ? undefined : new URL(tailscaleOrigin);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
   const streams: Streams = { controllers: new Set(), alive: new WeakSet() };
@@ -546,6 +546,7 @@ export async function startApi(agent: AgentHost, health: Health, port: number, {
   }, heartbeatMs).unref();
   let shutdownPending = false;
   const shutdown = onShutdown && ((res: ServerResponse) => {
+    if (onShutdown === "launch-agent") throw new HttpError(409, "Stop the aipatty LaunchAgent with launchctl bootout from its GUI session");
     if (shutdownPending) throw new HttpError(409, "Shutdown already requested");
     shutdownPending = true;
     const stop = () => {

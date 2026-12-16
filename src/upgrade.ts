@@ -8,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { accessSync, closeSync, existsSync, mkdirSync, openSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { readConfig, type Config } from "./config.ts";
+import { upgradeRoot, type Config } from "./config.ts";
 import type { AgentHost } from "./host.ts";
 import { HttpError } from "./http.ts";
 import { ownLock } from "./ownership.ts";
@@ -16,19 +16,6 @@ import { upgradeEntryKind } from "./protocol.ts";
 import { readJson, upgradeFiles, type Pending, type Result } from "./upgrade-supervisor.ts";
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-
-/**
- * The install root, when this server was started the way the supervisor restarts one: with `--install-dir` and no
- * other directory option.
- */
-function managedRoot(config: Config): string | undefined {
-  const root = config.installDir;
-  if (!root) return undefined;
-  const derived = readConfig(["--install-dir", root], { AIPATTY_FAUX: config.faux ? "1" : "" });
-  const same = derived.dataDir === config.dataDir && derived.workDir === config.workDir
-    && derived.runsDir === config.runsDir && derived.pi.agentDir === config.pi.agentDir;
-  return same ? root : undefined;
-}
 
 function supervisorRunning(root: string): boolean {
   try {
@@ -44,11 +31,12 @@ function supervisorRunning(root: string): boolean {
  * other pending upgrade was interrupted, so the old release and its database are put back and started instead of
  * this server.
  */
-export function pendingUpgrade(config: Config, commit: string): Pending | undefined {
-  const root = managedRoot(config);
+export function pendingUpgrade(config: Config, commit: string, launchAgent = false): Pending | undefined {
+  const root = upgradeRoot(config);
   const pending = root && readJson<Pending>(upgradeFiles(root).pending);
   if (!root || !pending) return undefined;
   if (pending.new === commit && supervisorRunning(root)) return pending;
+  if (launchAgent) throw new Error("The LaunchAgent must recover the interrupted upgrade before starting a server");
   console.error(`An upgrade to ${pending.new} was interrupted. Rolling back to ${pending.old}.`);
   const script = join(root, "deploy", pending.old, "src/upgrade-supervisor.ts");
   const { status } = spawnSync(process.execPath, [script, "recover", "--install-dir", root], { stdio: "inherit" });
@@ -112,7 +100,7 @@ async function deliverResult(agent: AgentHost, root: string): Promise<boolean> {
  * start posts the outcome of an upgrade that did not replace the old release.
  */
 export async function settleUpgrade(agent: AgentHost, config: Config, pending: Pending | undefined, commit: string): Promise<void> {
-  const root = managedRoot(config);
+  const root = upgradeRoot(config);
   if (!root) return;
   if (!pending) {
     await deliverResult(agent, root).catch(error => console.error("Upgrade result not posted:", error));
@@ -125,17 +113,35 @@ export async function settleUpgrade(agent: AgentHost, config: Config, pending: P
 }
 
 /** The handler of `/upgrade` sent to a branch. It returns once the supervisor has started. */
-export function upgradeRequest(agent: AgentHost, config: Config, release: string, port: () => number) {
+export function upgradeRequest(agent: AgentHost, config: Config, release: string, port: () => number, managerReady?: () => boolean) {
   return async (conversation: Conversation): Promise<void> => {
-    const root = managedRoot(config);
+    const root = upgradeRoot(config);
     const files = root && upgradeFiles(root);
     if (!files || !existsSync(files.current) || realpathSync(files.current) !== release) {
       throw new HttpError(409, "Upgrade needs a managed install: start deploy/current with --install-dir and no other directory option");
     }
+    if (managerReady && !managerReady()) throw new HttpError(409, "The LaunchAgent is still starting; try /upgrade again shortly");
     const done = await agent.reserveUpgrade();
     try {
       mkdirSync(files.dir, { recursive: true });
       await post(conversation, "Upgrade requested. Fetching the latest main.");
+      const finish = (reason: string) => {
+        void (async () => {
+          if (await deliverResult(agent, root)) return;
+          await post(conversation, `Upgrade failed: ${reason}. See ${files.log}.`);
+        })().catch(error => console.error("Upgrade:", error)).finally(done);
+      };
+      if (managerReady) {
+        const finished = (reason: string) => finish(reason || "the service manager ended the upgrade without a result");
+        process.once("message", finished);
+        try {
+          await new Promise<void>((resolve, reject) => process.send!({ branch: Number(conversation.id) }, error => error ? reject(error) : resolve()));
+        } catch (error) {
+          process.off("message", finished);
+          throw error;
+        }
+        return;
+      }
       const log = openSync(files.log, "a");
       try {
         // Detached, with no pipe to this process: it has to outlive the server it stops.
@@ -146,12 +152,7 @@ export function upgradeRequest(agent: AgentHost, config: Config, release: string
         ], { detached: true, stdio: ["ignore", log, log] });
         await once(child, "spawn");
         // The supervisor ends while this server still runs only when it did not get as far as stopping it.
-        child.once("exit", code => {
-          void (async () => {
-            if (await deliverResult(agent, root)) return;
-            await post(conversation, `Upgrade failed: the supervisor exited (${code}) without a result. See ${files.log}.`);
-          })().catch(error => console.error("Upgrade:", error)).finally(done);
-        });
+        child.once("exit", code => finish(`the supervisor exited (${code}) without a result`));
         child.unref();
       } finally {
         closeSync(log);

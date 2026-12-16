@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.atlargelabs.aipatty</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/node</string>
+        <string>/ABSOLUTE/ROOT/deploy/TESTED_SHA/src/service.ts</string>
+        <string>--install-dir</string>
+        <string>/ABSOLUTE/ROOT</string>
+        <string>--port</string>
+        <string>8790</string>
+        <string>--tailscale-origin</string>
+        <string>https://mini.example.ts.net</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>15</integer>
+    <key>ExitTimeOut</key>
+    <integer>45</integer>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>/ABSOLUTE/ROOT/upgrade/upgrade.log</string>
+    <key>StandardErrorPath</key>
+    <string>/ABSOLUTE/ROOT/upgrade/upgrade.log</string>
+</dict>
+</plist>

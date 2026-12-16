@@ -2,7 +2,7 @@
 
 This is build steps 3 and 4 of [PLAN.md](PLAN.md): install by hand, prove that aipatty can change itself through a
 reviewed PR, and from then on deploy with [`/upgrade`](#upgrade). The first release that has `/upgrade` is deployed
-by hand. No installer, migration, or automatic deletion is involved.
+by hand. The [GUI LaunchAgent](#optional-macos-gui-launchagent) is opt-in. No installer or automatic deletion is involved.
 
 The default recommended service root is `~/aipatty` in the home of the account that will run aipatty. Set
 `ROOT="$HOME/aipatty"` in each shell that runs these commands, so the path is absolute and quoted. Another
@@ -144,6 +144,109 @@ node src/cli.ts health          # compare the commit with the expected release S
 
 Chat, Gym and the Pages library serve their bundled Source Code Pro fonts from the same listener. No system
 font installation or access to a font CDN is needed.
+
+## Optional macOS GUI LaunchAgent
+
+Use this if aipatty should start at **GUI login** and keep running after you close Terminal. Install it only
+in the `aipatty` account's graphical session (`launchctl managername` prints `Aqua` in that account's GUI
+Terminal, including over Screen Sharing). The same UID from `ssh`/`sudo -iu`/tmux can be in the `Background`
+session: a server can listen there while `gh` gets 401 because it cannot use the login Keychain. This setup
+keeps the existing credentials and login session: no token export, plaintext fallback, Keychain unlock command,
+shell profile, `sudo`, system-wide file or LaunchDaemon. It does **not** run before GUI login or after logout.
+After reboot, log in graphically and make sure the login Keychain is available. No change to Tailscale Serve.
+
+### Prepare and rehearse
+
+First deploy and verify a release that includes `src/service.ts` in GUI Terminal using the normal [manual
+start](#start), with the existing root, fixed port and Tailscale origin. Change **only the launcher** in the
+cutover below. This launcher needs the standard `--install-dir` layout; if the live service relies on
+non-derived directory flags, leave it manual. Do not point a new root at live data, copy credentials or migrate
+state for this change.
+
+Copy [the plist template](launchagent.plist) to a private staging file outside `~/Library/LaunchAgents`. Edit it
+using literal absolute values (XML-escape special characters; no shell expansion):
+
+- The absolute Node executable, its directory and required tool directories on `PATH` (for `node`, `npm`, `git`,
+  `gh`, `ssh` and any provisioned tools). Use the known-good Node build from [Prerequisites](#prerequisites-and-separate-provisioning).
+  Keep the path short and use trusted binaries; do not assume GUI launchd reads shell initialization files.
+- The actual root everywhere, the **tested SHA** in the manager path, and the existing `--port` and
+  `--tailscale-origin` arguments. Omit both origin strings if not using Serve. Do **not** put `deploy/current`
+  in the manager path: launchd must be able to start the known-good manager even if `current` points at a
+  candidate that has not committed. The manager starts the server from `current`. Keep the pinned manager's
+  release as well as the current and rollback releases. The manager accepts only its `aipattyServiceProtocol`
+  version (currently `1`, in `package.json`), which covers the child IPC, startup and upgrade files. `/upgrade`
+  rejects an incompatible release before stopping. For a protocol change, follow the newer release's runbook
+  while stopped; do not override the version check. To refresh the pin within the same protocol, unload and
+  update it to a tested SHA, then load again.
+- Only required, **non-secret** deploy settings. If used, add the already provisioned web-fetch executable and
+  proxy settings from [native fetch](#native-web-tools-in-chat) or [coding extensions](#optional-coding-extensions)
+  to `EnvironmentVariables`. Otherwise omit them. Keep `gh`, SSH and Pi login material in their existing stores;
+  never place it in the plist, shell commands or logs. Terminal-only agents or interactive passphrase prompts
+  are not assumed to work in launchd; verify access without a prompt instead of weakening credentials.
+
+Use `plutil -lint` on the edited file. Rehearse first with a **different label and plist filename**, disposable
+root/release/data and unused port, `AIPATTY_FAUX=1` in that job only, and neither Tailscale Serve nor production
+credentials/configuration copied into the root. Use the same `gui/$(id -u)` commands below with the rehearsal
+label and paths. Verify start and health, close the test Terminal and reconnect, try a crash/restart of the
+**test** child, and verify `bootout` leaves no test listener. Unload and remove only the rehearsal plist, and
+keep or discard that scratch root. Faux health is not proof of model or Keychain access in the real service.
+
+### Cut over and operate
+
+1. From GUI Terminal as `aipatty`, set the actual `ROOT`, `NODE` and `PORT`. Use `LABEL=com.atlargelabs.aipatty`,
+   `DOMAIN="gui/$(id -u)"`, `JOB="$DOMAIN/$LABEL"` and `PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"`.
+   Record the manual command and expected commit. Pause new inputs and Pi work (also check scheduled prompts due
+   during the window); let active/queued turns and Pi runs finish or abort and wait for their results. See
+   [Pi run state](#pi-run-state-cutover-and-rollback). Do not switch during an upgrade.
+2. Run `"$NODE" "$ROOT/deploy/current/src/cli.ts" --port "$PORT" health` and note the server PID. Run the same
+   command with `shutdown` instead of `health`. This acknowledges the request, **not exit**. Wait for that PID
+   to exit (`ps -p <pid>`) and the listener to disappear (`lsof -nP -iTCP:"$PORT" -sTCP:LISTEN`). If it does not
+   stop, investigate the manual server; don't bootstrap over it. Leave `deploy/current`, `data`, `pi`, `work`
+   and `runs` as they are.
+3. Make `~/Library/LaunchAgents` and `$ROOT/upgrade` if absent. With `umask 077`, create `$ROOT/upgrade/upgrade.log`
+   if absent and install the edited plist at `$PLIST` with mode `600`. Run `launchctl bootstrap "$DOMAIN" "$PLIST"`
+   **once**. `KeepAlive` starts the manager on load; don't also run `main.ts` or another `bootstrap` if the job is
+   already loaded. A crash makes the manager exit nonzero and launchd start again with throttling; repeated startup
+   failure needs operator attention. The manager checks startup, not ongoing health; for a hung server, use
+   the controlled restart below. Check `launchctl print "$JOB"` and both logs before retrying blindly.
+4. Check local `health` for the **same expected commit**, `problems: []`, and `modelStatus: "available"`. Reopen
+   the existing Tailscale URL and check health and a live chat reply from there. Before closing Terminal, verify
+   GitHub and existing Spark SSH access **from work run by the new service** (for example its bash tool, not a
+   separate Terminal shell). Run only read-only checks: `gh auth status --hostname github.com` (no token output),
+   `gh api repos/atlargelabs/aipatty --silent`, `git ls-remote --exit-code git@github.com:atlargelabs/aipatty.git refs/heads/main`,
+   and `ssh -o BatchMode=yes <existing-spark-alias> true`. Do not provision or reconfigure Spark. If any check
+   fails or needs interaction, keep the terminal open and use the rollback below. Model/catalog health alone
+   does not verify login. Only the owner can confirm these checks for the real deployment after cutover.
+
+From the same GUI account, with the variables above:
+
+| Operation | Command |
+| --- | --- |
+| Job status | `launchctl print "$JOB"` (manager PID, state and last exit) |
+| Server status | `"$NODE" "$ROOT/deploy/current/src/cli.ts" --port "$PORT" health` (server PID) |
+| Start an unloaded job | `launchctl bootstrap "$DOMAIN" "$PLIST"` |
+| Stop for this session | `launchctl bootout "$JOB"`, then verify the job, child and listener are gone |
+| Controlled restart | Drain, stop and verify exit, then start with the same plist |
+| Logs | `tail -F "$ROOT/upgrade/upgrade.log" "$ROOT/upgrade/server.log"` |
+
+Check `launchctl print "$JOB"` no longer finds the job, `ps -p <old-child-pid>` no longer finds the server, and
+there is no listener before running another launch command. If still stopping, wait and recheck; investigate if
+it takes longer than the plist's 45-second timeout. `cli.ts shutdown` intentionally refuses while launchd owns
+the server; use `bootout`. The plist left in `~/Library/LaunchAgents` loads again at the next GUI login.
+Keep logs private and rotate them by hand while stopped if necessary. To troubleshoot a retry loop, unload the
+job first and keep the logs and any `pending.json`/backup intact.
+
+### Roll back just the launcher
+
+Drain as above, `bootout` the job and confirm its child and listener are gone. Move its plist **out of**
+`~/Library/LaunchAgents` so the next login does not bring it back. Before starting manually, check for
+`$ROOT/upgrade/pending.json`. If present, `current` may be broken: leave the record and backup intact and run
+[manual recovery](#upgrade) from the known-good SHA in the record's `old` field, from GUI Terminal. Recovery
+itself starts the restored release; do not start a second server.
+
+Otherwise run the **same** release from GUI Terminal with the same root, flags and necessary non-secret
+settings. Verify local health, Tailscale and service-side access again. Do not restore SQLite or change the
+`current` link solely to change launchers. Release/schema rollback is separate from launcher rollback.
 
 ## Archiving branches from chat
 
@@ -345,7 +448,8 @@ The top-level web tools are not automatically inherited by delegates or availabl
 
 ## Stop
 
-From the service account, use the active release's CLI:
+For a [GUI LaunchAgent](#optional-macos-gui-launchagent), unload the job and verify the child has exited. For a
+manually started server, use the active release's CLI from the service account:
 
 ```sh
 node "$ROOT/deploy/current/src/cli.ts" shutdown
@@ -474,9 +578,11 @@ branch: type `/upgrade` in the page, or run `node src/cli.ts upgrade` (add `--br
 the root).
 It is refused while any branch is busy or a Pi run is active; wait or abort first.
 
-The server starts a one-shot supervisor, which fetches the tip of `main` into `$ROOT/deploy/<sha>` and runs
-`npm ci --ignore-scripts` while the old server keeps running, then stops the old server, backs up the database,
-repoints `current` and starts the new release. The new release checks itself as it starts. One of these lines then
+A one-shot supervisor (manual start), or the foreground manager ([GUI LaunchAgent](#optional-macos-gui-launchagent)),
+fetches the tip of `main` into `$ROOT/deploy/<sha>` and runs `npm ci --ignore-scripts` while the old server keeps
+running, then stops the old server, backs up the database, repoints `current` and starts the new release.
+In a LaunchAgent, the manager alone starts and reaps the server and gets the upgrade request over inherited IPC.
+The new release checks itself as it starts. One of these lines then
 appears in the branch that asked:
 
 - `Upgrade complete. Now running <new>; was <old>.`
@@ -486,8 +592,9 @@ appears in the branch that asked:
 - `Upgrade to <new> failed and was rolled back. Running <old> again.` with the reason and the end of the new
   server's output. The database is back as the old release left it.
 
-After an upgrade or a rollback the server runs in the background, detached from the terminal that started the
-first one. Stop it with the CLI as in [Stop](#stop) and start it by hand as before; nothing starts it at boot.
+After a manual upgrade or rollback, the server runs in the background, detached from the original terminal.
+Stop it with the CLI as in [Stop](#stop). With a LaunchAgent it remains a child of the same manager; use
+`launchctl` to operate the job. Neither mode auto-starts a server before GUI login.
 
 Everything the upgrade keeps is in `$ROOT/upgrade/`:
 
@@ -499,22 +606,26 @@ Everything the upgrade keeps is in `$ROOT/upgrade/`:
 | `pending.json` | Present only between the switch and the new release passing its health check. |
 | `result.json` | An outcome waiting for a running server to post it. |
 
-**If an upgrade is interrupted**, for example the machine restarts during the switch, nothing may be running.
-[Start](#start) the server as usual. It finds `pending.json`, restores the backup, points `current` back at the old
-release, starts that release in the background and exits with a line saying so. The same can be run by hand, with
-no server running:
+**If an upgrade is interrupted**, for example the machine restarts during the switch, the next LaunchAgent
+start rolls back any `pending.json` before starting one server. Do not run manual recovery while the job is
+loaded. Without a LaunchAgent, [start](#start) as usual. The server finds `pending.json`, restores the backup,
+points `current` back at the old release, starts that release in the background and exits with a line saying so.
+The same can be run by hand, with no manager or server running:
 
 ```sh
 node "$ROOT/deploy/<old sha>/src/upgrade-supervisor.ts" recover --install-dir "$ROOT"
 ```
 
-**If the rollback fails too**, nothing is running and `upgrade.log` and `server.log` say why. `current` already
-points at the old release; fix the cause and [start](#start) it.
+**If the rollback fails too**, see `upgrade.log` and `server.log`. With a LaunchAgent expect throttled retries;
+unload it before investigating. If the data restore succeeded, `current` points at the old release; otherwise
+keep `pending.json` and the backup for recovery. Fix the cause before starting again. An interruption during
+staging, before a pending record exists, may leave only the log and the initial request in chat; retry `/upgrade`
+if still needed. The manager does not automatically upgrade on restart.
 
 `node src/cli.ts health` lists under `problems` what the startup health check found; an empty list is healthy. A
-release started by hand runs with its problems listed, so they can be fixed. A release started by an upgrade must
-have none. Old releases stay in `$ROOT/deploy/`; delete the ones you no longer want, keeping `current` and the one
-before it. The [reviewer setting](#first-deploy-from-a-release-with-an-unpinned-reviewer) follows `current` and
+normal start runs with its problems listed, so they can be fixed. A release started by an upgrade must have none.
+Old releases stay in `$ROOT/deploy/`; delete only unused releases, keeping `current`, the rollback release and
+any manager release pinned by the plist. The [reviewer setting](#first-deploy-from-a-release-with-an-unpinned-reviewer) follows `current` and
 needs no change between pinned releases.
 
 ### Pi 1.10.0 storage migration

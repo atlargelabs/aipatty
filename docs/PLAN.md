@@ -23,9 +23,10 @@ conversation.
 
 ## Shape
 
-One Node process runs a pi-durable `Harness` over SQLite. `/upgrade` starts a one-shot supervisor script from the
-running release, which replaces that process with the latest `main` or puts it back. Nothing else runs beside it:
-no daemon and no service registration.
+One Node process runs a pi-durable `Harness` over SQLite. With a manual start, `/upgrade` starts a one-shot
+supervisor from the running release. The opt-in [per-user Aqua LaunchAgent](INSTALL.md#optional-macos-gui-launchagent)
+keeps a small foreground manager that supervises the one server child and runs the same upgrade transaction.
+There is no LaunchDaemon or before-login service.
 
 - **Stack:** TypeScript on Node 26. The Pi packages (`pi-durable`, `pi-ai`, `pi-codemode`, `chord`, `pi-schema`, and
   the `pi-coding-agent` CLI) are pinned at exactly 1.10.0 from npm, all at the same version so the host and the CLI share
@@ -250,17 +251,20 @@ Deferred until needed: managed checkouts of repos other than aipatty.
 
 ## Upgrade and rollback
 
-Three parts: a small supervisor script, a fallback that always ends on the old release, and a health check every
-release runs as it starts. The code is `src/upgrade-supervisor.ts` and `src/upgrade.ts`.
+One transaction, a fallback to the old release, and a health check every release runs as it starts. The code
+is `src/upgrade-supervisor.ts` and `src/upgrade.ts`. `src/service.ts` provides managed launch, stop and recovery
+under launchd. It holds the same upgrade lock and has no second ledger or network listener.
 
 1. **Request.** Steve types `/upgrade` in a branch on the page, or runs the CLI's `upgrade`. It is the server's
    command, not a tool: no model turn runs and the model cannot ask for it. The server refuses unless every branch
-   is idle and no Pi run is active, admits no new message while the upgrade runs, and starts the supervisor from the
-   running release as a detached process.
+   is idle and no Pi run is active, and admits no new messages while the upgrade runs. A manual server detaches
+   the supervisor; a managed server asks its parent over inherited IPC. A managed child exits if it loses its owner.
 2. **Stage.** The supervisor resolves `main` at the release's own `origin` to a SHA and makes `deploy/<sha>` as the
    runbook does by hand: clone, check out, `npm ci --ignore-scripts`. The old server keeps running. If this fails,
    or `main` is already running, the supervisor reports and ends, and the server admits messages again. CI on
-   `main` is the test gate; the upgrade does not run the suite again.
+   `main` is the test gate; the upgrade does not run the suite again. The LaunchAgent pins a known-good manager
+   and checks the target's service protocol before stopping, so interrupted upgrades don't depend on candidate code
+   to recover. Launchd retries a failed manager with a throttle.
 3. **Switch.** The supervisor stops the old server, backs up the SQLite database, writes `upgrade/pending.json`,
    points `deploy/current` at the new release and starts it.
 4. **Health check.** Every server checks itself as it starts, locally and without a model call: the saved model is
@@ -271,11 +275,11 @@ release runs as it starts. The code is `src/upgrade-supervisor.ts` and `src/upgr
 5. **Fallback.** If the new release exits or does not commit within a minute, the supervisor stops it, restores the
    database backup, points `current` back, and starts the old release, which posts the failure and its reason in
    the requesting branch. `pending.json` exists exactly while the database may hold changes of an unchecked
-   release, so a server that finds it at startup with no supervisor running does the same fallback before it
-   serves. That covers a supervisor that was killed and a machine that restarted mid-upgrade.
+   release. The next manager restores it before launching a child; only a manual server starts the legacy
+   detached recovery. That covers a supervisor that was killed and a machine that restarted mid-upgrade.
 
-If the old release does not come back either, nothing runs and Steve recovers over SSH or remote desktop with the
-logs in `$ROOT/upgrade/`. Not handled, by decision: starting aipatty at boot, cleaning up old releases, and upgrading
+If the old release does not come back either, Steve recovers with the logs in `$ROOT/upgrade/` (unloading the
+LaunchAgent first if used). Not handled, by decision: starting aipatty before GUI login, cleaning up old releases, and upgrading
 from a release that predates `/upgrade`, which is one more manual deploy. See
 [the runbook](INSTALL.md#upgrade).
 
