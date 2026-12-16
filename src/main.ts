@@ -10,6 +10,17 @@ import { pendingUpgrade, selfCheck, settleUpgrade, upgradeRequest } from "./upgr
 /** The checkout this server runs from. */
 const release = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
 
+// Only the foreground manager starts main.ts with an IPC channel. Losing the owner is a crash, not a
+// handoff: do not keep serving while launchd starts another manager. Startup recovers any interrupted work.
+const launchAgent = process.send !== undefined;
+let managerReady = false;
+const ownerLost = () => process.exit(1);
+if (launchAgent) {
+  process.on("disconnect", ownerLost);
+  if (!process.connected) ownerLost();
+  process.once("message", message => { managerReady = message === "ready"; });
+}
+
 function runningCommit(): string {
   try {
     return execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
@@ -33,7 +44,7 @@ async function main(): Promise<void> {
   };
   const config = readConfig();
   // Set when an upgrade supervisor started this server as its new release.
-  const pending = pendingUpgrade(config, health.commit);
+  const pending = pendingUpgrade(config, health.commit, launchAgent);
   const stopping = Promise.withResolvers<void>();
   const stop = () => stopping.resolve();
   process.on("SIGINT", stop);
@@ -54,7 +65,8 @@ async function main(): Promise<void> {
       let port = config.port;
       const api = await startApi(agent, health, port, {
         tailscaleOrigin: config.tailscaleOrigin,
-        onShutdown: stop, onUpgrade: upgradeRequest(agent, config, release, () => port),
+        onShutdown: launchAgent ? "launch-agent" : stop,
+        onUpgrade: upgradeRequest(agent, config, release, () => port, launchAgent ? () => managerReady : undefined),
       });
       port = api.port;
       try {
@@ -80,4 +92,7 @@ try {
 } catch (error) {
   console.error("aipatty:", error instanceof Error ? error.message : error);
   process.exitCode = 1;
+} finally {
+  // Don't let IPC keep a stopped child alive, but keep watching for owner loss while it exits.
+  if (launchAgent) process.channel?.unref();
 }

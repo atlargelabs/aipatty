@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * The upgrade supervisor: a one-shot script the server starts for `/upgrade`, from the release that is running.
+ * The upgrade transaction, run by a one-shot supervisor for a manual install or by the foreground service owner.
  *
  * 1. Stage: fetch `main` into `deploy/<sha>` and install it. The old server keeps running, and a failure ends here.
  * 2. Switch: stop the old server, back up the database, record the upgrade in `pending.json`, point `deploy/current`
@@ -15,10 +15,10 @@
  *
  * Later releases read the files an earlier release's supervisor wrote, so `Pending` and `Result` keep their shape.
  */
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
-  closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync,
-  symlinkSync, writeFileSync,
+  closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
@@ -78,10 +78,12 @@ function signal(pid: number, name: NodeJS.Signals): void {
 const short = (sha: string) => sha.slice(0, 7);
 const log = (text: string) => console.log(`${new Date().toISOString()} ${text}`);
 
-async function run(file: string, args: string[], cwd?: string, timeout = 120_000): Promise<string> {
+async function run(file: string, args: string[], cwd: string | undefined, signal?: AbortSignal, timeout = 120_000): Promise<string> {
   try {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-    return (await promisify(execFile)(file, args, { cwd, env, timeout, maxBuffer: 16 * 1024 * 1024 })).stdout.trim();
+    return (await promisify(execFile)(file, args, {
+      cwd, env, timeout, maxBuffer: 16 * 1024 * 1024, ...(signal && { signal, killSignal: "SIGKILL" }),
+    })).stdout.trim();
   } catch (error) {
     const stderr = (error as { stderr?: string }).stderr?.trim().slice(-600);
     throw new Error(`${file} ${args[0]} failed: ${stderr || message(error)}`);
@@ -89,19 +91,20 @@ async function run(file: string, args: string[], cwd?: string, timeout = 120_000
 }
 
 /** Make `deploy/<sha>` for the tip of `main`, the way the install runbook does by hand, and return the SHA. */
-async function stage(root: string, old: string): Promise<string> {
+async function stage(root: string, old: string, signal?: AbortSignal): Promise<string> {
   const { deploy } = upgradeFiles(root);
-  const origin = await run("git", ["remote", "get-url", "origin"], join(deploy, old));
-  const [sha] = (await run("git", ["ls-remote", origin, "refs/heads/main"])).split(/\s/);
+  const origin = await run("git", ["remote", "get-url", "origin"], join(deploy, old), signal);
+  const [sha] = (await run("git", ["ls-remote", origin, "refs/heads/main"], undefined, signal)).split(/\s/);
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`Cannot resolve main at ${origin}`);
   // A release directory is renamed into place only when it is complete, so one left by an earlier attempt is usable.
   if (sha === old || existsSync(join(deploy, sha))) return sha;
   const staging = join(deploy, ".staging");
   rmSync(staging, { recursive: true, force: true });
   log(`Staging ${sha} from ${origin}`);
-  await run("git", ["clone", "--quiet", origin, staging]);
-  await run("git", ["checkout", "--quiet", "--detach", sha], staging);
-  await run("npm", ["ci", "--ignore-scripts"], staging, installMs);
+  await run("git", ["clone", "--quiet", origin, staging], undefined, signal);
+  await run("git", ["checkout", "--quiet", "--detach", sha], staging, signal);
+  await run("npm", ["ci", "--ignore-scripts"], staging, signal, installMs);
+  signal?.throwIfAborted();
   renameSync(staging, join(deploy, sha));
   return sha;
 }
@@ -110,8 +113,9 @@ async function stage(root: string, old: string): Promise<string> {
  * Wait until no server owns the data directory, and own it. A server releases it last, after its listener and its
  * database have closed, and the operating system releases it for a process that died.
  */
-async function ownData(dataDir: string, ms: number): Promise<() => void> {
-  for (const end = Date.now() + ms; ; await sleep(100)) {
+async function ownData(dataDir: string, ms: number, signal?: AbortSignal): Promise<() => void> {
+  for (const end = Date.now() + ms; ; await sleep(100, undefined, { signal })) {
+    signal?.throwIfAborted();
     try {
       return ownDataDir(dataDir);
     } catch (error) {
@@ -148,69 +152,94 @@ function point(root: string, sha: string): void {
   log(`deploy/current -> ${sha}`);
 }
 
-async function healthy(port: number, commit: string): Promise<boolean> {
+async function healthy(port: number, commit: string, pid: number | undefined): Promise<boolean> {
   try {
     const response = await fetch(`http://${LOOPBACK}:${port}/health`, { signal: AbortSignal.timeout(2_000) });
-    const health = await response.json() as { ok?: boolean; commit?: string };
-    return response.ok && health.ok === true && health.commit === commit;
+    const health = await response.json() as { ok?: boolean; commit?: string; pid?: number };
+    return response.ok && health.ok === true && health.commit === commit && (pid === undefined || health.pid === pid);
   } catch {
     return false;
   }
 }
 
-async function stopChild(child: ChildProcess, ended: Promise<unknown>): Promise<void> {
-  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
-    child.kill(signal);
-    if (await Promise.race([ended.then(() => true), sleep(stopMs / 2, false, { ref: false })])) return;
+function recentOutput(path: string, before: number): string {
+  const size = statSync(path).size;
+  const offset = Math.max(before, size - 4096);
+  const buf = Buffer.alloc(4096);
+  const fd = openSync(path, "r");
+  try {
+    return buf.subarray(0, readSync(fd, buf, 0, buf.length, offset)).toString("utf8").trim().split("\n").slice(-6).join("\n").slice(-800);
+  } finally {
+    closeSync(fd);
   }
 }
 
-/**
- * Start `deploy/current` the way the runbook does and wait until it serves `commit` and `ready()` holds. The server
- * outlives this script. If it does not get there it is stopped, and the error carries the end of its output.
- */
-async function serve(
-  root: string, port: number, commit: string, tailscaleOrigin?: string, ready: () => boolean = () => true,
-): Promise<void> {
+/** Launch `deploy/current`; only the manual supervisor leaves the server detached. */
+export function startServer(root: string, port: number, commit: string, tailscaleOrigin?: string, managed = false) {
   const { current, serverLog } = upgradeFiles(root);
   const before = statSync(serverLog, { throwIfNoEntry: false })?.size ?? 0;
   const out = openSync(serverLog, "a");
-  let child: ChildProcess;
+  let child;
   try {
     child = spawn(process.execPath, [
       join(current, "src/main.ts"), "--install-dir", root, "--port", String(port),
       ...(tailscaleOrigin ? ["--tailscale-origin", tailscaleOrigin] : []),
-    ], { cwd: root, detached: true, stdio: ["ignore", out, out] });
+    ], { cwd: root, detached: !managed, stdio: managed ? ["ignore", out, out, "ipc"] : ["ignore", out, out] });
   } finally {
     closeSync(out);
   }
   let end: string | undefined;
-  const ended = new Promise<void>(resolve => {
-    child.once("error", error => { end = `could not start: ${error.message}`; resolve(); });
-    child.once("exit", (code, signal) => { end = `exited during startup (${signal ?? code})`; resolve(); });
+  const ended = new Promise<string>(resolve => {
+    child.on("error", error => {
+      if (!child.pid) resolve(end = `could not start: ${error.message}`);
+      else log(`Server pid ${child.pid}: ${error.message}`);
+    });
+    child.once("exit", (code, signal) => resolve(end = `exited (${signal ?? code})`));
   });
   log(`Starting ${commit} (pid ${child.pid})`);
-  let up = false;
-  for (const deadline = Date.now() + startMs; !up && !end && Date.now() < deadline;) {
-    await sleep(200);
-    up = ready() && await healthy(port, commit);
-  }
-  if (up && !end) {
-    child.unref();
-    return;
-  }
-  await stopChild(child, ended);
-  const output = readFileSync(serverLog).subarray(before).toString("utf8").trim().split("\n").slice(-6).join("\n").slice(-800);
-  throw new Error(`${short(commit)} ${end ?? "did not become healthy in time"}${output ? `:\n${output}` : ""}`);
+  return {
+    child, ended,
+    async ready(commitReady: () => boolean = () => true, signal?: AbortSignal): Promise<void> {
+      for (const deadline = Date.now() + startMs; !end && Date.now() < deadline;) {
+        await sleep(200, undefined, { signal });
+        if (!end && commitReady() && await healthy(port, commit, managed ? child.pid : undefined) && !end) return;
+      }
+      const output = recentOutput(serverLog, before);
+      const reason = end?.replace(/^exited /, "exited during startup ") ?? "did not become healthy in time";
+      throw new Error(`${short(commit)} ${reason}${output ? `:\n${output}` : ""}`);
+    },
+    async stop(): Promise<void> {
+      for (const name of ["SIGTERM", "SIGKILL"] as const) {
+        if (end) return;
+        child.kill(name);
+        if (await Promise.race([ended, sleep(stopMs / 2, undefined, { ref: false })])) return;
+      }
+      throw new Error(`Server pid ${child.pid} did not exit after SIGKILL; check ${serverLog}`);
+    },
+  };
 }
 
+export type Serve = (root: string, port: number, commit: string, tailscaleOrigin?: string, ready?: () => boolean) => Promise<void>;
+
+const serveDetached: Serve = async (root, port, commit, tailscaleOrigin, ready) => {
+  const server = startServer(root, port, commit, tailscaleOrigin);
+  try {
+    await server.ready(ready);
+    server.child.unref();
+  } catch (error) {
+    await server.stop();
+    throw error;
+  }
+};
+
 /** Step 4. Safe to run again after an interruption: the pending record goes only once the old state is back. */
-async function rollback(root: string, pending: Pending, reason: string, restore = true): Promise<void> {
+async function rollback(root: string, pending: Pending, reason: string, restore: boolean, serve: Serve, signal?: AbortSignal): Promise<void> {
   const files = upgradeFiles(root);
   const { dataDir } = readConfig(["--install-dir", root]);
   log(`Falling back to ${pending.old}: ${reason}`);
-  const release = await ownData(dataDir, stopMs);
+  const release = await ownData(dataDir, stopMs, signal);
   try {
+    signal?.throwIfAborted();
     if (restore) restoreDb(files.backup, join(dataDir, "aipatty.sqlite"));
     point(root, pending.old);
     writeJson(files.result, {
@@ -225,17 +254,37 @@ async function rollback(root: string, pending: Pending, reason: string, restore 
   log(`Rolled back to ${pending.old}`);
 }
 
-async function upgrade(root: string, port: number, branch: number, tailscaleOrigin?: string): Promise<void> {
+export async function recover(root: string, serve = serveDetached, signal?: AbortSignal): Promise<boolean> {
+  const pending = readJson<Pending>(upgradeFiles(root).pending);
+  if (!pending) return false;
+  await rollback(root, pending, "The upgrade was interrupted before the new release passed its health check.", true, serve, signal);
+  return true;
+}
+
+interface ServiceHandoff {
+  signal: AbortSignal;
+  checkTarget(release: string): void;
+  stop(): Promise<void>;
+  serve: Serve;
+}
+
+/** Caller holds the upgrade lock, including during recovery. */
+export async function upgrade(root: string, port: number, branch: number, tailscaleOrigin?: string, managed?: ServiceHandoff): Promise<void> {
   // The server that asked is this script's parent, for as long as it lives.
   const server = process.ppid;
   const files = upgradeFiles(root);
   const { dataDir } = readConfig(["--install-dir", root]);
   const old = basename(realpathSync(files.current));
+  const abort = managed?.signal;
+  const serve = managed?.serve ?? serveDetached;
   const report = (text: string) => { log(text); writeJson(files.result, { branch, text } satisfies Result); };
   let sha: string;
   try {
-    sha = await stage(root, old);
+    sha = await stage(root, old, abort);
+    abort?.throwIfAborted();
+    managed?.checkTarget(join(files.deploy, sha));
   } catch (error) {
+    abort?.throwIfAborted();
     report(`Upgrade failed before anything changed. Still running ${short(old)}.\n${message(error)}`);
     return;
   }
@@ -247,16 +296,19 @@ async function upgrade(root: string, port: number, branch: number, tailscaleOrig
   const pending: Pending = { old, new: sha, branch, port, tailscaleOrigin };
   let switched = false;
   try {
-    // A parent that changed means the server has already gone, and its successor is not ours to signal.
+    log(`Stopping ${old}`);
+    // Managed mode waits for actual child exit. In manual mode the parent can change once the old server goes.
     const stop = (name: NodeJS.Signals) => { if (process.ppid === server) signal(server, name); };
-    log(`Stopping ${old} (pid ${server})`);
-    stop("SIGTERM");
-    const release = await ownData(dataDir, stopMs).catch(() => {
+    if (managed) await managed.stop();
+    else stop("SIGTERM");
+    const release = await ownData(dataDir, stopMs, abort).catch(error => {
+      if (managed) throw error;
       stop("SIGKILL");
       return ownData(dataDir, 5_000);
     });
     try {
       await backupDb(join(dataDir, "aipatty.sqlite"), files.backup);
+      abort?.throwIfAborted();
       writeJson(files.pending, pending);
       switched = true;
       point(root, sha);
@@ -266,7 +318,10 @@ async function upgrade(root: string, port: number, branch: number, tailscaleOrig
     await serve(root, port, sha, tailscaleOrigin, () => !existsSync(files.pending));
     log(`Upgraded to ${sha}`);
   } catch (error) {
-    await rollback(root, pending, message(error), switched);
+    abort?.throwIfAborted(); // An intentional stop leaves pending recovery to the next start.
+    // Once a managed candidate commits, it can admit work. Restart it rather than undoing that work.
+    if (managed && switched && !existsSync(files.pending)) throw error;
+    await rollback(root, pending, message(error), switched, serve, abort);
   }
 }
 
@@ -292,10 +347,8 @@ if (import.meta.main) {
     try {
       if (start) {
         await upgrade(root, Number(values.port), Number(values.branch), values["tailscale-origin"]);
-      } else {
-        const pending = readJson<Pending>(files.pending);
-        if (pending) await rollback(root, pending, "The upgrade was interrupted before the new release passed its health check.");
-        else log("No interrupted upgrade to recover.");
+      } else if (!await recover(root)) {
+        log("No interrupted upgrade to recover.");
       }
     } finally {
       unlock();

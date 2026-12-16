@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
 import { openHost } from "../src/host.ts";
-import { operatorNotice, type ConversationPage } from "../src/protocol.ts";
+import { operatorNotice, shutdownHeader, type ConversationPage } from "../src/protocol.ts";
 import { upgradeRequest } from "../src/upgrade.ts";
 import { backupDb, restoreDb, upgradeFiles, type Pending } from "../src/upgrade-supervisor.ts";
 import { checkout, fauxConfig, fixture, until } from "./helpers.ts";
@@ -43,7 +43,7 @@ async function freePort(): Promise<number> {
 }
 
 /**
- * A managed install of this checkout's source on the fake model: a local `origin` whose `main` is the first release,
+ * An install of this checkout's source on the fake model: a local `origin` whose `main` is the first release,
  * `deploy/<sha>` cloned from it, and `deploy/current`. `npm ci` is replaced by a link to this checkout's dependencies.
  */
 async function install(t: TestContext, originOption?: string) {
@@ -89,9 +89,10 @@ async function install(t: TestContext, originOption?: string) {
 
   const started: ChildProcess[] = [];
   /** Start `deploy/current` as the operator does. */
-  const start = () => {
+  const start = (managed = false) => {
+    const script = managed ? join(files.deploy, first, "src/service.ts") : join(files.current, "src/main.ts");
     const child = spawn(process.execPath, [
-      join(files.current, "src/main.ts"), "--install-dir", root, "--port", String(port),
+      script, "--install-dir", root, "--port", String(port),
       ...(originOption ? ["--tailscale-origin", originOption] : []),
     ], { env, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
@@ -151,7 +152,11 @@ async function install(t: TestContext, originOption?: string) {
   t.after(async () => {
     const running = await health();
     if (running) process.kill(running.pid, "SIGKILL");
-    for (const child of started) child.kill("SIGKILL");
+    await Promise.all(started.filter(child => child.exitCode === null && child.signalCode === null).map(async child => {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }));
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   return {
@@ -262,6 +267,135 @@ test("a server that starts into an interrupted upgrade rolls it back", { timeout
   assert.deepEqual(lines.slice(0, 2), ["user: before the upgrade", "assistant: Faux reply: before the upgrade"]);
   assert.ok(!lines.some(line => line.includes("written by the new release")), lines.join("\n"));
   assert.match(lines.at(-1)!, new RegExp(`^upgrade: Upgrade to ${short(next)} failed and was rolled back.*\\n.*interrupted`));
+});
+
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function assertChild(pid: number, manager: ChildProcess): void {
+  assert.equal(Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" })), manager.pid);
+}
+
+test("the service manager reaps its server, fails on a crash, and stops intentionally on SIGTERM", { timeout }, async t => {
+  const f = await install(t);
+  const started = f.start(true);
+  const before = await f.serving(f.first);
+  assert.deepEqual(before.problems, []);
+  assertChild(before.pid, started.child);
+  const shutdown = await fetch(`http://127.0.0.1:${f.port}/api/shutdown`, {
+    method: "POST", headers: { [shutdownHeader]: "1" },
+  });
+  assert.equal(shutdown.status, 409);
+  assert.match(await shutdown.text(), /launchctl bootout/);
+  await until(async () => (await f.send("/upgrade")).status === 202);
+  await f.reported("Already up to date");
+
+  process.kill(before.pid, "SIGKILL");
+  assert.equal(await started.exit, 1);
+  assert.match(started.output(), /Server pid .* exited \(SIGKILL\)/);
+  assert.ok(!alive(before.pid));
+
+  const restarted = f.start(true); // launchd makes this retry, subject to its throttle
+  const after = await f.serving(f.first);
+  assertChild(after.pid, restarted.child);
+  restarted.child.kill("SIGTERM");
+  assert.equal(await restarted.exit, 0);
+  assert.ok(!alive(after.pid));
+  assert.equal(await f.health(), undefined);
+});
+
+test("the same manager serves an upgrade and refuses an incompatible target before stopping", { timeout }, async t => {
+  const f = await install(t, tailscaleOrigin);
+  const manager = f.start(true).child;
+  const before = await f.serving(f.first);
+  await f.say("before managed upgrade");
+
+  f.commit({ "package.json": text => text.replace('"aipattyServiceProtocol": 1', '"aipattyServiceProtocol": 2') });
+  await until(async () => (await f.send("/upgrade")).status === 202);
+  assert.match(await f.reported("Upgrade failed before anything changed"), /does not support LaunchAgent protocol 1/);
+  assert.equal(f.current(), f.first);
+  assert.equal((await f.health())?.pid, before.pid);
+  assert.ok(!existsSync(f.files.backup));
+
+  const next = f.commit({ "package.json": text => text.replace('"aipattyServiceProtocol": 2', '"aipattyServiceProtocol": 1') });
+  // Wait for the result to be posted and the reservation released.
+  await until(async () => (await f.send("/upgrade")).status === 202);
+  const after = await f.serving(next);
+  assertChild(after.pid, manager);
+  assert.ok(!alive(before.pid));
+  await assertServeOrigin(f.port);
+  await f.reported("Upgrade complete");
+  assert.equal(f.current(), next);
+  assert.ok(!existsSync(f.files.pending));
+  assert.deepEqual((await f.lines()).slice(0, 2), ["user: before managed upgrade", "assistant: Faux reply: before managed upgrade"]);
+
+  // The upgraded server can speak to the still-running old manager.
+  await until(async () => (await f.send("/upgrade")).status === 202);
+  assert.match(await f.reported("Already up to date"), new RegExp(short(next)));
+});
+
+const writeInCandidate = `
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(join(config.dataDir, "aipatty.sqlite"));
+  db.exec("CREATE TABLE candidate_write (value TEXT)");
+  db.close();`;
+
+function assertRestored(dbPath: string): void {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name = 'candidate_write'").get(), undefined);
+  } finally {
+    db.close();
+  }
+}
+
+test("an unhealthy managed candidate is reaped and its SQLite writes are rolled back", { timeout }, async t => {
+  const f = await install(t);
+  const manager = f.start(true).child;
+  const before = await f.serving(f.first);
+  const next = f.commit({ "src/upgrade.ts": text => text.replace("  const problems: string[] = [];", `${writeInCandidate}
+  const problems = ["candidate wrote to SQLite but is not healthy"];`) });
+  await until(async () => (await f.send("/upgrade")).status === 202);
+  const report = await f.reported("Upgrade to");
+  assert.match(report, /candidate wrote to SQLite but is not healthy/);
+  assert.match(report, new RegExp(`^upgrade: Upgrade to ${short(next)} failed and was rolled back`));
+  assertChild((await f.serving(f.first)).pid, manager);
+  assert.ok(!alive(before.pid));
+  assert.equal(f.current(), f.first);
+  assert.ok(!existsSync(f.files.pending));
+  assertRestored(f.db);
+  await f.say("after managed rollback");
+});
+
+test("a killed manager loses its in-flight candidate and the next manager recovers without detaching a server", { timeout }, async t => {
+  const f = await install(t);
+  const manager = f.start(true);
+  await f.serving(f.first);
+  await f.say("before the interruption");
+  const marker = join(f.root, "candidate-pid");
+  const next = f.commit({ "src/upgrade.ts": text => text.replace("  const problems: string[] = [];", `${writeInCandidate}
+  (await import("node:fs")).writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+  await new Promise(resolve => setTimeout(resolve, 55_000));
+  const problems: string[] = [];`) });
+  await until(async () => (await f.send("/upgrade")).status === 202);
+  await until(() => existsSync(marker));
+  const candidate = Number(readFileSync(marker, "utf8"));
+  assertChild(candidate, manager.child);
+  assert.equal(f.current(), next);
+  assert.ok(existsSync(f.files.pending));
+
+  manager.child.kill("SIGKILL");
+  assert.equal(await manager.exit, null);
+  await until(() => !alive(candidate));
+  const restarted = f.start(true);
+  const after = await f.serving(f.first);
+  assertChild(after.pid, restarted.child);
+  assert.match(await f.reported("Upgrade to"), /interrupted/);
+  assert.equal(f.current(), f.first);
+  assert.ok(!existsSync(f.files.pending));
+  assertRestored(f.db);
+  assert.deepEqual((await f.lines()).slice(0, 2), ["user: before the interruption", "assistant: Faux reply: before the interruption"]);
 });
 
 test("the backup holds what the write-ahead log committed, and a restore discards later writes", async t => {

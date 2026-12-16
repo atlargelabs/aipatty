@@ -285,7 +285,9 @@ when using the pinned Pi CLI for login or model-cache updates. Set `delegates.re
 path through `deploy/current` so it follows deployment and rollback between pinned releases. Deploy later
 releases with [`/upgrade`](#upgrade); by hand, stop and wait before repointing `current`. Follow
 [the runbook](docs/INSTALL.md) for first installs, migrating existing settings,
-rollback to releases with an unpinned reviewer, and development without `deploy/current`.
+rollback to releases with an unpinned reviewer, and development without `deploy/current`. On the Mac mini, the
+opt-in [per-user LaunchAgent](docs/INSTALL.md#optional-macos-gui-launchagent) starts at GUI login and survives
+closing Terminal; it is not a before-login service or a change to credentials or Tailscale.
 Pi 1.10.0 migrates the conversation database; see [the storage rollback requirements](docs/INSTALL.md#pi-1100-storage-migration).
 
 The server also takes one environment variable, `AIPATTY_FAUX`: `1` uses the fake model. An empty value counts as unset.
@@ -345,7 +347,8 @@ cleans up as for Ctrl-C or `SIGTERM`, without waiting for a conversation to go i
 withdraw queued messages. Conversations persist, and interrupted conversation work continues on restart unless
 scheduling is [blocked by an unavailable model](#configure). Partial answers may remain in the transcript.
 Active [`pi` runs](#pi-runs) are stopped and reported as interrupted on restart, not replayed. Wait for the server
-process to exit before starting another one on the same data directory.
+process to exit before starting another one on the same data directory. With a LaunchAgent, `shutdown` refuses;
+[unload the job](docs/INSTALL.md#cut-over-and-operate) to stop it.
 
 ## Scheduled prompts
 
@@ -451,12 +454,13 @@ records, which may still contain its source.
 ## Upgrade
 
 In a [service install](#configure), typing `/upgrade` in a branch on the page, or running the CLI's `upgrade`,
-deploys the latest committed `main`. It goes to the server, not the model, and is refused while any branch is busy. A one-shot
-supervisor script stages the release beside the running one, then stops the server, backs up the database and
-starts the new release. Every release checks its own health as it starts; `health` lists any `problems`. A new
-release that exits or reports a problem is replaced by the old one with the database restored. The outcome, with
-the reason for a failure, is posted in the branch that asked. Nothing is installed and nothing runs between
-upgrades. See [the runbook](docs/INSTALL.md#upgrade) for the files it keeps and what to do after an interruption.
+deploys the latest committed `main`. It goes to the server, not the model, and is refused while any branch is
+busy. The supervisor stages the release beside the running one, then stops the server, backs up the database and
+starts the new release. Manual starts use a one-shot supervisor; a LaunchAgent uses its foreground manager
+for the same transaction, without detaching a server. Every release checks its own health as it starts;
+`health` lists any `problems`. A candidate that fails before committing is replaced by the old release with the
+database restored. The outcome, including any failure reason, is posted in the branch that asked. See
+[the runbook](docs/INSTALL.md#upgrade) for the files it keeps and what to do after an interruption.
 
 ## From another machine
 
@@ -493,7 +497,8 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   same-origin click in chat. Host and Origin are checked and responses are not cached or shared by CORS.
 - `POST /api/shutdown` (no body needed): requires the `X-Aipatty-Shutdown: 1` header so ordinary browser forms
   cannot trigger it. No CORS is enabled. Returns `202 { "status": "shutdown-requested" }` before stopping the
-  server; it does not wait for cleanup. The same Host and Origin rules below apply.
+  manually started server; it does not wait for cleanup. Returns 409 when a LaunchAgent owns the server.
+  The same Host and Origin rules below apply.
 - `GET /api/branches`: `{ branches: [{ id, title, parent, model, modelStatus, thinking, busy, cost, latestMessageId }], totalCost }`;
   `latestMessageId` is the newest saved own user or assistant message entry ID, or `null` if none. The list omits
   archived branches, but includes their spend in `totalCost`.

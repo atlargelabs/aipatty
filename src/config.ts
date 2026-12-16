@@ -59,6 +59,16 @@ export const LOOPBACK = "127.0.0.1";
 /** The port the server listens on, and the CLI connects to, unless `--port` says otherwise. */
 export const DEFAULT_PORT = 8790;
 
+/** The install root if directory settings can be reproduced from --install-dir alone. */
+export function upgradeRoot(config: Config): string | undefined {
+  const root = config.installDir;
+  if (!root) return undefined;
+  const derived = readConfig(["--install-dir", root], { AIPATTY_FAUX: config.faux ? "1" : "" });
+  const same = derived.dataDir === config.dataDir && derived.workDir === config.workDir
+    && derived.runsDir === config.runsDir && derived.pi.agentDir === config.pi.agentDir;
+  return same ? root : undefined;
+}
+
 const serverUsage = "Usage: node src/main.ts [--port <n>] [--tailscale-origin <https-origin>] [--install-dir <path>] [--data-dir <path>] [--pi-dir <path>] [--work-dir <path>] [--runs-dir <path>]";
 
 /**
