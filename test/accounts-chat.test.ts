@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { accountsProposals, maxProposalRows, proposalIdSelect, proposalLifetimeSeconds } from "../src/apps/accounts/proposal.ts";
+import { accountsProposals, maxProposalRows, proposalIdSelect } from "../src/apps/accounts/proposal.ts";
 import { accountsQuery } from "../src/apps/accounts/query.ts";
 import { maxQueryColumns, maxQueryRows, maxSqlBytes, maxSqliteValueBytes, queryErrors,
   queryLinuxDataKiB, queryMemoryBytes } from "../src/apps/accounts/query-spec.js";
@@ -29,11 +29,11 @@ function save(store: AccountsStore, id: number, fields: object, extra = {}) {
   const input = { ...fields, ...extra };
   store.edit(id, { ...input, token: store.editPreview(id, input).token });
 }
-async function setup(t: TestContext, now?: () => number) {
+async function setup(t: TestContext) {
   const dir = await fixture(t);
   const store = openAccountsStore(dir);
   importRows(store, exampleRows);
-  const proposals = accountsProposals(store, now);
+  const proposals = accountsProposals(store);
   t.after(() => { proposals.clear(); store.close(); });
   const query = accountsQuery(store.path);
   const run = async (sql: string) => JSON.parse(await query({ sql }));
@@ -62,7 +62,7 @@ test("Accounts SQL reads the private fields, rules and schema from the actual le
   assert.deepEqual((await run("SELECT pattern, paused FROM regex_rules")).rows, [["^Original third fixture$", 0]]);
   assert.deepEqual((await run("SELECT length(digest) FROM batches")).rows, [[64]]);
   assert.deepEqual((await run("SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY name")).rows.flat(),
-    ["accounts", "batches", "ledger_identity", "regex_rules", "rules", "sqlite_sequence", "transactions"]);
+    ["accounts", "batches", "classification_proposals", "ledger_identity", "regex_rules", "rules", "sqlite_sequence", "transactions"]);
   assert.match((await run("SELECT sql FROM sqlite_schema WHERE name = 'transactions'")).rows[0][0], /source_id TEXT/);
   const columns = await run("SELECT * FROM transactions LIMIT 0");
   assert.ok(columns.columns.includes("statement_time") && columns.columns.includes("revision"));
@@ -164,94 +164,19 @@ test("Accounts SQL has typed, bounded results and no partial replies on output o
   assert.equal((await run(`SELECT id FROM transactions ORDER BY id LIMIT ${maxQueryRows}`)).rows.length, maxQueryRows);
 });
 
-test("Classification proposals validate typed patches, preserve omitted fields and only change approved rows", async t => {
-  const { dir, ids, store, proposals, ledger } = await setup(t);
-  save(store, 1, classifications, { saveRule: true });
-  using db = new DatabaseSync(join(dir, "accounts.sqlite"), { readOnly: true });
-  const original = () => db.prepare(`SELECT id, account_id, datetime, day, statement_time, details, payment_type, source_id,
-    amount_in, amount_out, descriptor_key FROM transactions ORDER BY id`).all();
-  const history = () => ["accounts", "batches", "rules", "regex_rules"].map(table => db.prepare(`SELECT * FROM ${table}`).all());
-  const untouched = [original(), history(), ledger()[2]];
-  const invalid = [
-    { changes: [{ id: ids[0] }] }, { changes: [{ id: ids[0], kind: null, merchant: "Fixture" }] },
-    { changes: [{ id: ids[0], kind: "transfer" }] }, { changes: [{ id: ids[0], category: null }] },
-    { changes: [{ id: ids[0], category: "Personal" }] }, { changes: [{ id: ids[1], kind: "expense" }] },
-    { changes: [{ id: ids[0], merchant: " " }] }, { changes: [{ id: ids[0], merchant: null, amountIn: 7 }] },
-    { changes: [{ id: ids[0], merchant: null }], confirmed: true },
-    { changes: [{ id: ids[0], merchant: null }, { id: ids[0], category: null }] },
-    { changes: Array.from({ length: maxProposalRows + 1 }, () => ({ id: ids[0], merchant: null })) },
-  ];
-  const before = ledger();
-  for (const input of invalid) assert.throws(() => proposals.stage(input));
-  assert.deepEqual(proposals.review(), { proposal: null });
-  assert.deepEqual(ledger(), before);
-  const input = { changes: [{ id: ids[0], merchant: null }, { id: ids[1], kind: "income", category: "Income", subcategory: "Other" }] };
-  assert.deepEqual(proposals.stage(input), { status: "pending_private_approval", expiresInSeconds: 600, review: "/apps/accounts/", tab: "Proposals" });
-  assert.throws(() => proposals.stage(input), /already pending/);
-  const view = proposals.review().proposal!;
-  assert.ok("rows" in view);
-  assert.equal(view.rows[0].details, "Original first fixture");
-  assert.deepEqual(view.rows[0].before, { ...classifications, provenance: "approved" });
-  assert.deepEqual(view.rows[0].after, { ...classifications, merchant: null, provenance: "approved" });
-  assert.deepEqual(ledger(), before);
-  assert.throws(() => proposals.decide({ token: view.token, action: "approve", changes: input.changes }), /Choose Approve or Reject/);
-  assert.deepEqual(proposals.decide({ token: view.token, action: "approve" }), { status: "approved" });
-  assert.throws(() => proposals.decide({ token: view.token, action: "approve" }), /no longer pending/);
-  const [first, second, third] = ledger();
-  assert.deepEqual([first.kind, first.category, first.subcategory, first.merchant], ["expense", "Household", "Groceries", null]);
-  assert.deepEqual([second.kind, second.category, second.subcategory, second.merchant], ["income", "Income", "Other", null]);
-  assert.deepEqual([first, second].map((row, i) => [row.provenance, row.revision - before[i].revision]), [["approved", 1], ["approved", 1]]);
-  assert.deepEqual([original(), history(), third], untouched);
-  proposals.stage({ changes: [{ id: ids[0], kind: "transfer", category: null, subcategory: null }] });
-  const next = proposals.review().proposal!;
-  assert.ok("rows" in next);
-  assert.deepEqual(next.rows[0].after, { kind: "transfer", category: null, subcategory: null, merchant: null, provenance: "approved" });
-  assert.deepEqual(proposals.decide({ token: next.token, action: "reject" }), { status: "rejected" });
-  assert.deepEqual(ledger(), [first, second, third]);
-});
-
-test("Classification approval rolls back the entire batch on a revision conflict or SQLite failure", async t => {
-  const { dir, ids, store, proposals, ledger } = await setup(t);
-  const input = { changes: ids.slice(0, 2).map(id => ({ id, merchant: "Batch example" })) };
-  const stage = () => { proposals.stage(input); return proposals.review().proposal!.token; };
-  const stale = stage();
-  save(store, 2, { kind: "income", merchant: "Manual example" });
-  const before = ledger();
-  assert.throws(() => proposals.decide({ token: stale, action: "approve" }), /stale.*No changes/);
-  assert.deepEqual(ledger(), before);
-  assert.throws(() => proposals.decide({ token: stale, action: "approve" }), /no longer pending/);
-  using db = new DatabaseSync(join(dir, "accounts.sqlite"));
-  db.exec(`CREATE TRIGGER synthetic_failure BEFORE UPDATE ON transactions WHEN OLD.id = 2
-    BEGIN SELECT RAISE(ABORT, 'fixture-only diagnostic'); END;`);
-  const failed = stage();
-  assert.throws(() => proposals.decide({ token: failed, action: "approve" }), { message: /^Could not save the proposal/ });
-  assert.deepEqual(ledger(), before);
-  assert.deepEqual(proposals.review(), { proposal: null });
-});
-
-test("Classification proposals expire and cannot retarget reused IDs after reset or replay", async t => {
-  let time = 0;
-  const { dir, ids, store, proposals, ledger } = await setup(t, () => time);
-  const patch = (id: string) => ({ changes: [{ id, kind: "transfer" }] });
-  const stage = (id: string) => { proposals.stage(patch(id)); return proposals.review().proposal!.token; };
-  const first = stage(ids[0]);
-  time += proposalLifetimeSeconds * 1000;
-  assert.throws(() => proposals.decide({ token: first, action: "approve" }), /no longer pending/);
-  const second = stage(ids[0]);
-  store.reset();
-  importRows(store, exampleRows);
-  assert.equal(ledger()[0].id, 1);
-  assert.throws(() => proposals.decide({ token: second, action: "approve" }), /stale/);
-  assert.throws(() => stage(ids[0]), /not in the current ledger/);
-  const fresh = fixtureProposalId(store.path, 1);
-  stage(fresh);
-  assert.throws(() => proposals.decide({ token: first, action: "reject" }), /no longer pending/);
-  assert.ok(proposals.review().proposal);
-  // Open a new app session on the same fixture: IDs persist, proposals are only in process memory.
-  const reopened = openAccountsStore(dir);
-  try {
-    assert.equal(fixtureProposalId(reopened.path, 1), fresh);
-    assert.deepEqual(accountsProposals(reopened).review(), { proposal: null });
-  } finally { reopened.close(); }
-  assert.ok(ledger().every(row => row.revision === 0 && row.kind === "unassigned"));
+test("Accounts SQL cannot see pending or decided label queue records", sqlTests, async t => {
+  const { query, run, proposals, ids, store } = await setup(t);
+  const result = proposals.stage({ changes: [{ id: ids[0], merchant: "Synthetic hidden suggestion" }] });
+  assert.equal(result.queued, 1);
+  for (const sql of [
+    "SELECT token, patch FROM classification_proposals",
+    "SELECT count(*) FROM classification_proposals",
+    'SELECT * FROM "Classification_Proposals"',
+    "SELECT t.details FROM transactions t JOIN classification_proposals p ON p.transaction_id = t.id",
+    "WITH p AS (SELECT * FROM classification_proposals) SELECT * FROM p",
+  ]) await assert.rejects(query({ sql }), { message: queryErrors.invalid });
+  assert.deepEqual((await run("SELECT merchant FROM transactions WHERE id = 1")).rows, [[null]]);
+  store.decideClassification({ token: store.reviewClassification().item!.token, action: "approve" });
+  assert.deepEqual((await run("SELECT merchant FROM transactions WHERE id = 1")).rows, [["Synthetic hidden suggestion"]]);
+  await assert.rejects(query({ sql: "SELECT status FROM classification_proposals" }), { message: queryErrors.invalid });
 });

@@ -3485,14 +3485,14 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   await tap("#confirm-reset");
   await wait("!document.getElementById('reset-dialog').open");
   assert.match(await evaluate<string>("document.getElementById('notice').textContent + ' | ' + document.getElementById('reset-status').textContent"),
-    /^Deleted \d+ transactions and all accounts and rules\. \| /);
+    /^Deleted \d+ transactions and all accounts and rules\. Proposals cleared\. \| /);
   await wait("document.getElementById('no-accounts').hidden === false && document.getElementById('reports').hidden");
   assert.deepEqual((await (await fetch(base + "/apps/accounts/api/ledger")).json()).rows, []);
   assert.deepEqual((await (await fetch(base + "/apps/accounts/api/setup")).json()).accounts, []);
   assert.deepEqual(browser.errors, []);
 });
 
-test("Accounts proposals show private individual edits and a mixed rule batch for explicit browser approval", { skip: !chrome, timeout: 60_000 }, async t => {
+test("Accounts reviews labels one at a time on mobile, separately from a mixed rule batch", { skip: !chrome, timeout: 60_000 }, async t => {
   const models = createModels(), faux = fauxProvider();
   models.setProvider(faux.provider);
   const dir = await fixture(t);
@@ -3507,7 +3507,8 @@ test("Accounts proposals show private individual edits and a mixed rule batch fo
     assert.equal(response.status, 200);
     return response.json();
   };
-  const file = { account: "Example account", currency: "GBP", csv: "date,details,amount\n2026-01-12,Fixture statement text,-4.25" };
+  const file = { account: "Example account", currency: "GBP", csv: "date,details,amount\n" +
+    "2026-01-12,Fixture statement text,-4.25\n2026-01-13,<b>Second statement text</b>,3.10" };
   const { token } = await request("import/preview", "POST", file);
   await request("import/commit", "POST", { ...file, token });
   const edit = await request("transactions/1");
@@ -3529,11 +3530,12 @@ test("Accounts proposals show private individual edits and a mixed rule batch fo
     assert.ok(result?.role === "toolResult" && !result.isError);
     return JSON.parse(messageText(result));
   };
-  const id = accountsSqlAvailable
-    ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id = 1` }, "demo-sql")).rows[0][0] as string
-    : fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), 1);
-  const changes = [{ id, kind: "transfer", category: null, subcategory: null, merchant: "<em>New example</em>" }];
-  const first = await turn("accounts_propose_classification", { changes }, "demo-first");
+  const exampleIds: string[] = accountsSqlAvailable
+    ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id IN (1, 2) ORDER BY t.id LIMIT 2` }, "demo-sql")).rows.flat()
+    : [1, 2].map(rowId => fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), rowId));
+  const changes = [{ id: exampleIds[0], kind: "transfer", category: null, subcategory: null, merchant: "<em>New example</em>" }];
+  const first = await turn("accounts_propose_classification", { changes, includeClassified: true }, "demo-first");
+  await turn("accounts_propose_classification", { changes: [{ id: exampleIds[1], kind: "income", category: "Income", subcategory: "Other" }] }, "demo-second");
   const browser = await openBrowser(t);
   await browser.viewport(375, 780);
   const requests = await browser.watchRequests();
@@ -3544,26 +3546,35 @@ test("Accounts proposals show private individual edits and a mixed rule batch fo
   await until(() => browser.evaluate<boolean>("location.pathname === '/apps/accounts/' && document.querySelector('#startup')?.hidden"));
   assert.equal(await browser.evaluate("document.querySelector('#chat-link').getAttribute('href')"), `/#${side.id}`);
   await activate(browser, ".accounts-header nav a[href='#proposals']");
-  const checkReview = async () => {
-    await until(() => browser.evaluate<boolean>(`document.querySelector('#proposal-rows').textContent.includes('After approval')
-      && !document.querySelector('#proposal-actions').hidden`));
-    const cells = await browser.evaluate<string[][]>("Array.from(document.querySelectorAll('.proposal-comparison > div'), cell => Array.from(cell.children, item => item.textContent))");
-    assert.deepEqual(cells, [["Before", "Kind: Expense", "Category: Household", "Subcategory: Other", "Merchant: <b>Old example</b>", "Provenance: Operator-approved"],
-      ["After approval", "Kind: Transfer / card repayment", "Category: —", "Subcategory: —", "Merchant: <em>New example</em>", "Provenance: Operator-approved"]]);
-    assert.equal(await browser.evaluate("document.querySelector('.proposal-card > .bank-details').textContent"), "Fixture statement text");
-    assert.equal(await browser.evaluate("document.querySelector('#proposal-rows b, #proposal-rows em') === null"), true);
-    assert.equal(await browser.evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
-    assert.equal((await request("transactions/1")).row.merchant, "<b>Old example</b>");
-  };
-  await checkReview();
-  await activate(browser, "#reject-proposal");
-  await until(() => browser.evaluate<boolean>("document.querySelector('#proposal-status').innerText.includes('Proposal rejected')"));
-  assert.equal((await request("transactions/1")).row.kind, "expense");
-  await turn("accounts_propose_classification", { changes }, "demo-second");
-  await activate(browser, "#refresh-proposal");
-  await checkReview();
-  await activate(browser, "#approve-proposal");
-  await until(() => browser.evaluate<boolean>("document.querySelector('#proposal-status').innerText.includes('Proposal approved')"));
+  const { evaluate, hasText } = accountsEditorControls(browser);
+  await hasText("label-item", "After approval");
+  await hasText("label-counts", "2 pending · 0 approved · 0 rejected");
+  await hasText("label-item", "Money out");
+  await hasText("label-item", "already classified or Operator-approved");
+  const cells = await evaluate<string[][]>("Array.from(document.querySelectorAll('.proposal-comparison > div'), cell => Array.from(cell.children, item => item.textContent))");
+  assert.deepEqual(cells, [["Before", "Kind: Expense", "Category: Household", "Subcategory: Other", "Merchant: <b>Old example</b>", "Provenance: Operator-approved"],
+    ["After approval", "Kind: Transfer / card repayment", "Category: —", "Subcategory: —", "Merchant: <em>New example</em>", "Provenance: Operator-approved"]]);
+  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('#label-item button'), b => b.textContent)"), ["Approve", "Reject"]);
+  assert.equal(await evaluate("document.querySelector('#label-item .proposal-card > .bank-details').textContent"), "Fixture statement text");
+  assert.equal(await evaluate("document.querySelector('#label-item b, #label-item em') === null"), true);
+  assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+  assert.equal((await request("transactions/1")).row.merchant, "<b>Old example</b>");
+  const untouched = (await request("transactions/2")).row;
+  await activate(browser, "#approve-label");
+  await hasText("label-status", "Transaction label approved");
+  await hasText("label-item", "<b>Second statement text</b>");
+  await hasText("label-item", "Money in");
+  assert.equal(await evaluate("document.activeElement === document.querySelector('#label-item h4')"), true);
+  await browser.key("Enter");
+  assert.deepEqual((await request("transactions/2")).row, untouched);
+  await browser.navigate(`${accounts}#proposals`); // New document, same durable queue.
+  await hasText("label-counts", "1 pending · 1 approved · 0 rejected");
+  await hasText("label-item", "<b>Second statement text</b>");
+  await browser.emulateTouch();
+  await touchButton(browser, "#reject-label");
+  await hasText("label-counts", "0 pending · 1 approved · 1 rejected");
+  await hasText("label-status", "No pending label suggestions");
+  assert.deepEqual((await request("transactions/2")).row, untouched);
   const { row } = await request("transactions/1");
   assert.deepEqual([row.details, row.kind, row.category, row.subcategory, row.merchant, row.provenance, row.revision],
     ["Fixture statement text", "transfer", null, null, "<em>New example</em>", "approved", 2]);
@@ -3577,11 +3588,11 @@ test("Accounts proposals show private individual edits and a mixed rule batch fo
     "2026-02-01,Fixture Payroll,10,payroll-anchor", "2026-02-02,<b>Fixture Market</b>,-6,market-protected",
     ...Array.from({ length: 26 }, (_, i) => `2001-02-01,Fixture Cafe ${i + 10},-7,cafe-${i}`),
   ]);
-  const protectedRow = await request("transactions/5");
-  await request("transactions/5", "PUT", { token: protectedRow.token, kind: "unassigned" });
+  const protectedRow = await request("transactions/6");
+  await request("transactions/6", "PUT", { token: protectedRow.token, kind: "unassigned" });
   const ids: string[] = accountsSqlAvailable
-    ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id BETWEEN 2 AND 4 ORDER BY t.id` }, "rule-ids")).rows.flat()
-    : [2, 3, 4].map(rowId => fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), rowId));
+    ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id BETWEEN 3 AND 5 ORDER BY t.id LIMIT 3` }, "rule-ids")).rows.flat()
+    : [3, 4, 5].map(rowId => fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), rowId));
   const fields = { kind: "expense", category: "Household", subcategory: "Groceries", merchant: "<em>Fixture Market</em>" };
   const rules: JsonObject[] = [
     { exampleId: ids[0], matchMode: "exact", classification: fields, applyExisting: true, saveForFuture: false },
@@ -3599,9 +3610,11 @@ test("Accounts proposals show private individual edits and a mixed rule batch fo
   }, body: JSON.stringify({ token: proposal.token, action: "approve" }) });
   assert.equal(invalidOrigin.status, 403);
   assert.deepEqual((await request("rules?matchModes=all")).rows, []);
-  assert.equal((await request("transactions/2")).row.kind, "unassigned");
+  assert.equal((await request("transactions/3")).row.kind, "unassigned");
 
-  const { evaluate, hasText } = accountsEditorControls(browser);
+  await turn("accounts_propose_classification", { changes: [{ id: ids[2], kind: "income", merchant: "Example payroll" }] }, "payroll-label");
+  await activate(browser, "#refresh-labels");
+  await hasText("label-item", "Fixture Payroll");
   await activate(browser, "#refresh-proposal");
   await hasText("proposal-rows", "Existing rows to classify as Automatic: 28 · New active rules to save: 2");
   const review = await evaluate<string>("document.getElementById('proposal-rows').innerText");
@@ -3623,12 +3636,26 @@ test("Accounts proposals show private individual edits and a mixed rule batch fo
   await activate(browser, "#refresh-proposal");
   await hasText("proposal-rows", "Existing rows to classify as Automatic: 29 · New active rules to save: 2");
   await activate(browser, "#approve-proposal");
-  await hasText("proposal-status", "Proposal approved");
+  await hasText("proposal-status", "Rule batch approved");
+  await hasText("label-item", "Fixture Payroll");
+  await hasText("label-counts", "1 pending · 1 approved · 1 rejected");
+  assert.equal(await evaluate("document.querySelector('#approve-proposal').textContent"), "Approve entire rule batch");
   const actual = (await request("ledger")).rows;
   assert.equal(actual.filter((row: { provenance: string }) => row.provenance === "automatic").length, 29);
   assert.equal(actual.find((row: { sourceId: string }) => row.sourceId === "payroll-anchor").kind, "unassigned");
   assert.equal((await request("rules?matchModes=all")).rows.length, 2);
+
+  // A manual save in another client after the tab rendered the item invalidates even a Reject.
+  const changed = await request("transactions/5");
+  await request("transactions/5", "PUT", { token: changed.token, kind: "unassigned" });
+  await activate(browser, "#reject-label");
+  await hasText("label-status", "This label suggestion is outdated. No changes were made.");
+  assert.equal(await evaluate("document.querySelector('#label-item button') === null"), true);
+  await activate(browser, "#refresh-labels");
+  await hasText("label-counts", "0 pending · 1 approved · 1 rejected · 1 outdated");
+  await hasText("label-status", "Outdated suggestions are skipped");
   assert.ok(requests.filter(url => url.includes("/api/proposals")).every(url => url === `${accounts}api/proposals`));
+  assert.ok(requests.filter(url => url.includes("/api/classification-proposals")).every(url => url === `${accounts}api/classification-proposals`));
   assert.deepEqual(browser.errors, []);
 });
 
