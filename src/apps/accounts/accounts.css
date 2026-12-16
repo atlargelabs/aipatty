@@ -10,10 +10,10 @@ body { font: 400 1rem/1.5 system-ui, -apple-system, sans-serif; }
 .accounts-header a[aria-current] { color: var(--chalk); text-decoration-thickness: 3px; }
 #chat-link { margin-inline-start: auto; }
 main { width: min(100%, var(--content-width)); margin-inline: auto; padding: 1rem var(--gutter) 2rem; }
-h2, h3, h4, p { margin: 0; }
+h2, h3, h4, h5, p { margin: 0; }
 h2 { font-size: clamp(1.7rem, 4vw, 2.2rem); line-height: 1.15; letter-spacing: -.025em; }
 h3 { font-size: 1.13rem; }
-h4 { font-size: 1rem; }
+h4, h5 { font-size: 1rem; }
 .intro { margin: .55rem 0 1.2rem; }
 .intro p, .chart-panel > p { margin-top: .35rem; color: var(--muted); }
 footer { border-block-start: 1px solid var(--line); margin-top: 1.5rem; padding-top: .85rem; color: var(--muted); font-size: .875rem; }
@@ -65,7 +65,10 @@ fieldset { padding: 0; margin: 0; border: 0; min-inline-size: 0; }
 .period-detail ul { margin: .5rem 0; padding: 0 0 .6rem 1.3rem; overflow-wrap: anywhere; }
 summary { cursor: pointer; font-weight: 600; padding: .65rem 0; min-height: 44px; }
 .ledger-rows { display: grid; gap: .55rem; }
+.proposal-lane + .proposal-lane { margin-block-start: 1.5rem; padding-block-start: 1rem; border-block-start: 1px solid var(--line); }
+.proposal-lane > button { margin-block-start: .65rem; }
 .proposal-card { overflow-wrap: anywhere; }
+.proposal-card h5 { margin-block-start: .4rem; }
 .proposal-comparison { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: .65rem 1.25rem; margin-block-start: .65rem; }
 .ledger-card { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) auto; gap: .65rem 1.25rem; align-items: start; }
 .ledger-card h3, .ledger-card p, .rule-card h3, .rule-card p { overflow-wrap: anywhere; }

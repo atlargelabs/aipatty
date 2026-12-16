@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { arr, bool, compile, nullable, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, compile, int, nullable, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { AccountsError, classification, kinds, maxName, taxonomy, type Fields } from "./model.ts";
 import { maxRulePattern } from "./rule-pattern.ts";
 import type { AccountsStore } from "./store.ts";
 
 const transactionRef = /^tx_([a-f0-9]{32})_([1-9][0-9]{0,4})$/u;
-export const maxProposalRows = 10;
+export const maxProposalRows = 250;
 export const maxProposalRules = 10;
 export const ruleProposalSampleSize = 5;
 export const proposalLifetimeSeconds = 10 * 60;
@@ -14,13 +14,18 @@ export const proposalIdSelect = "SELECT 'tx_' || i.generation || '_' || t.id AS 
 const kindKeys = Object.keys(kinds) as (keyof typeof kinds)[];
 const category = nullable(oneOf(Object.keys(taxonomy) as (keyof typeof taxonomy)[]));
 const label = nullable(str({ minLength: 1, maxLength: maxName }));
-export const proposalInput = obj({ changes: arr(obj({
-  id: str({ pattern: transactionRef.source, description: "Copy the exact generation-bound id from the Accounts proposal ID SELECT, not transactions.id or source_id." }),
-  kind: opt(oneOf(kindKeys)),
-  category: opt(category),
-  subcategory: opt(label),
-  merchant: opt(label),
-}), { minItems: 1, maxItems: maxProposalRows }) });
+export const proposalInput = obj({
+  includeClassified: opt(bool({ description: "Set true only if Steve explicitly asked for corrections to already classified or Operator-approved rows." })),
+  refreshStale: opt(bool({ description: "Set true only if Steve explicitly asked for fresh proposals for rows that changed since they were queued. Never reopens a decision." })),
+  changes: arr(obj({
+    id: str({ pattern: transactionRef.source, description: "Copy the exact generation-bound id from the Accounts proposal ID SELECT, not transactions.id or source_id." }),
+    revision: opt(int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Copy t.revision from the same SQL result as id. Required with refreshStale." })),
+    kind: opt(oneOf(kindKeys)),
+    category: opt(category),
+    subcategory: opt(label),
+    merchant: opt(label),
+  }), { minItems: 1, maxItems: maxProposalRows }),
+});
 const validProposal = compile(proposalInput);
 
 export const ruleProposalInput = obj({ rules: arr(obj({
@@ -61,12 +66,15 @@ export function transactionTarget(id: string) {
 export function prepareProposal(input: unknown) {
   // Strict validation before the chat harness can coerce an optional null (or echo invalid input).
   if (!validProposal.check(input)) {
-    throw new AccountsError(`Supply 1–${maxProposalRows} distinct transaction IDs from accounts_query_sql with typed classification fields only. Only category, subcategory and merchant can be null.`);
+    throw new AccountsError(`Supply 1–${maxProposalRows} distinct transaction IDs from accounts_query_sql with typed classification fields. Only category, subcategory and merchant can be null.`);
+  }
+  if (input.refreshStale && input.changes.some(change => change.revision === undefined)) {
+    throw new AccountsError("Include the current SQL revision for each transaction when requesting fresh suggestions for outdated rows.");
   }
   return input;
 }
 
-export function proposedFields(before: Fields, patch: Omit<ReturnType<typeof prepareProposal>["changes"][number], "id">, amountIn: number) {
+export function proposedFields(before: Fields, patch: Partial<Fields>, amountIn: number) {
   if (!Object.keys(patch).length) throw new AccountsError("Supply at least one classification field for every transaction.");
   if (typeof patch.merchant === "string" && !patch.merchant.trim()) {
     throw new AccountsError("Use null to clear Merchant, not blank text.");
@@ -86,33 +94,47 @@ export function proposedFields(before: Fields, patch: Omit<ReturnType<typeof pre
 }
 
 export function proposalTargets(input: unknown) {
+  const { changes, includeClassified, refreshStale } = prepareProposal(input);
   const seen = new Set<string>();
-  return prepareProposal(input).changes.map(({ id, ...patch }) => {
-    if (seen.has(id)) throw new AccountsError("Use each transaction ID at most once in a proposal.");
+  const targets = changes.map(({ id, revision, ...patch }) => {
+    if (seen.has(id)) throw new AccountsError("Use each transaction ID at most once in a call.");
     seen.add(id);
-    return { ...transactionTarget(id), patch };
+    return { ...transactionTarget(id), revision, patch };
   });
+  return { targets, includeClassified, refreshStale };
+}
+
+export function proposalDecision(input: Record<string, unknown>) {
+  const { token, action } = input;
+  if (Object.keys(input).length !== 2 || typeof token !== "string" || (action !== "approve" && action !== "reject")) {
+    throw new AccountsError("Choose Approve or Reject in the Accounts app.");
+  }
+  return { token, action };
 }
 
 export function accountsProposals(store: AccountsStore, now = () => performance.now()) {
-  type Draft = { type: "classification"; draft: ReturnType<AccountsStore["draftClassification"]> }
-    | { type: "rules"; draft: ReturnType<AccountsStore["draftRules"]> };
-  let pending: (Draft & { token: string; expires: number }) | undefined;
+  let pending: { draft: ReturnType<AccountsStore["draftRules"]>; token: string; expires: number } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const clear = () => { pending = undefined; clearTimeout(timer); timer = undefined; };
   function current() {
     if (pending && now() >= pending.expires) clear();
     return pending;
   }
-  function stageProposal(type: Draft["type"], input: unknown) {
-    if (current()) throw new AccountsError("An Accounts proposal is already pending. Open Accounts → Proposals and approve or reject it first.");
-    let staged: Draft;
+  function stage(input: unknown) {
     try {
-      staged = type === "rules" ? { type, draft: store.draftRules(input) } : { type, draft: store.draftClassification(input) };
+      return { status: "private_label_queue", review: proposalPath, tab: "Proposals", ...store.queueClassification(input) };
     } catch (error) {
+      throw error instanceof AccountsError ? error : new AccountsError("Could not queue Accounts labels. Refresh Proposals before trying again.");
+    }
+  }
+  function stageRules(input: unknown) {
+    if (current()) throw new AccountsError("An Accounts rule proposal is already pending. Open Accounts → Proposals and approve or reject that batch first.");
+    let draft;
+    try { draft = store.draftRules(input); }
+    catch (error) {
       throw error instanceof AccountsError ? error : new AccountsError("Could not stage an Accounts proposal. Try again from current ledger IDs.");
     }
-    pending = { token: randomUUID(), expires: now() + proposalLifetimeSeconds * 1000, ...staged };
+    pending = { token: randomUUID(), expires: now() + proposalLifetimeSeconds * 1000, draft };
     timer = setTimeout(clear, proposalLifetimeSeconds * 1000).unref();
     return { status: "pending_private_approval", review: proposalPath, tab: "Proposals", expiresInSeconds: proposalLifetimeSeconds };
   }
@@ -120,28 +142,22 @@ export function accountsProposals(store: AccountsStore, now = () => performance.
     const proposal = current();
     if (!proposal) return { proposal: null };
     const meta = { token: proposal.token, expiresInSeconds: Math.ceil((proposal.expires - now()) / 1000) };
-    return { proposal: proposal.type === "rules" ? { ...meta, type: "rules" as const, ...proposal.draft.review }
-      : { ...meta, rows: proposal.draft.rows.map(({ revision: _revision, ...row }) => row) } };
+    return { proposal: { ...meta, type: "rules" as const, ...proposal.draft.review } };
   }
   function decide(input: Record<string, unknown>) {
     const proposal = current();
     if (!proposal || input.token !== proposal.token) {
       throw new AccountsError("That proposal is no longer pending. Refresh Proposals before taking any action.");
     }
-    if (Object.keys(input).length !== 2 || (input.action !== "approve" && input.action !== "reject")) {
-      throw new AccountsError("Choose Approve or Reject in the Accounts app.");
-    }
+    const { action } = proposalDecision(input);
     // One shot, including on stale/failed approval; the operator must see a fresh proposal to retry.
     clear();
-    if (input.action === "reject") return { status: "rejected" };
-    try {
-      if (proposal.type === "rules") store.applyRules(proposal.draft);
-      else store.applyClassification(proposal.draft);
-    } catch (error) {
+    if (action === "reject") return { status: "rejected" };
+    try { store.applyRules(proposal.draft); }
+    catch (error) {
       throw error instanceof AccountsError ? error : new AccountsError("Could not save the proposal. Check the ledger before staging again.");
     }
     return { status: "approved" };
   }
-  return { stage: (input: unknown) => stageProposal("classification", input),
-    stageRules: (input: unknown) => stageProposal("rules", input), review, decide, clear };
+  return { stage, stageRules, review, decide, clear };
 }

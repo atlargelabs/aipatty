@@ -52,7 +52,7 @@ function openPanel() {
   if (panel === "dashboard") charts.refresh();
   if (panel === "ledger") void ledger();
   if (panel === "rules") void rules();
-  if (panel === "proposals") void loadProposal();
+  if (panel === "proposals") { void loadLabels(); void loadProposal(); }
 }
 window.addEventListener("hashchange", openPanel);
 for (const link of document.querySelectorAll(".accounts-header nav a")) {
@@ -582,26 +582,102 @@ const approveProposal = $("approve-proposal"), rejectProposal = $("reject-propos
 
 function proposalFields(heading, fields) {
   const column = node("div");
-  column.append(node("h4", heading), node("p", `Kind: ${setup.kinds[fields.kind]}`),
+  column.append(node("h5", heading), node("p", `Kind: ${setup.kinds[fields.kind]}`),
     node("p", `Category: ${fields.category ?? "—"}`), node("p", `Subcategory: ${fields.subcategory ?? "—"}`),
     node("p", `Merchant: ${fields.merchant ?? "—"}`, "bank-details"));
   if (fields.provenance) column.append(node("p", `Provenance: ${provenance[fields.provenance]}`));
   return column;
 }
 
-function proposalCard(row) {
+const labelPath = "classification-proposals";
+const labelItem = $("label-item"), refreshLabels = $("refresh-labels");
+let labelSequence = 0, labelToken, decidingLabel = false;
+
+function labelCard(row, afterDecision) {
   const card = node("article", undefined, "panel proposal-card");
-  card.append(node("h3", `Transaction #${row.id} · ${amount(row)}`), node("p", `${row.account} · ${row.datetime}`, "muted"),
+  const heading = node("h4", `Transaction #${row.id} · ${amount(row)} · ${row.amountIn ? "Money in" : "Money out"}`);
+  heading.tabIndex = -1;
+  card.append(heading, node("p", `${row.account} · ${row.datetime}`, "muted"),
     node("p", "Original details", "muted"), node("p", row.details, "bank-details"));
   const comparison = node("div", undefined, "proposal-comparison");
   comparison.append(proposalFields("Before", row.before), proposalFields("After approval", row.after));
   card.append(comparison);
-  return card;
+  if (row.before.kind !== "unassigned" || row.before.provenance === "approved") {
+    card.append(node("p", "This transaction is already classified or Operator-approved. Approve will change its current labels.", "notice"));
+  }
+  const actions = node("div", undefined, "actions pages");
+  // The browser may count a second tap as a first click on the new button. Give the new card a brief
+  // pointer-only guard; keyboard and assistive technology can still deliberately activate its buttons.
+  const pointerReadyAt = afterDecision ? performance.now() + 500 : 0;
+  const decide = action => event => {
+    if (event.detail > 1 || ((event.pointerType || event.detail > 0) && performance.now() < pointerReadyAt)) return;
+    void decideLabel(row.token, action);
+  };
+  const approve = button("Approve", decide("approve"));
+  const reject = button("Reject", decide("reject"));
+  approve.id = "approve-label";
+  approve.className = "primary";
+  reject.id = "reject-label";
+  actions.append(approve, reject);
+  card.append(actions);
+  return { card, heading };
 }
+
+function focusInLabelLane() {
+  return panel === "proposals" && (document.activeElement === document.body || $("label-lane").contains(document.activeElement));
+}
+
+async function loadLabels(note = "", afterDecision = false) {
+  if (decidingLabel) return;
+  const sequence = ++labelSequence;
+  labelToken = undefined;
+  labelItem.replaceChildren();
+  setStatus("label-counts", "");
+  setStatus("label-status", note || "Loading label queue…");
+  try {
+    const { counts, item } = await api(labelPath);
+    if (sequence !== labelSequence) return;
+    setStatus("label-counts", `${counts.pending} pending · ${counts.approved} approved · ${counts.rejected} rejected · ${counts.outdated} outdated`);
+    if (!item) {
+      setStatus("label-status", `${note ? note + " " : ""}No pending label suggestions.${counts.outdated ? " Outdated suggestions are skipped because those transactions changed." : ""}`);
+      if (afterDecision && focusInLabelLane()) refreshLabels.focus();
+      return;
+    }
+    const { card, heading } = labelCard(item, afterDecision);
+    labelToken = item.token;
+    labelItem.replaceChildren(card);
+    setStatus("label-status", note);
+    // A held key cannot repeat the old action on the next card. Start at the new transaction, not its buttons.
+    if (afterDecision && focusInLabelLane()) heading.focus();
+  } catch (error) {
+    if (sequence !== labelSequence) return;
+    setStatus("label-status", `${note ? note + " " : ""}Could not load the label queue. ${error.message}`, true);
+    if (afterDecision && focusInLabelLane()) refreshLabels.focus();
+  }
+}
+
+async function decideLabel(token, action) {
+  if (token !== labelToken || decidingLabel) return;
+  decidingLabel = refreshLabels.disabled = $("approve-label").disabled = $("reject-label").disabled = true;
+  setStatus("label-status", "Saving decision…");
+  let note;
+  try {
+    const { status } = await api(labelPath, null, "POST", { token, action });
+    note = status === "approved" ? "Transaction label approved." : "Suggestion rejected. Transaction unchanged.";
+  } catch (error) {
+    labelToken = undefined;
+    labelItem.replaceChildren();
+    setStatus("label-counts", "");
+    setStatus("label-status", `${error.message} Use Refresh label queue before making another decision.`, true);
+  } finally { decidingLabel = refreshLabels.disabled = false; }
+  if (note) await loadLabels(note, true);
+  else if (focusInLabelLane()) refreshLabels.focus();
+}
+refreshLabels.addEventListener("click", () => void loadLabels());
 
 function ruleProposalCards(proposal) {
   const summary = node("div", undefined, "panel");
-  summary.append(node("h3", "Rule batch: total effect"),
+  summary.append(node("h4", "Rule batch: total effect"),
     node("p", `Existing rows to classify as Automatic: ${proposal.affected} · New active rules to save: ${proposal.futureWrites}`),
     node("p", "Existing rows are matched across all dates. Only the proposed Apply matchers run, not any saved rules.", "muted"));
   if (proposal.rules.some(rule => rule.future !== "none")) {
@@ -612,12 +688,12 @@ function ruleProposalCards(proposal) {
     const rowLabel = row => `Transaction #${row.id} · ${row.datetime} · ${amount({ ...row, currency: rule.currency })}`;
     const exampleEffect = rule.exampleAppliedBy === null ? "This example will not change." : `Rule ${rule.exampleAppliedBy} will classify this example as Automatic, just like any eligible match.`;
     const future = { none: "Do not save a future rule.", create: "Save and enable for future imports.", keep: "Already active with this classification; leave the saved rule unchanged." };
-    card.append(node("h3", `Rule ${rule.number} · ${rule.account} · ${rule.currency} · ${rule.incoming ? "money in" : "money out"}`),
+    card.append(node("h4", `Rule ${rule.number} · ${rule.account} · ${rule.currency} · ${rule.incoming ? "money in" : "money out"}`),
       node("p", rule.matchMode === "exact" ? "Exact match on normalized details" : "Regex on original details", "muted"),
       node("code", rule.matcher, "bank-details"), proposalFields("Classification to apply", rule.fields),
-      node("h4", "Example transaction (anchor only)"), node("p", rowLabel(rule.example)),
+      node("h5", "Example transaction (anchor only)"), node("p", rowLabel(rule.example)),
       node("p", "Original details", "muted"), node("p", rule.example.details, "bank-details"), node("p", exampleEffect, "muted"),
-      node("h4", "Effects"), node("p", rule.applyExisting
+      node("h5", "Effects"), node("p", rule.applyExisting
         ? `Existing rows: ${rule.affected} to classify as Automatic. Skips ${rule.approved} operator-approved and ${rule.classified} other already classified matches.`
         : "Existing rows: not requested; 0 changes from this rule."), node("p", `Future imports: ${future[rule.future]}`));
     if (rule.samples.length) {
@@ -643,18 +719,17 @@ async function loadProposal(note = "", failed = false) {
   proposalToken = undefined;
   proposalActions.hidden = true;
   proposalRows.replaceChildren();
-  setStatus("proposal-status", note || "Checking for a proposal…", failed);
+  setStatus("proposal-status", note || "Checking for a rule proposal…", failed);
   try {
     const { proposal } = await api("proposals");
     if (sequence !== proposalSequence) return;
     if (proposal) {
-      const rules = proposal.type === "rules";
-      proposalRows.replaceChildren(...(rules ? ruleProposalCards(proposal) : proposal.rows.map(proposalCard)));
+      proposalRows.replaceChildren(...ruleProposalCards(proposal));
       proposalToken = proposal.token;
       proposalActions.hidden = false;
       const remaining = Math.max(1, Math.ceil(proposal.expiresInSeconds / 60));
-      setStatus("proposal-status", `${note ? note + " " : ""}Review every ${rules ? "rule" : "row"} before approving. Approximate time left: ${remaining} min.`, failed);
-    } else setStatus("proposal-status", note || "No pending Accounts proposal. Proposals expire and are lost on restart or reset.", failed);
+      setStatus("proposal-status", `${note ? note + " " : ""}Review every rule before approving. Approximate time left: ${remaining} min.`, failed);
+    } else setStatus("proposal-status", note || "No pending rule proposal. Rule proposals expire and are lost on restart or reset.", failed);
   } catch (error) {
     if (sequence === proposalSequence) setStatus("proposal-status", error.message, true);
   }
@@ -663,11 +738,12 @@ async function loadProposal(note = "", failed = false) {
 async function decideProposal(action) {
   if (!proposalToken || decidingProposal) return;
   decidingProposal = approveProposal.disabled = rejectProposal.disabled = refreshProposal.disabled = true;
-  setStatus("proposal-status", action === "approve" ? "Applying approved proposal…" : "Rejecting proposal…");
+  setStatus("proposal-status", action === "approve" ? "Applying approved rule batch…" : "Rejecting rule batch…");
   let note, failed = false;
   try {
     const { status } = await api("proposals", null, "POST", { token: proposalToken, action });
-    note = status === "approved" ? "Proposal approved. Changes applied as reviewed." : "Proposal rejected. Nothing was changed.";
+    note = status === "approved" ? "Rule batch approved. Changes applied as reviewed." : "Rule batch rejected. Nothing was changed.";
+    if (status === "approved" && panel === "proposals") void loadLabels();
   } catch (error) { note = error.message; failed = true; }
   finally { decidingProposal = approveProposal.disabled = rejectProposal.disabled = refreshProposal.disabled = false; }
   await loadProposal(note, failed);
@@ -689,7 +765,7 @@ $("reset-form").addEventListener("submit", async event => {
     resetDialog.close();
     resetImportPreview();
     ledgerOffset = ruleOffset = 0;
-    setStatus("notice", `Deleted ${deleted} transaction${deleted === 1 ? "" : "s"} and all accounts and rules.`);
+    setStatus("notice", `Deleted ${deleted} transaction${deleted === 1 ? "" : "s"} and all accounts and rules. Proposals cleared.`);
     setup = await api("setup");
     accountOptions();
     openPanel();

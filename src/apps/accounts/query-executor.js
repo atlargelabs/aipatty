@@ -49,11 +49,12 @@ function execute({ sql, path }) {
       db.prepare("PRAGMA query_only").get()?.query_only !== 1) throw new QueryError("unavailable");
 
   // The authorizer also reports eponymous virtual tables (including table-valued PRAGMAs) as READ on main.
-  // Use SQLite's catalog to identify *all* ordinary tables, not an Accounts table/column policy. Keep that
-  // catalog and the model's query in one WAL read snapshot. No temp schema or attached databases are allowed.
+  // Use SQLite's catalog to identify ordinary tables. The private review queue is app-only: its contents
+  // (including decision tokens and suggestions) are not ledger query results. Keep this catalog and the
+  // model's query in one WAL read snapshot. No temp schema or attached databases are allowed.
   db.exec("BEGIN");
   const tables = new Set(db.prepare("PRAGMA main.table_list").all()
-    .filter(row => row.schema === "main" && row.type === "table").map(row => row.name));
+    .filter(row => row.schema === "main" && row.type === "table" && row.name !== "classification_proposals").map(row => row.name));
   if (!tables.has("sqlite_schema")) throw new QueryError("unavailable");
   tables.add("sqlite_master"); // SQLite can report this alias in READ actions on sqlite_schema.
   db.setAuthorizer((action, table, column, database) => {

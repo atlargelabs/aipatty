@@ -197,14 +197,18 @@ match the example shown in the editor.
 
 ## Storage, privacy and limits
 
-`$ROOT/data/apps/accounts/accounts.sqlite` is the ledger, classifications and rules (`$ROOT/faux/apps/accounts/`
+`$ROOT/data/apps/accounts/accounts.sqlite` holds the ledger, classifications, rules and private label queue (`$ROOT/faux/apps/accounts/`
 for Faux, or `apps/accounts/` under the configured data directory). It is not part of `/upgrade`'s conversation backup.
 For a private backup, stop the aipatty server cleanly, wait for it to exit, then copy `accounts.sqlite` to a securely
 stored location. Don't copy just the main SQLite file while the server is running (recent writes can be in its WAL).
-The data lives outside a release and survives restarts and release switches. The regex-rule migration adds new storage,
-leaves ledger rows untouched, and keeps existing exact rules and their IDs. IDs are not reused after conversion or reset.
-An older release with Accounts still uses exact rules only; it does not apply regex rules. Before a manual downgrade that keeps the conversation database but removes Accounts support,
-`/disconnect accounts` on connected branches first.
+The data lives outside a release and survives restarts and release switches. The label-queue migration adds a table and
+index without changing existing ledger rows or rules. Any old in-memory proposal is lost on upgrade. The regex-rule
+migration also leaves ledger rows untouched and keeps existing exact rules and their IDs. Exact rule IDs are not reused
+after conversion or reset.
+Releases before regex support use only exact rules. Releases before label-queue support cannot review the new queue
+and lack the chat SQL exclusion for its table. Before rolling back, [disconnect Accounts in the conversation database
+that the older release will use](INSTALL.md#accounts), including if restoring a backup. A ledger reset also removes
+queue records on older releases with Accounts.
 
 Use only the existing private SSH forward or tailnet access. Accounts uses aipatty's same Host, Origin and content
 security policy; there is no extra login, port, external analytics or public link. In the Accounts page, CSV,
@@ -237,7 +241,8 @@ and instructions; it is not an access-control boundary and does not change instr
 ### Query with SQL
 
 `accounts_query_sql` takes only `sql`. It reads ordinary tables and their columns in the configured Accounts database,
-including `transactions`, `accounts`, `rules`, `regex_rules`, `batches` and `ledger_identity`. Discover table and column
+including `transactions`, `accounts`, `rules`, `regex_rules`, `batches` and `ledger_identity`. The `classification_proposals`
+table can appear in schema discovery, but only the private app can read its records. Discover table and column
 definitions with `SELECT name, sql FROM sqlite_schema WHERE type = 'table' ORDER BY name`, or use e.g.
 `SELECT * FROM transactions LIMIT 0` to get just the column names. There is no required currency, date or account filter.
 Join `transactions.account_id` to `accounts.id` for currency. Amounts are integer **minor units**: JPY and KRW have
@@ -278,42 +283,67 @@ GROUP BY t.category ORDER BY spent_minor DESC, t.category;
 Use this SQL to get generation-bound IDs for proposals. Append filters for the requested rows and an explicit limit:
 
 ```sql
-SELECT 'tx_' || i.generation || '_' || t.id AS id
+SELECT 'tx_' || i.generation || '_' || t.id AS id, t.id AS row_cursor
 FROM transactions AS t CROSS JOIN ledger_identity AS i
 WHERE i.singleton = 1
-  AND t.day BETWEEN '2026-02-01' AND '2026-02-28' AND t.kind = 'unassigned'
-ORDER BY t.day DESC, t.id DESC LIMIT 10;
+  AND t.day BETWEEN '2026-02-01' AND '2026-02-28'
+  AND t.kind = 'unassigned' AND t.provenance <> 'approved'
+ORDER BY t.id LIMIT 100;
 ```
 
-Copy the full `id` exactly, not the integer `transactions.id` or the bank's `source_id`. Query fresh IDs after a reset,
-backup restore or downgrade.
+To get the next slice, add `AND t.id > …` using the last `row_cursor` from the previous slice. Copy the full `id`
+exactly into proposals, not the integer cursor or the bank's `source_id`. Query fresh IDs after a reset, backup restore
+or downgrade.
 
-### Propose edits and approve privately
+### Propose individual transaction labels
 
-1. Ask to stage specific edits by ID with `accounts_propose_classification`. For example, with a fictional ID:
+1. Ask directly for label suggestions in Accounts-connected chat. For **remaining Unassigned transactions**, select
+   only `t.kind = 'unassigned' AND t.provenance <> 'approved'`, as above. Read only the context required by the request.
+   Skip ambiguous transactions or labels; don't guess. Nothing runs automatically on import or in the background.
+   For example, with fictional IDs:
 
    ```json
-   {"changes":[{"id":"tx_0123456789abcdef0123456789abcdef_3","kind":"expense","category":"Household","subcategory":"Groceries","merchant":null}]}
+   {"changes":[
+     {"id":"tx_0123456789abcdef0123456789abcdef_3","kind":"expense","category":"Household","subcategory":"Groceries"},
+     {"id":"tx_0123456789abcdef0123456789abcdef_5","kind":"transfer"}
+   ]}
    ```
 
-   Use 1–10 distinct current IDs and at least one assignment per ID: `kind`, `category`, `subcategory`, `merchant`.
-   Omitted fields stay exactly the same; explicit `null` clears category, subcategory or merchant. Kind cannot be null.
-   The ledger's usual direction and taxonomy checks apply. If a new kind or category makes an existing value incompatible,
-   include an explicit compatible replacement or clear it with `null`. A proposal never clears other fields for you.
-2. Follow the **Accounts** link above that branch's chat and select **Proposals**. This keeps **Back to chat** pointed
-   at the same branch. You can also open [Accounts directly](/apps/accounts/). Refresh Proposals if needed. Check the row
-   identities and original descriptions, and compare kind, category, subcategory, merchant and provenance. Reject or
-   leave the proposal alone if you're unsure. Choose **Approve entire proposal** to apply every row, or **Reject proposal**
-   to discard it. No Accounts chat tool reads this private review or approves it, even if you tell it to confirm. The agent
-   must not open the review or submit a decision with generic tools. The app relies on the existing private host access
-   and same-origin protections; it does not distinguish the operator from other local clients with that access.
+   `accounts_propose_classification` accepts **1–250** distinct current IDs per call. This is not a SQL page size:
+   gathering 250 IDs takes at least three SQL reads (e.g. 100 + 100 + 50 for a narrow result). Use smaller pages if the
+   SQL result would exceed the [result limits](#query-with-sql), and smaller staging calls if long labels or many fields
+   per row would strain the model's output budget. Multiple staging calls add to the same queue. Supply at least one of
+   `kind`, `category`, `subcategory`, `merchant` per row. Omit a field to keep it unchanged; explicit `null` clears
+   category, subcategory or merchant (not kind). The usual direction and taxonomy checks apply.
+   If a new kind or category makes another field incompatible, explicitly replace or clear that field. Invalid input
+   leaves the queue unchanged. Set `includeClassified: true` only on explicit request to propose corrections to
+   classified or Operator-approved rows. Chat gets only counts of added and skipped suggestions and a generic review link.
+2. Follow the **Accounts** link above that branch's chat and select **Proposals → Transaction labels**. This keeps
+   **Back to chat** pointed at the same branch. You can also open [Accounts directly](/apps/accounts/). Refresh the label
+   queue if needed. The page shows the next suggestion, original description, date, account and amount/direction, plus
+   kind, category, subcategory, merchant and provenance before and after. Choose **Approve** to update only that row and
+   mark it **Operator-approved**, or **Reject** to leave the ledger unchanged. The next pending suggestion loads
+   automatically; there is no bulk decision. Original statement data, import history and rules are not changed.
+   The queue and counts survive reloads and restarts and don't expire. No chat tool can read or approve the private
+   queue. Generic tools must not open the review or act on your behalf. Decisions require the existing private host
+   access and a same-origin POST; the service does not distinguish between local clients with that access.
 
-Only one proposal (individual edits **or** rules) can be pending on the host at a time, for ten minutes. Proposals are
-kept only in memory; a restart or reset clears them. An expired, stale, rejected or already approved proposal cannot
-be reused. If a proposal is no longer current, query again and stage a fresh one. For individual edits, a change to
-any target's revision makes the whole batch stale, even if the row was changed back to its prior classification.
-Approval of individual edits sets only the target classifications and marks them **Operator-approved**. It keeps
-original transaction data and import history unchanged and never teaches a rule or applies one to other rows.
+The queue is shared across Accounts-connected branches and bounded to one record per transaction (at most 50,000).
+Only an opaque token, target ID/generation/revision, status and changed label fields are stored; the app loads one
+pending transaction's context at a time from the ledger. No-op suggestions and repeat requests for a row already
+pending at the same revision are skipped; a differing suggestion never replaces the one Steve is reviewing. Decisions
+are retained (without the suggested patch); a decided row cannot be queued again this ledger generation, even with
+another suggested label. Use the ledger editor for later changes. A retry of the same private decision is harmless;
+using its token for the opposite action does not change anything.
+
+An edit to a transaction (including application of a rule) advances that row's revision: a pending suggestion for it
+becomes **outdated** and can no longer be approved or rejected. It is skipped in review, not moved to another row. Only
+on explicit request, `refreshStale: true` lets a new call with current IDs, revisions and valid, changed fields
+replace an outdated, undecided suggestion. Select `t.revision` alongside `id` and pass it as `revision` for each row.
+A supplied revision must still match at staging, so a retry cannot target another edit. A replacement goes to the
+end of the queue with a new token. It still requires `includeClassified: true` if the current row is classified or
+Operator-approved. If a decision response is lost or a tab goes stale, refresh to check what is still pending. Reset
+clears the queue and invalidates old IDs and tokens.
 
 ### Propose a batch of rules
 
@@ -366,7 +396,9 @@ the second is Apply + Save. Use `applyExisting: false, saveForFuture: true` for 
   five recent examples of affected rows per rule. Save-only rules do not scan past matches. Chat receives only a
   pending status and generic review navigation; the arguments themselves can still be retained in chat or sent to
   the model provider. Keep details you do not want in chat in the private app.
-- **Approve entire proposal** atomically applies the plan or changes nothing. It rechecks the example, matches and
+- **Approve entire rule batch** atomically applies the plan or changes nothing; **Reject rule batch** discards it.
+  There is only one pending rule batch at a time, in memory for up to ten minutes or until restart/reset. It does
+  not block staging or deciding transaction labels. Approval rechecks the example, matches and
   their revisions (including rows outside the sample), same-matcher collisions and future regex capacity. Changes
   to active rules in a saved regex's scope can also stale the plan, because they can affect future priority. Stage
   again and review the new plan after a stale result. There is no background execution or chat approval.

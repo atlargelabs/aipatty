@@ -520,9 +520,11 @@ After upgrading, a single `accounts_query_sql` tool taking only `sql` replaces c
 connected branches require no reconnect or data migration. Rewrite old examples using `ledger` or tool-level filters;
 [see the query guide](ACCOUNTS-APP.md#query-with-sql). Directly requested results can now contain original ledger fields
 and reach the model and chat history. Private browsing, reports, attachment rules and PDF consent are unchanged.
-Review chat-staged classification edits and [rule batches](ACCOUNTS-APP.md#propose-a-batch-of-rules) under
-**Accounts → Proposals**. Reload any Accounts browser tab that was open before the upgrade to load the new rule
-review pane. Neither proposal type can be approved through chat, and pending proposals do not survive a restart.
+In **Accounts → Proposals**, review [suggested labels](ACCOUNTS-APP.md#propose-individual-transaction-labels) one
+transaction at a time, or review a separate [rule batch](ACCOUNTS-APP.md#propose-a-batch-of-rules). Reload any Accounts
+browser tab that was open before the upgrade to load the new review pane. Old in-memory proposals are lost on upgrade.
+New label suggestions and decisions survive restarts; rule batches expire after ten minutes or on restart. Neither
+proposal type can be approved through chat.
 There is no bank login, file watcher or arbitrary server file access.
 
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
@@ -535,12 +537,17 @@ it may not receive the server's stage-specific error; see [PDF limits and troubl
 CSV and host startup do not need Poppler or model access. To run the synthetic PDF integration tests locally, use the same
 Poppler tools on `PATH`; CI installs it explicitly. The tests use faux or intercepted model calls and no live provider credentials.
 
-The ledger and rules live at `$ROOT/data/apps/accounts/accounts.sqlite` (`$ROOT/faux/apps/accounts/` in Faux mode)
-and are **not** included in `/upgrade`'s backup. Stop the server cleanly and wait for it to exit before copying
+The ledger, rules and label queue live at `$ROOT/data/apps/accounts/accounts.sqlite` (`$ROOT/faux/apps/accounts/`
+in Faux mode) and are **not** included in `/upgrade`'s backup. Stop the server cleanly and wait for it to exit before copying
 `accounts.sqlite` to a private backup. Take a backup before a large import; the app doesn't delete or undo imports.
-Check `/connect` or `aipatty health` (`appProblems`) if Accounts is unavailable. Before a manual downgrade that
-keeps the current conversation database, `/disconnect accounts` from each connected branch if the older release
-omits Accounts. This does not delete the ledger.
+Check `/connect` or `aipatty health` (`appProblems`) if Accounts is unavailable. Older Accounts SQL tools lack the
+label queue's privacy restriction. Before running a release without queue support against an upgraded Accounts
+file, ensure Accounts is disconnected on every branch in the conversation database that release will actually use.
+This applies to both a retained database and a restored backup: a backup can bring back Accounts connections, while
+`accounts.sqlite` is separate and retains its queue. Use `/disconnect accounts` on those branches while still on a
+queue-capable release. If you can't ensure the restored connections are disconnected, keep a queue-capable release
+with the upgraded Accounts file. Don't reconnect Accounts chat on a pre-queue release with that file.
+Disconnecting does not delete the ledger or queue.
 
 Keep aipatty behind its existing private access. On the Accounts page, only the optional PDF extraction step needs a model.
 See [Accounts-connected chat privacy](ACCOUNTS-APP.md#in-accounts-connected-chat) for scoped ledger queries, classification

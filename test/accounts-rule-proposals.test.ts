@@ -218,26 +218,32 @@ test("Rule approval rejects new and lost matches, off-sample revisions, changed 
   stale(() => edit("anchor", { ...expense("New same matcher"), saveRule: true, matchMode: "regex", pattern: shopPattern }));
 });
 
-test("Rule proposals share the pending slot, expire, cannot replay and roll back all writes", async t => {
+test("Rule proposals have a separate slot, expire, cannot replay and roll back all writes", async t => {
   let now = 0;
-  const { dir, store, db, proposals, add, id, exact, regex, stage, ledger, saved, approve } = await setup(t, () => now);
+  const { dir, store, db, proposals, add, id, rowId, exact, regex, stage, ledger, saved, approve } = await setup(t, () => now);
   const rows = [tx("Fixture Market", "market"), tx("Fixture Shop 2", "shop")];
   add(rows);
   const first = exact("market", true, true), second = regex("shop", shopPattern, true, true);
-  const classification = { changes: [{ id: id("market"), merchant: "Synthetic individual" }] };
-  proposals.stage(classification);
-  assert.throws(() => stage(first), /already pending/);
-  proposals.clear();
+  const label = (source: string) => ({ changes: [{ id: id(source), merchant: "Synthetic individual" }] });
+  assert.equal(proposals.stage(label("market")).queued, 1);
   const { token } = stage(first, second);
-  assert.throws(() => proposals.stage(classification), /already pending/);
+  assert.throws(() => stage(first), /already pending/);
+  assert.equal(proposals.stage(label("shop")).queued, 1, "a pending rule does not block new labels");
+  const labelToken = store.reviewClassification().item!.token;
+  assert.throws(() => store.decideClassification({ token, action: "approve" }), /no longer available/);
+  assert.throws(() => approve(labelToken), /no longer pending/);
+  assert.deepEqual(store.decideClassification({ token: labelToken, action: "reject" }), { status: "rejected" });
   assert.deepEqual(proposals.decide({ token, action: "reject" }), { status: "rejected" });
   assert.throws(() => approve(token), /no longer pending/);
   const expiring = stage(first);
   const reopened = openAccountsStore(dir);
-  try { assert.deepEqual(accountsProposals(reopened).review(), { proposal: null }, "new app session has no staged proposal"); }
-  finally { reopened.close(); }
+  try {
+    assert.deepEqual(accountsProposals(reopened).review(), { proposal: null }, "new app session has no staged rule batch");
+    assert.deepEqual(reopened.reviewClassification(), store.reviewClassification());
+  } finally { reopened.close(); }
   now += proposalLifetimeSeconds * 1000;
   assert.throws(() => approve(expiring.token), /no longer pending/);
+  assert.equal(store.reviewClassification().item!.id, rowId("shop"), "rule expiry does not expire labels");
   const beforeReset = stage(first);
   store.reset();
   add(rows);

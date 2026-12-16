@@ -134,19 +134,31 @@ export const page = `<!doctype html>
       <div id="rules-pages" class="actions pages"></div>
     </section>
     <section id="proposals" aria-labelledby="proposals-heading" hidden>
-      <div class="intro"><h2 id="proposals-heading">Accounts proposals</h2><p>Review classification edits or rule batches requested in Accounts chat. Nothing is saved unless you approve the whole proposal here.</p></div>
-      <button id="refresh-proposal" type="button">Refresh proposals</button>
-      <p id="proposal-status" class="notice" role="status"></p>
-      <div id="proposal-rows" class="ledger-rows"></div>
-      <div id="proposal-actions" class="actions pages" hidden>
-        <button id="reject-proposal" type="button">Reject proposal</button>
-        <button id="approve-proposal" type="button" class="primary">Approve entire proposal</button>
-      </div>
+      <div class="intro"><h2 id="proposals-heading">Accounts proposals</h2></div>
+      <section id="label-lane" class="proposal-lane" aria-labelledby="labels-heading">
+        <h3 id="labels-heading">Transaction labels</h3>
+        <p>Review one transaction at a time, at your own pace. Approve updates just that transaction; Reject leaves it unchanged. Neither action saves a rule.</p>
+        <button id="refresh-labels" type="button">Refresh label queue</button>
+        <p id="label-counts" class="notice" aria-live="polite"></p>
+        <p id="label-status" class="notice" role="status"></p>
+        <div id="label-item"></div>
+      </section>
+      <section class="proposal-lane" aria-labelledby="rule-proposal-heading">
+        <h3 id="rule-proposal-heading">Rule proposals</h3>
+        <p>Rule batches are separate from transaction labels. Review the whole batch before acting. Rule proposals expire after ten minutes.</p>
+        <button id="refresh-proposal" type="button">Refresh rule proposal</button>
+        <p id="proposal-status" class="notice" role="status"></p>
+        <div id="proposal-rows" class="ledger-rows"></div>
+        <div id="proposal-actions" class="actions pages" hidden>
+          <button id="reject-proposal" type="button">Reject rule batch</button>
+          <button id="approve-proposal" type="button" class="primary">Approve entire rule batch</button>
+        </div>
+      </section>
     </section>
     <dialog id="reset-dialog" aria-labelledby="reset-dialog-heading">
       <form id="reset-form" method="dialog">
         <div class="dialog-heading"><h2 id="reset-dialog-heading">Delete all Accounts data?</h2></div>
-        <p>This deletes every transaction in every account, along with the accounts and rules. It cannot be undone.</p>
+        <p>This deletes every transaction in every account, along with the accounts, rules and proposals. It cannot be undone.</p>
         <p id="reset-status" class="notice" role="status"></p>
         <div class="actions">
           <button id="cancel-reset" type="button">Cancel</button>

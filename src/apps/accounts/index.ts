@@ -83,14 +83,16 @@ export const accountsApp: ConnectedApp = {
               }
               return;
             }
-            if (path === "/api/proposals") {
+            if (path === "/api/classification-proposals" || path === "/api/proposals") {
               requireMethod(req, res, "GET", "POST");
-              if (req.method === "GET") sendJson(res, 200, proposals.review());
+              const labels = path === "/api/classification-proposals";
+              if (req.method === "GET") sendJson(res, 200, labels ? store.reviewClassification() : proposals.review());
               else {
-                // The host has checked Host and any Origin. Approval also requires an explicit same-origin request
-                // and a one-use token from the private review response, never from the chat tool.
+                // The host checks Host and any Origin. Decisions also require an explicit same-origin request
+                // and a token from the corresponding private review lane, never from the chat tool.
                 if (!req.headers.origin) throw new HttpError(403, "Review and act on the proposal in the Accounts app.");
-                sendJson(res, 200, proposals.decide(await jsonBody(req, 1024)));
+                const body = await jsonBody(req, 1024);
+                sendJson(res, 200, labels ? store.decideClassification(body) : proposals.decide(body));
               }
               return;
             }
