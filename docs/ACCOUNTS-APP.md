@@ -283,31 +283,38 @@ GROUP BY t.category ORDER BY spent_minor DESC, t.category;
 Use this SQL to get generation-bound IDs for proposals. Append filters for the requested rows and an explicit limit:
 
 ```sql
-SELECT 'tx_' || i.generation || '_' || t.id AS id
+SELECT 'tx_' || i.generation || '_' || t.id AS id, t.id AS row_cursor
 FROM transactions AS t CROSS JOIN ledger_identity AS i
 WHERE i.singleton = 1
   AND t.day BETWEEN '2026-02-01' AND '2026-02-28'
   AND t.kind = 'unassigned' AND t.provenance <> 'approved'
-ORDER BY t.id LIMIT 40;
+ORDER BY t.id LIMIT 100;
 ```
 
-Copy the full `id` exactly, not the integer `transactions.id` or the bank's `source_id`. Query fresh IDs after a reset,
-backup restore or downgrade.
+To get the next slice, add `AND t.id > …` using the last `row_cursor` from the previous slice. Copy the full `id`
+exactly into proposals, not the integer cursor or the bank's `source_id`. Query fresh IDs after a reset, backup restore
+or downgrade.
 
 ### Propose individual transaction labels
 
 1. Ask directly for label suggestions in Accounts-connected chat. For **remaining Unassigned transactions**, select
-   only `t.kind = 'unassigned' AND t.provenance <> 'approved'`, as above. Read only the context required by the request
-   and page with a stable order (e.g. continue with `AND t.id > …` after each slice). Skip ambiguous transactions or
-   labels; don't guess. Nothing runs automatically on import or in the background. For example, with a fictional ID:
+   only `t.kind = 'unassigned' AND t.provenance <> 'approved'`, as above. Read only the context required by the request.
+   Skip ambiguous transactions or labels; don't guess. Nothing runs automatically on import or in the background.
+   For example, with fictional IDs:
 
    ```json
-   {"changes":[{"id":"tx_0123456789abcdef0123456789abcdef_3","kind":"expense","category":"Household","subcategory":"Groceries","merchant":null}]}
+   {"changes":[
+     {"id":"tx_0123456789abcdef0123456789abcdef_3","kind":"expense","category":"Household","subcategory":"Groceries"},
+     {"id":"tx_0123456789abcdef0123456789abcdef_5","kind":"transfer"}
+   ]}
    ```
 
-   `accounts_propose_classification` adds **1–40** distinct current IDs per call. Use multiple calls to build the same
-   queue. Supply at least one of `kind`, `category`, `subcategory`, `merchant` per row. Omit a field to keep it unchanged;
-   explicit `null` clears category, subcategory or merchant (not kind). The usual direction and taxonomy checks apply.
+   `accounts_propose_classification` accepts **1–250** distinct current IDs per call. This is not a SQL page size:
+   gathering 250 IDs takes at least three SQL reads (e.g. 100 + 100 + 50 for a narrow result). Use smaller pages if the
+   SQL result would exceed the [result limits](#query-with-sql), and smaller staging calls if long labels or many fields
+   per row would strain the model's output budget. Multiple staging calls add to the same queue. Supply at least one of
+   `kind`, `category`, `subcategory`, `merchant` per row. Omit a field to keep it unchanged; explicit `null` clears
+   category, subcategory or merchant (not kind). The usual direction and taxonomy checks apply.
    If a new kind or category makes another field incompatible, explicitly replace or clear that field. Invalid input
    leaves the queue unchanged. Set `includeClassified: true` only on explicit request to propose corrections to
    classified or Operator-approved rows. Chat gets only counts of added and skipped suggestions and a generic review link.

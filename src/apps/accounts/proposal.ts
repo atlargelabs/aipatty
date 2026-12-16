@@ -5,7 +5,7 @@ import { maxRulePattern } from "./rule-pattern.ts";
 import type { AccountsStore } from "./store.ts";
 
 const transactionRef = /^tx_([a-f0-9]{32})_([1-9][0-9]{0,4})$/u;
-export const maxProposalRows = 40;
+export const maxProposalRows = 250;
 export const maxProposalRules = 10;
 export const ruleProposalSampleSize = 5;
 export const proposalLifetimeSeconds = 10 * 60;

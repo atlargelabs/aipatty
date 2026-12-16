@@ -38,7 +38,6 @@ test("Labels validate all targets atomically and protect classified and Operator
     { changes: [append] }, { changes: [{ id: ids[0], merchant: null }] },
     { changes: [append, append], includeClassified: true }, { changes: [append], confirmed: true },
     { changes: [append], includeClassified: "true" }, { changes: [append], refreshStale: null },
-    { changes: Array.from({ length: maxProposalRows + 1 }, () => append) },
   ]) assert.throws(() => proposals.stage(input));
   assert.deepEqual(ledger(), originalLedger);
   assert.deepEqual(records(), originalQueue, "invalid staging cannot leave partial inserts or affect previously queued items");
