@@ -1,45 +1,26 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { accountsProposals, maxProposalRows } from "../src/apps/accounts/proposal.ts";
+import { maxProposalRows } from "../src/apps/accounts/proposal.ts";
 import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
-import { fixtureProposalId } from "./fixtures/accounts-sql.ts";
+import { editLedgerRow, fixtureProposalId, importLedgerRows, setupExampleLedger } from "./fixtures/accounts-sql.ts";
 import { fixture } from "./helpers.ts";
 
-const exampleRows = [
-  "2026-01-01T10:00:00+00:00,Original first fixture,Card fixture,-2.10,Bank fixture one",
-  "2026-01-02,Original second fixture,Credit fixture,7.25,Bank fixture two",
-  "2026-01-03,Original third fixture,Card fixture,-1.09,",
-];
 const expense = { kind: "expense", category: "Household", subcategory: "Groceries", merchant: "Example merchant" } as const;
 const empty = { pending: 0, approved: 0, rejected: 0, outdated: 0 };
 
-function importRows(store: AccountsStore, rows: string[]) {
-  const input = { account: "Example account", currency: "GBP", csv: "date,details,payment_type,amount,transaction_id\n" + rows.join("\n") };
-  const preview = store.previewImport(input);
-  assert.deepEqual(preview.errors, []);
-  assert.equal(store.commitImport({ ...input, token: preview.token }).added, rows.length);
-}
-function edit(store: AccountsStore, id: number, input: Record<string, unknown>) {
-  store.edit(id, { ...input, token: store.editPreview(id, input).token });
-}
-async function setup(t: TestContext, rows = exampleRows) {
-  const dir = await fixture(t);
-  const store = openAccountsStore(dir);
-  const proposals = accountsProposals(store);
-  const db = new DatabaseSync(store.path);
-  t.after(() => { proposals.clear(); db.close(); store.close(); });
-  if (rows.length) importRows(store, rows);
-  const ids = [1, 2, 3].map(id => fixtureProposalId(store.path, id));
-  const ledger = () => store.ledger({}).rows.sort((a, b) => a.id - b.id).map(row => ({ ...row }));
+async function setup(t: TestContext) {
+  const example = await setupExampleLedger(t);
+  const db = new DatabaseSync(example.store.path);
+  t.after(() => db.close());
   const records = () => db.prepare("SELECT * FROM classification_proposals ORDER BY position").all();
-  return { dir, store, proposals, db, ids, ledger, records };
+  return { ...example, db, records };
 }
 
 test("Labels validate all targets atomically and protect classified and Operator-approved rows by default", async t => {
   const { store, proposals, ids, ledger, records } = await setup(t);
-  edit(store, 1, { ...expense, saveRule: true });
-  edit(store, 3, { kind: "unassigned" });
+  editLedgerRow(store, 1, { ...expense, saveRule: true });
+  editLedgerRow(store, 3, { kind: "unassigned" });
   proposals.stage({ changes: [{ id: ids[1], kind: "income" }] });
   const originalQueue = records(), originalLedger = ledger();
   const badChanges = [
@@ -65,7 +46,7 @@ test("Labels validate all targets atomically and protect classified and Operator
 
 test("Approve A and Reject B are isolated, preserve originals and rules, and retain decisions across retries", async t => {
   const { ids, store, proposals, db, ledger, records } = await setup(t);
-  edit(store, 1, { ...expense, saveRule: true });
+  editLedgerRow(store, 1, { ...expense, saveRule: true });
   const originals = () => db.prepare(`SELECT id, account_id, datetime, day, statement_time, details, payment_type, source_id,
     amount_in, amount_out, descriptor_key FROM transactions ORDER BY id`).all();
   const history = () => ["accounts", "batches", "rules", "regex_rules"].map(table => db.prepare(`SELECT * FROM ${table}`).all());
@@ -132,8 +113,8 @@ test("Manual edit and rule application stale only overlapping labels; replacemen
   proposals.stage(suggestions);
   const a = store.reviewClassification().item!;
   // Two revisions, even though this ends with the same fields as the original.
-  edit(store, 1, { kind: "transfer" });
-  edit(store, 1, { kind: "unassigned" });
+  editLedgerRow(store, 1, { kind: "transfer" });
+  editLedgerRow(store, 1, { kind: "unassigned" });
   const b = store.reviewClassification().item!;
   assert.equal(b.id, 2);
   proposals.stageRules({ rules: [{ matchMode: "exact", exampleId: ids[1], applyExisting: true, saveForFuture: false,
@@ -161,7 +142,7 @@ test("Manual edit and rule application stale only overlapping labels; replacemen
   assert.notEqual(fresh.item!.token, a.token);
   for (const action of ["approve", "reject"]) assert.throws(() => store.decideClassification({ token: a.token, action }), /no longer available/);
   assert.deepEqual(store.reviewClassification(), fresh);
-  edit(store, 1, { kind: "unassigned", merchant: "Another manual change" });
+  editLedgerRow(store, 1, { kind: "unassigned", merchant: "Another manual change" });
   assert.throws(() => proposals.stage({ ...refresh, includeClassified: true }), /changed since it was queried/,
     "the same refresh request cannot requeue a suggestion after an intervening edit");
   assert.deepEqual(store.reviewClassification(), { item: null, counts: { ...empty, approved: 1, outdated: 2 } });
@@ -175,8 +156,8 @@ test("Thousands of suggestions accumulate across calls, and a restart resumes qu
   let reviewed: ReturnType<AccountsStore["reviewClassification"]>;
   let rejected: string;
   try {
-    importRows(store, rows.slice(0, 1_500));
-    importRows(store, rows.slice(1_500));
+    importLedgerRows(store, rows.slice(0, 1_500));
+    importLedgerRows(store, rows.slice(1_500));
     const prefix = fixtureProposalId(store.path, 1).slice(0, -1);
     const input = Array.from({ length: count }, (_, i) => ({ id: `${prefix}${i + 1}`, ...expense }));
     for (let i = 0; i < input.length; i += maxProposalRows) {
@@ -204,8 +185,8 @@ test("Thousands of suggestions accumulate across calls, and a restart resumes qu
 test("Migration preserves an existing ledger; current and older resets clear decisions and protect reused IDs", async t => {
   const dir = await fixture(t);
   const prior = openAccountsStore(dir);
-  importRows(prior, exampleRows);
-  edit(prior, 1, { ...expense, saveRule: true });
+  importLedgerRows(prior);
+  editLedgerRow(prior, 1, { ...expense, saveRule: true });
   const oldSnapshot = [prior.ledger({}), prior.rules("0")];
   const oldId = fixtureProposalId(prior.path, 1);
   prior.close();
@@ -230,7 +211,7 @@ test("Migration preserves an existing ledger; current and older resets clear dec
     store.decideClassification({ token: decided, action: "reject" });
     const token = store.reviewClassification().item!.token;
     reset();
-    importRows(store, exampleRows);
+    importLedgerRows(store);
     assert.equal(store.ledger({}).rows.at(-1)!.id, 1);
     assert.deepEqual(store.reviewClassification(), { counts: empty, item: null });
     assert.throws(() => store.queueClassification({ changes: [change] }), /not in the current ledger/);
@@ -243,6 +224,6 @@ test("Migration preserves an existing ledger; current and older resets clear dec
     assert.ok(store.ledger({}).rows.every(row => row.revision === 0));
     // Keep the next reset fixture independent.
     store.reset();
-    importRows(store, exampleRows);
+    importLedgerRows(store);
   }
 });

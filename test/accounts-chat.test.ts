@@ -3,42 +3,20 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { accountsProposals, maxProposalRows, proposalIdSelect } from "../src/apps/accounts/proposal.ts";
+import { proposalIdSelect } from "../src/apps/accounts/proposal.ts";
 import { accountsQuery } from "../src/apps/accounts/query.ts";
 import { maxQueryColumns, maxQueryRows, maxSqlBytes, maxSqliteValueBytes, queryErrors,
   queryLinuxDataKiB, queryMemoryBytes } from "../src/apps/accounts/query-spec.js";
-import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
-import { accountsSqlAvailable, fixtureProposalId, sqliteMemoryAccounting } from "./fixtures/accounts-sql.ts";
-import { fixture } from "./helpers.ts";
+import { accountsSqlAvailable, editLedgerRow, importLedgerRows, setupExampleLedger, sqliteMemoryAccounting } from "./fixtures/accounts-sql.ts";
 
 const sqlTests = { skip: accountsSqlAvailable ? false : "This build has no enforceable chat SQL allocator limit" };
-
-function importRows(store: AccountsStore, rows: string[], account = "Example account", currency = "GBP") {
-  const input = { account, currency, csv: "date,details,payment_type,amount,transaction_id\n" + rows.join("\n") };
-  const preview = store.previewImport(input);
-  assert.deepEqual(preview.errors, []);
-  store.commitImport({ ...input, token: preview.token });
-}
-const exampleRows = [
-  "2026-01-01T10:00:00+00:00,Original first fixture,Card fixture,-2.10,Bank fixture one",
-  "2026-01-02,Original second fixture,Credit fixture,7.25,Bank fixture two",
-  "2026-01-03,Original third fixture,Card fixture,-1.09,",
-];
 const classifications = { kind: "expense", category: "Household", subcategory: "Groceries", merchant: "Original first fixture" } as const;
-function save(store: AccountsStore, id: number, fields: object, extra = {}) {
-  const input = { ...fields, ...extra };
-  store.edit(id, { ...input, token: store.editPreview(id, input).token });
-}
+
 async function setup(t: TestContext) {
-  const dir = await fixture(t);
-  const store = openAccountsStore(dir);
-  importRows(store, exampleRows);
-  const proposals = accountsProposals(store);
-  t.after(() => { proposals.clear(); store.close(); });
-  const query = accountsQuery(store.path);
+  const fixture = await setupExampleLedger(t);
+  const query = accountsQuery(fixture.store.path);
   const run = async (sql: string) => JSON.parse(await query({ sql }));
-  const ids = [1, 2, 3].map(id => fixtureProposalId(store.path, id));
-  return { dir, store, proposals, query, run, ids, ledger: () => store.ledger({}).rows.sort((a, b) => a.id - b.id) };
+  return { ...fixture, query, run };
 }
 
 test("Accounts SQL fails closed when no allocator limit is enforceable", { skip: accountsSqlAvailable }, async t => {
@@ -48,8 +26,8 @@ test("Accounts SQL fails closed when no allocator limit is enforceable", { skip:
 
 test("Accounts SQL reads the private fields, rules and schema from the actual ledger", sqlTests, async t => {
   const { store, run, ids, ledger } = await setup(t);
-  save(store, 1, { ...classifications, merchant: "Example saved merchant" }, { saveRule: true });
-  save(store, 3, classifications, { saveRule: true, matchMode: "regex", pattern: "^Original third fixture$" });
+  editLedgerRow(store, 1, { ...classifications, merchant: "Example saved merchant", saveRule: true });
+  editLedgerRow(store, 3, { ...classifications, saveRule: true, matchMode: "regex", pattern: "^Original third fixture$" });
   const before = ledger();
   assert.deepEqual(await run(`SELECT t.details, t.payment_type, t.merchant, t.source_id, t.descriptor_key, t.revision, a.name, a.currency
     FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = 1`), {
@@ -73,8 +51,8 @@ test("Accounts SQL reads the private fields, rules and schema from the actual le
 
 test("Accounts SQL supports joins, aggregates, CTEs, windows, subqueries, set operations and built-ins", sqlTests, async t => {
   const { store, run } = await setup(t);
-  importRows(store, ["2026-01-01,Euro fixture,Card fixture,-9.00,fixture-eur"], "Example EUR", "EUR");
-  importRows(store, ["2026-01-01,Other account fixture,Card fixture,-0.05,fixture-other"], "Other example");
+  importLedgerRows(store, ["2026-01-01,Euro fixture,Card fixture,-9.00,fixture-eur"], "Example EUR", "EUR");
+  importLedgerRows(store, ["2026-01-01,Other account fixture,Card fixture,-0.05,fixture-other"], "Other example");
   const result = await run(`WITH flows AS (
     SELECT a.currency, t.amount_in - t.amount_out AS net FROM transactions t JOIN accounts a ON a.id = t.account_id
   ) SELECT currency, SUM(net) AS value, COUNT(net) AS value FROM flows GROUP BY currency ORDER BY currency;`);
@@ -138,7 +116,7 @@ test("Accounts SQL rejects writes, external sources and multiple statements with
 test("Accounts SQL has typed, bounded results and no partial replies on output or work limits", { ...sqlTests, timeout: 15_000 }, async t => {
   const { dir, store, query, run } = await setup(t);
   const account = "例".repeat(80);
-  importRows(store, Array.from({ length: maxQueryRows + 1 }, (_, i) => `2026-01-01,Example item,Card fixture,-0.01,bound-${i}`), account);
+  importLedgerRows(store, Array.from({ length: maxQueryRows + 1 }, (_, i) => `2026-01-01,Example item,Card fixture,-0.01,bound-${i}`), account);
   using db = new DatabaseSync(join(dir, "accounts.sqlite"));
   db.exec("CREATE TABLE fixture_blob (value BLOB) STRICT; INSERT INTO fixture_blob VALUES (x'00FF42');");
   await assert.rejects(query({ sql: `SELECT '${"例".repeat(maxSqlBytes / 2)}'` }), /UTF-8 bytes/);
