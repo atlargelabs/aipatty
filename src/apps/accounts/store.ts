@@ -444,7 +444,9 @@ export function openAccountsStore(dir: string) {
         return { status };
       });
     } catch (error) {
-      throw error instanceof AccountsError ? error : new AccountsError("Could not save this decision. Refresh the label queue before trying again.");
+      if (error instanceof AccountsError) throw error;
+      // Let the API log a server error, without passing through SQLite diagnostics or ledger data.
+      throw new Error("Could not save this decision. Refresh the label queue before trying again.");
     }
   }
 

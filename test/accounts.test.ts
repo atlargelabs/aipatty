@@ -542,6 +542,28 @@ test("Accounts connects only SQL reads and proposals, and only accepts decisions
   assert.equal((await post(labelPath, { action: "approve" })).status, 400);
   assert.equal((await post(labelPath, { ...decision, tokens: [proposal.token] })).status, 400);
   assert.equal((await post("proposals", decision)).status, 400, "a label token cannot act on a rule proposal");
+  {
+    using db = new DatabaseSync(join(dir, "apps", "accounts", "accounts.sqlite"));
+    db.exec(`CREATE TRIGGER synthetic_rejection_failure BEFORE UPDATE ON classification_proposals
+      BEGIN SELECT RAISE(ABORT, 'synthetic private diagnostic'); END;`);
+    const logged = t.mock.method(console, "error", () => {});
+    try {
+      const failed = await post(labelPath, { ...decision, action: "reject" });
+      assert.equal(failed.status, 500);
+      assert.deepEqual(await failed.json(), { error: "Internal server error" });
+      assert.equal(logged.mock.callCount(), 1);
+      const [prefix, error] = logged.mock.calls[0].arguments;
+      assert.equal(prefix, "API error:");
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /^Could not save this decision/);
+      assert.doesNotMatch(String(error), /synthetic private diagnostic/);
+      assert.equal(error.cause, undefined);
+    } finally {
+      logged.mock.restore();
+      db.exec("DROP TRIGGER synthetic_rejection_failure");
+    }
+    assert.deepEqual(await pending(), proposal, "storage failure leaves the label pending and retryable");
+  }
   assert.equal((await post(labelPath, decision)).status, 200);
   assert.equal((await post(labelPath, decision)).status, 200, "a same-action retry after a lost response is idempotent");
   assert.equal((await post(labelPath, { ...decision, action: "reject" })).status, 400);
