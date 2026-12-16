@@ -176,6 +176,7 @@ test("Accounts SQL cannot see pending or decided label queue records", sqlTests,
     "WITH p AS (SELECT * FROM classification_proposals) SELECT * FROM p",
   ]) await assert.rejects(query({ sql }), { message: queryErrors.invalid });
   assert.deepEqual((await run("SELECT merchant FROM transactions WHERE id = 1")).rows, [[null]]);
+  assert.deepEqual((await run("SELECT seq FROM sqlite_sequence WHERE name = 'classification_proposals'")).rows, []);
   store.decideClassification({ token: store.reviewClassification().item!.token, action: "approve" });
   assert.deepEqual((await run("SELECT merchant FROM transactions WHERE id = 1")).rows, [["Synthetic hidden suggestion"]]);
   await assert.rejects(query({ sql: "SELECT status FROM classification_proposals" }), { message: queryErrors.invalid });

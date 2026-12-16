@@ -33,7 +33,7 @@ const schema = `
   INSERT OR IGNORE INTO ledger_identity VALUES (1, lower(hex(randomblob(16))));
   -- One queue record per ledger row (maxLedger). Cascade also covers reset by older releases.
   CREATE TABLE IF NOT EXISTS classification_proposals (
-    position INTEGER PRIMARY KEY AUTOINCREMENT,
+    position INTEGER PRIMARY KEY,
     transaction_id INTEGER NOT NULL UNIQUE REFERENCES transactions(id) ON DELETE CASCADE,
     generation TEXT NOT NULL, revision INTEGER NOT NULL,
     token TEXT NOT NULL UNIQUE,

@@ -3560,6 +3560,15 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
   assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
   assert.equal((await request("transactions/1")).row.merchant, "<b>Old example</b>");
   const untouched = (await request("transactions/2")).row;
+  // Simulate a rapid second tap on the replacement button, even if the browser reports detail=1.
+  await evaluate(`{
+    const list = document.getElementById('label-item');
+    new MutationObserver((_, watcher) => {
+      if (!list.querySelector('h4')?.textContent.includes('Transaction #2')) return;
+      watcher.disconnect();
+      list.querySelector('#approve-label').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    }).observe(list, { childList: true });
+  }`);
   await activate(browser, "#approve-label");
   await hasText("label-status", "Transaction label approved");
   await hasText("label-item", "<b>Second statement text</b>");
@@ -3612,9 +3621,12 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
   assert.deepEqual((await request("rules?matchModes=all")).rows, []);
   assert.equal((await request("transactions/3")).row.kind, "unassigned");
 
-  await turn("accounts_propose_classification", { changes: [{ id: ids[2], kind: "income", merchant: "Example payroll" }] }, "payroll-label");
+  await turn("accounts_propose_classification", { changes: [
+    { id: ids[0], ...fields }, { id: ids[2], kind: "income", merchant: "Example payroll" },
+  ] }, "rule-lane-labels");
   await activate(browser, "#refresh-labels");
-  await hasText("label-item", "Fixture Payroll");
+  await hasText("label-item", "<b>Fixture Market</b>");
+  await hasText("label-counts", "2 pending · 1 approved · 1 rejected · 0 outdated");
   await activate(browser, "#refresh-proposal");
   await hasText("proposal-rows", "Existing rows to classify as Automatic: 28 · New active rules to save: 2");
   const review = await evaluate<string>("document.getElementById('proposal-rows').innerText");
@@ -3638,7 +3650,7 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
   await activate(browser, "#approve-proposal");
   await hasText("proposal-status", "Rule batch approved");
   await hasText("label-item", "Fixture Payroll");
-  await hasText("label-counts", "1 pending · 1 approved · 1 rejected");
+  await hasText("label-counts", "1 pending · 1 approved · 1 rejected · 1 outdated");
   assert.equal(await evaluate("document.querySelector('#approve-proposal').textContent"), "Approve entire rule batch");
   const actual = (await request("ledger")).rows;
   assert.equal(actual.filter((row: { provenance: string }) => row.provenance === "automatic").length, 29);
@@ -3652,7 +3664,7 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
   await hasText("label-status", "This label suggestion is outdated. No changes were made.");
   assert.equal(await evaluate("document.querySelector('#label-item button') === null"), true);
   await activate(browser, "#refresh-labels");
-  await hasText("label-counts", "0 pending · 1 approved · 1 rejected · 1 outdated");
+  await hasText("label-counts", "0 pending · 1 approved · 1 rejected · 2 outdated");
   await hasText("label-status", "Outdated suggestions are skipped");
   assert.ok(requests.filter(url => url.includes("/api/proposals")).every(url => url === `${accounts}api/proposals`));
   assert.ok(requests.filter(url => url.includes("/api/classification-proposals")).every(url => url === `${accounts}api/classification-proposals`));

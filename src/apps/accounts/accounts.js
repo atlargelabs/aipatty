@@ -593,7 +593,7 @@ const labelPath = "classification-proposals";
 const labelItem = $("label-item"), refreshLabels = $("refresh-labels");
 let labelSequence = 0, labelToken, decidingLabel = false;
 
-function labelCard(row) {
+function labelCard(row, afterDecision) {
   const card = node("article", undefined, "panel proposal-card");
   const heading = node("h4", `Transaction #${row.id} · ${amount(row)} · ${row.amountIn ? "Money in" : "Money out"}`);
   heading.tabIndex = -1;
@@ -606,8 +606,15 @@ function labelCard(row) {
     card.append(node("p", "This transaction is already classified or Operator-approved. Approve will change its current labels.", "notice"));
   }
   const actions = node("div", undefined, "actions pages");
-  const approve = button("Approve", event => { if (event.detail <= 1) void decideLabel(row.token, "approve"); });
-  const reject = button("Reject", event => { if (event.detail <= 1) void decideLabel(row.token, "reject"); });
+  // The browser may count a second tap as a first click on the new button. Give the new card a brief
+  // pointer-only guard; keyboard and assistive technology can still deliberately activate its buttons.
+  const pointerReadyAt = afterDecision ? performance.now() + 500 : 0;
+  const decide = action => event => {
+    if (event.detail > 1 || ((event.pointerType || event.detail > 0) && performance.now() < pointerReadyAt)) return;
+    void decideLabel(row.token, action);
+  };
+  const approve = button("Approve", decide("approve"));
+  const reject = button("Reject", decide("reject"));
   approve.id = "approve-label";
   approve.className = "primary";
   reject.id = "reject-label";
@@ -636,7 +643,7 @@ async function loadLabels(note = "", afterDecision = false) {
       if (afterDecision && focusInLabelLane()) refreshLabels.focus();
       return;
     }
-    const { card, heading } = labelCard(item);
+    const { card, heading } = labelCard(item, afterDecision);
     labelToken = item.token;
     labelItem.replaceChildren(card);
     setStatus("label-status", note);
@@ -736,6 +743,7 @@ async function decideProposal(action) {
   try {
     const { status } = await api("proposals", null, "POST", { token: proposalToken, action });
     note = status === "approved" ? "Rule batch approved. Changes applied as reviewed." : "Rule batch rejected. Nothing was changed.";
+    if (status === "approved" && panel === "proposals") void loadLabels();
   } catch (error) { note = error.message; failed = true; }
   finally { decidingProposal = approveProposal.disabled = rejectProposal.disabled = refreshProposal.disabled = false; }
   await loadProposal(note, failed);
