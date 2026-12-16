@@ -51,8 +51,14 @@ async function main(): Promise<void> {
     // Use the job's configured listener, even when restoring a transaction begun with older flags.
     const started = server = startServer(root, config.port, commit, config.tailscaleOrigin, true);
     const { child, ended } = started;
+    const reply = (message: string) => {
+      child.send(message, error => {
+        if (error && server === started && ready) {
+          controller.abort(new Error(`Could not notify server pid ${child.pid}: ${error.message}`));
+        }
+      });
+    };
     child.on("message", ({ branch }: { branch: number }) => {
-      const reply = (reason: string) => { if (child.connected) child.send(reason, () => {}); };
       if (!ready || server !== started || task || signal.aborted) {
         reply("the LaunchAgent is starting, stopping, or finishing an upgrade; try again when it is ready");
         return;
@@ -69,7 +75,7 @@ async function main(): Promise<void> {
       throw error;
     }
     ready = true;
-    if (child.connected) child.send("ready", () => {});
+    reply("ready");
     void ended.then(reason => {
       if (server === started && ready) controller.abort(new Error(`Server pid ${child.pid} ${reason}; see ${files.serverLog}`));
     });

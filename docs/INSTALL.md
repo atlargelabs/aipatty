@@ -207,7 +207,8 @@ keep or discard that scratch root. Faux health is not proof of model or Keychain
    if absent and install the edited plist at `$PLIST` with mode `600`. Run `launchctl bootstrap "$DOMAIN" "$PLIST"`
    **once**. `KeepAlive` starts the manager on load; don't also run `main.ts` or another `bootstrap` if the job is
    already loaded. A crash makes the manager exit nonzero and launchd start again with throttling; repeated startup
-   failure needs operator attention. Check `launchctl print "$JOB"` and both logs before retrying blindly.
+   failure needs operator attention. The manager checks startup, not ongoing health; for a hung server, use
+   the controlled restart below. Check `launchctl print "$JOB"` and both logs before retrying blindly.
 4. Check local `health` for the **same expected commit**, `problems: []`, and `modelStatus: "available"`. Reopen
    the existing Tailscale URL and check health and a live chat reply from there. Before closing Terminal, verify
    GitHub and existing Spark SSH access **from work run by the new service** (for example its bash tool, not a
@@ -238,11 +239,14 @@ job first and keep the logs and any `pending.json`/backup intact.
 ### Roll back just the launcher
 
 Drain as above, `bootout` the job and confirm its child and listener are gone. Move its plist **out of**
-`~/Library/LaunchAgents` so the next login does not bring it back. Run the **same** release from GUI Terminal
-with the same root, flags and necessary non-secret settings; verify local health, Tailscale and service-side
-access again. Do not restore SQLite or change the `current` link solely to change launchers. If you stopped
-partway through an upgrade, leave its pending record and backup intact and let normal [upgrade recovery](#upgrade)
-handle them. Release/schema rollback is separate from launcher rollback.
+`~/Library/LaunchAgents` so the next login does not bring it back. Before starting manually, check for
+`$ROOT/upgrade/pending.json`. If present, `current` may be broken: leave the record and backup intact and run
+[manual recovery](#upgrade) from the known-good SHA in the record's `old` field, from GUI Terminal. Recovery
+itself starts the restored release; do not start a second server.
+
+Otherwise run the **same** release from GUI Terminal with the same root, flags and necessary non-secret
+settings. Verify local health, Tailscale and service-side access again. Do not restore SQLite or change the
+`current` link solely to change launchers. Release/schema rollback is separate from launcher rollback.
 
 ## Archiving branches from chat
 

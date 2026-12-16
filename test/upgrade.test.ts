@@ -14,7 +14,7 @@ import { openHost } from "../src/host.ts";
 import { operatorNotice, shutdownHeader, type ConversationPage } from "../src/protocol.ts";
 import { upgradeRequest } from "../src/upgrade.ts";
 import { backupDb, restoreDb, upgradeFiles, type Pending } from "../src/upgrade-supervisor.ts";
-import { checkout, fauxConfig, fixture, until } from "./helpers.ts";
+import { alive, checkout, fauxConfig, fixture, until } from "./helpers.ts";
 
 const timeout = 90_000;
 const tailscaleOrigin = "https://mini.example.ts.net";
@@ -268,10 +268,6 @@ test("a server that starts into an interrupted upgrade rolls it back", { timeout
   assert.ok(!lines.some(line => line.includes("written by the new release")), lines.join("\n"));
   assert.match(lines.at(-1)!, new RegExp(`^upgrade: Upgrade to ${short(next)} failed and was rolled back.*\\n.*interrupted`));
 });
-
-function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch { return false; }
-}
 
 function assertChild(pid: number, manager: ChildProcess): void {
   assert.equal(Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" })), manager.pid);

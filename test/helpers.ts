@@ -10,6 +10,16 @@ import { applyUpdate, type StreamFrame } from "../src/protocol.ts";
 
 export const checkout = join(import.meta.dirname, "..");
 
+export function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    return false;
+  }
+}
+
 export async function until<T>(
   read: () => Promise<T> | T, done: (value: T) => boolean = Boolean, timeoutMs = 10_000,
 ): Promise<T> {
