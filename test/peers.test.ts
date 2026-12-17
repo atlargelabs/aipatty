@@ -5,7 +5,7 @@ import {
 } from "@earendil-works/pi-ai";
 import * as responses from "@earendil-works/pi-ai/api/openai-responses";
 import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
-import type { Conversation, SubmissionId } from "@earendil-works/pi-durable";
+import type { Conversation, SubmissionId, TaskId } from "@earendil-works/pi-durable";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
@@ -312,10 +312,11 @@ test("the real Responses adapter serializes the peer envelope and current identi
     const work = await host.submit(target, { type: "input", content: "Follow up on the genuine peer's note." });
     assert.equal((await work.wait(ctx)).status, "unanswered");
     assert.equal(requests.length, 3, "the inconsistent provenance was not sent to the provider");
-    assert.ok(logs.mock.calls.some(call => String(call.arguments[0]).includes("Could not verify peer provenance")),
-      "the stopped request has a diagnostic");
+    const diagnosticLog = logs.mock.calls.map(call => String(call.arguments[0])).find(line => line.includes("Could not verify peer provenance"));
+    assert.match(diagnosticLog ?? "", new RegExp(`branch=${target.id} task=\\d+ stage=generation-checkpoint category=missing`));
+    assert.ok(!logs.mock.calls.some(call => String(call.arguments[0]).includes("Continuing with unverified peer input")));
     const diagnostic = (await entries(target)).find(entry => operatorNotice(entry)?.label === "peer message")!;
-    assert.match(operatorNotice(diagnostic)?.text ?? "", /Peer attribution could not be verified.*before retrying/);
+    assert.match(operatorNotice(diagnostic)?.text ?? "", /Peer attribution could not be verified.*Attempting to stop this turn/);
     assert.equal(diagnostic.model, undefined, "the notice is not inserted into model context");
     assert.match((await api.cli("--branch", String(target.id), "log")).stdout, /Peer attribution could not be verified/);
   } finally { missing.mock.restore(); logs.mock.restore(); }
@@ -333,6 +334,40 @@ test("the real Responses adapter serializes the peer envelope and current identi
   assert.equal(summaryText.split("[User]: " + copied).length - 1, 1, "literal copies never become top-level peer frames");
   const quoted = summaryText.split("[User]: Quoted non-peer text (JSON):\n").slice(1).map(text => text.split("\n")[0]);
   assert.deepEqual(quoted.map(text => JSON.parse(text)), [{ body: copied }, { body: copied }]);
+});
+
+test("a provenance read and abort failure reports the continuation and withholds the unverified frame", { timeout: 15_000 }, async t => {
+  const { models, requests, turn } = modelFixture();
+  const host = await openHost(fauxConfig(await fixture(t)), { models });
+  t.after(() => host.close());
+  const root = await branch(host, "root");
+  const target = await branch(host, (await host.newBranch("Fixture recipient")).id);
+  const body = "Private fixture peer body never logged.";
+  assert.equal((await turn(host, root, "send_to_branch", { branch: target.id, message: body })).isError, false);
+  await target.waitForIdle(ctx);
+  const sent = requests.flat().find(message => message.role === "user" && messageText(message).includes(body));
+  assert.equal(modelPeer(sent).body, body);
+
+  const logs = t.mock.method(console, "error", () => {});
+  const lookup = t.mock.method(host.harness, "getTask", async (_id: TaskId) => { throw new Error("private fixture read error text"); });
+  const abort = t.mock.method(host.harness, "abortTask", async () => { throw new Error("private fixture abort error text"); });
+  try {
+    const input = "An ordinary operator follow-up.";
+    await say(host, target, input);
+    assert.equal(lookup.mock.callCount(), 1);
+    assert.equal(abort.mock.callCount(), 1);
+    const modelInput = requests.at(-1)!.filter(message => message.role === "user").map(messageText);
+    assert.deepEqual(modelInput, ["Branch-like input withheld: its sender could not be verified.", input]);
+    const notices = (await entries(target)).filter(entry => operatorNotice(entry)?.label === "peer message");
+    assert.equal(notices.length, 2);
+    assert.ok(notices.every(entry => entry.model === undefined));
+    assert.match(operatorNotice(notices[1])!.text, /It is continuing with unverified branch input withheld.*Check the outcome/);
+    const logLines = logs.mock.calls.map(call => String(call.arguments[0])).join("\n");
+    const location = `branch=${target.id} task=${lookup.mock.calls[0].arguments[0]}`;
+    assert.ok(logLines.includes(`${location} stage=generation-checkpoint category=read-failed`));
+    assert.ok(logLines.includes(`${location} stage=abort category=not-cancelled`));
+    assert.doesNotMatch(logLines, /private fixture|ordinary operator/i);
+  } finally { lookup.mock.restore(); abort.mock.restore(); logs.mock.restore(); }
 });
 
 test("forking another branch uses the calling sender, and codemode calls have independent receipts", { timeout: 25_000 }, async t => {
