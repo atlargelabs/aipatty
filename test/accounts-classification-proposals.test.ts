@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { maxProposalRows } from "../src/apps/accounts/proposal.ts";
-import { openAccountsStore, type AccountsStore } from "../src/apps/accounts/store.ts";
+import { maxProposalRows, StaleLabelSnapshot } from "../src/apps/accounts/proposal.ts";
+import { openAccountsStore } from "../src/apps/accounts/store.ts";
 import { editLedgerRow, fixtureProposalId, importLedgerRows, setupExampleLedger } from "./fixtures/accounts-sql.ts";
 import { fixture } from "./helpers.ts";
 
 const expense = { kind: "expense", category: "Household", subcategory: "Groceries", merchant: "Example merchant" } as const;
 const empty = { pending: 0, approved: 0, rejected: 0, outdated: 0 };
+const bulk = (snapshot: string | null) => ({ action: "approve-all", snapshot });
 
 async function setup(t: TestContext) {
   const example = await setupExampleLedger(t);
@@ -147,38 +148,134 @@ test("Manual edit and rule application stale only overlapping labels; replacemen
   assert.deepEqual(store.reviewClassification(), { item: null, counts: { ...empty, approved: 1, outdated: 2 } });
 });
 
-test("Thousands of suggestions accumulate across calls, and a restart resumes queue and decision progress", async t => {
+test("Bulk approval binds ordered targets and revisions, rolls back a mid-batch failure, and isolates the rule lane", async t => {
+  const { db, ids, store, proposals, ledger, records } = await setup(t);
+  importLedgerRows(store, ["2026-01-07,Synthetic stale row,Card,-1.00,synthetic-extra"]);
+  const extra = fixtureProposalId(store.path, 4);
+  const stage = (id: string, merchant: string) => store.queueClassification({ changes: [{ id, merchant }] });
+  stage(ids[1], "Rejected label");
+  stage(ids[0], "Old synthetic label");
+  stage(extra, "Outdated label");
+  editLedgerRow(store, 4, { kind: "unassigned" });
+  const beforeArrival = store.reviewClassificationList();
+  assert.deepEqual(beforeArrival.items.map(row => row.id), [2, 1], "show only actionable rows in queue order");
+  stage(ids[2], "Later arrival");
+  const beforeReject = store.reviewClassificationList();
+  const unchangedBy = (decision: ReturnType<typeof bulk>, error: typeof StaleLabelSnapshot | RegExp) => {
+    const before = [ledger(), records()];
+    assert.throws(() => store.approveClassificationList(decision), error);
+    assert.deepEqual([ledger(), records()], before);
+  };
+  unchangedBy(bulk(beforeArrival.snapshot), StaleLabelSnapshot);
+  store.decideClassification({ token: beforeReject.items[0].token, action: "reject" });
+  unchangedBy(bulk(beforeReject.snapshot), StaleLabelSnapshot);
+
+  const beforeEdit = store.reviewClassificationList();
+  editLedgerRow(store, 1, { ...expense, saveRule: true });
+  unchangedBy(bulk(beforeEdit.snapshot), StaleLabelSnapshot);
+  store.queueClassification({ includeClassified: true, refreshStale: true,
+    changes: [{ id: ids[0], revision: ledger()[0].revision, merchant: "Updated synthetic label" }] });
+  unchangedBy(bulk(beforeEdit.snapshot), StaleLabelSnapshot); // Same count; old token/revision replaced.
+  assert.throws(() => store.decideClassification({ token: beforeEdit.items[0].token, action: "approve" }), /no longer available/);
+  proposals.stageRules({ rules: [{ exampleId: ids[2], matchMode: "exact", applyExisting: true, saveForFuture: true, classification: expense }] });
+  const rule = proposals.review().proposal!;
+  const view = store.reviewClassificationList();
+  assert.deepEqual(view.items.map(row => row.id), [3, 1]);
+  const input = bulk(view.snapshot);
+  assert.throws(() => proposals.decide(input), /no longer pending/);
+  assert.throws(() => store.approveClassificationList(bulk(rule.token)), /Choose Approve all/);
+
+  db.exec(`CREATE TRIGGER synthetic_late_failure BEFORE UPDATE ON classification_proposals WHEN new.transaction_id = 1
+    BEGIN SELECT RAISE(ABORT, 'fixture-only diagnostic'); END;`);
+  unchangedBy(input, /Could not save this decision/);
+  db.exec("DROP TRIGGER synthetic_late_failure");
+  const before = ledger(), savedRules = store.rules("0");
+  const decisions = records();
+  assert.deepEqual(store.approveClassificationList(input), { approved: 2, status: "approved" });
+  assert.deepEqual(ledger(), [
+    { ...before[0], merchant: "Updated synthetic label", revision: before[0].revision + 1 }, before[1],
+    { ...before[2], merchant: "Later arrival", revision: before[2].revision + 1, provenance: "approved" }, before[3],
+  ]);
+  assert.deepEqual(store.reviewClassificationList(), { counts: { ...empty, approved: 2, rejected: 1, outdated: 1 }, items: [], snapshot: null });
+  assert.deepEqual(records().filter(item => item.status !== "approved"), decisions.filter(item => item.transaction_id === 2 || item.transaction_id === 4));
+  assert.equal(proposals.review().proposal?.token, rule.token);
+  assert.deepEqual(store.rules("0"), savedRules);
+  unchangedBy(input, StaleLabelSnapshot);
+});
+
+const syntheticRows = (count: number) => Array.from({ length: count }, (_, i) => `2026-01-07,Example row ${i + 1},Card,-1.00,synthetic-${i}`);
+
+test("Only actionable additions use capacity; overflow rolls back stale replacements and new suggestions", async t => {
   const dir = await fixture(t);
-  const count = 2_431;
-  const rows = Array.from({ length: count }, (_, i) => `2026-01-07,Example row ${i + 1},Card,-1.00,synthetic-${i}`);
   const store = openAccountsStore(dir);
-  let reviewed: ReturnType<AccountsStore["reviewClassification"]>;
-  let rejected: string;
+  t.after(() => store.close());
+  importLedgerRows(store, syntheticRows(maxProposalRows + 2));
+  const prefix = fixtureProposalId(store.path, 1).slice(0, -1);
+  const change = (id: number, revision = 0) => ({ id: `${prefix}${id}`, revision, merchant: "Capacity example" });
+  let queued = 0;
+  while (queued < maxProposalRows) {
+    const changes = Array.from({ length: Math.min(75, maxProposalRows - queued) }, (_, i) => change(queued + i + 1));
+    assert.deepEqual(store.queueClassification({ changes }), { queued: changes.length, skipped: 0 });
+    queued += changes.length;
+  }
+  assert.deepEqual(store.queueClassification({ changes: [change(1)] }), { queued: 0, skipped: 1 });
+  editLedgerRow(store, 1, { kind: "unassigned" });
+  const prior = store.reviewClassificationList();
+  assert.deepEqual(prior.counts, { ...empty, pending: maxProposalRows - 1, outdated: 1 });
+  const changes = [change(2), change(1, 1), change(maxProposalRows + 1)];
+  const input = { includeClassified: true, refreshStale: true, changes };
+  using db = new DatabaseSync(store.path, { readOnly: true });
+  const records = () => db.prepare("SELECT * FROM classification_proposals ORDER BY position").all();
+  const before = records();
+  assert.throws(() => store.queueClassification(input), /at most 1000 actionable.*Nothing was queued/);
+  assert.deepEqual(records(), before);
+  assert.deepEqual(store.reviewClassificationList(), prior);
+  assert.deepEqual(store.queueClassification({ ...input, changes: changes.slice(0, 2) }), { queued: 1, skipped: 1 });
+  const full = store.reviewClassificationList();
+  assert.deepEqual(full.counts, { ...empty, pending: maxProposalRows });
+  assert.equal(full.items.at(-1)!.id, 1);
+  store.decideClassification({ token: full.items[0].token, action: "reject" });
+  assert.deepEqual(store.queueClassification({ changes: [change(2), change(maxProposalRows + 1)] }), { queued: 1, skipped: 1 });
+  assert.deepEqual(store.reviewClassificationList().counts, { ...empty, pending: maxProposalRows, rejected: 1 });
+});
+
+test("A grandfathered queue is preserved across restarts and drains in bounded reviewed windows", async t => {
+  const dir = await fixture(t);
+  const count = maxProposalRows + 25;
+  const store = openAccountsStore(dir);
   try {
-    importLedgerRows(store, rows.slice(0, 1_500));
-    importLedgerRows(store, rows.slice(1_500));
-    const prefix = fixtureProposalId(store.path, 1).slice(0, -1);
-    const input = Array.from({ length: count }, (_, i) => ({ id: `${prefix}${i + 1}`, ...expense }));
-    for (let i = 0; i < input.length; i += maxProposalRows) {
-      const changes = input.slice(i, i + maxProposalRows);
-      assert.deepEqual(store.queueClassification({ changes }), { queued: changes.length, skipped: 0 });
-    }
-    rejected = store.reviewClassification().item!.token;
-    store.decideClassification({ token: rejected, action: "reject" });
-    reviewed = store.reviewClassification();
-    assert.deepEqual(reviewed.counts, { ...empty, pending: count - 1, rejected: 1 });
-    assert.equal(reviewed.item!.id, 2);
-    assert.equal(reviewed.item!.details, "Example row 2");
-    assert.ok(JSON.stringify(reviewed).length < 1_000, "return only one row, not the whole queue");
+    importLedgerRows(store, syntheticRows(count + 1));
+    // Synthetic pre-cap queue, constructed without bypassing the tool limits in the running app.
+    using db = new DatabaseSync(store.path);
+    db.prepare(`INSERT INTO classification_proposals (transaction_id, generation, revision, token, status, patch)
+      SELECT t.id, i.generation, t.revision, lower(hex(randomblob(16))), 'pending', ?
+      FROM transactions t CROSS JOIN ledger_identity i WHERE t.id <= ? ORDER BY t.id`).run(JSON.stringify(expense), count);
   } finally { store.close(); }
+
   const restarted = openAccountsStore(dir);
   try {
-    assert.deepEqual(restarted.reviewClassification(), reviewed);
-    assert.deepEqual(restarted.decideClassification({ token: rejected, action: "reject" }), { status: "rejected" });
-    assert.deepEqual(restarted.decideClassification({ token: reviewed.item!.token, action: "approve" }), { status: "approved" });
-    assert.deepEqual(restarted.reviewClassification().counts, { ...empty, pending: count - 2, rejected: 1, approved: 1 });
-    assert.equal(restarted.reviewClassification().item!.id, 3);
+    const view = restarted.reviewClassificationList();
+    assert.deepEqual(view.counts, { ...empty, pending: count });
+    assert.deepEqual(view.items.map(row => row.id), Array.from({ length: maxProposalRows }, (_, i) => i + 1));
+    const change = (id: number) => ({ id: fixtureProposalId(restarted.path, id), merchant: "Legacy window" });
+    assert.deepEqual(restarted.queueClassification({ changes: [change(1)] }), { queued: 0, skipped: 1 });
+    assert.throws(() => restarted.queueClassification({ changes: [change(count + 1)] }), /at most 1000 actionable/);
+    editLedgerRow(restarted, count, { kind: "unassigned" });
+    assert.throws(() => restarted.approveClassificationList(bulk(view.snapshot)), StaleLabelSnapshot, "even a change beyond the displayed prefix stales the snapshot");
+    const refreshed = restarted.reviewClassificationList();
+    assert.deepEqual(refreshed.items, view.items);
+    assert.deepEqual(restarted.approveClassificationList(bulk(refreshed.snapshot)), { status: "approved", approved: maxProposalRows });
+    assert.throws(() => restarted.approveClassificationList(bulk(refreshed.snapshot)), StaleLabelSnapshot);
   } finally { restarted.close(); }
+
+  const resumed = openAccountsStore(dir);
+  try {
+    const remaining = resumed.reviewClassificationList();
+    assert.deepEqual(remaining.counts, { ...empty, pending: 24, approved: maxProposalRows, outdated: 1 });
+    assert.deepEqual(remaining.items.map(row => row.id), Array.from({ length: 24 }, (_, i) => maxProposalRows + 1 + i));
+    assert.deepEqual(resumed.approveClassificationList(bulk(remaining.snapshot)), { status: "approved", approved: 24 });
+    assert.deepEqual(resumed.reviewClassificationList(), { counts: { ...empty, approved: count - 1, outdated: 1 }, items: [], snapshot: null });
+  } finally { resumed.close(); }
 });
 
 test("Migration preserves an existing ledger; current and older resets clear decisions and protect reused IDs", async t => {
@@ -209,6 +306,7 @@ test("Migration preserves an existing ledger; current and older resets clear dec
     const decided = store.reviewClassification().item!.token;
     store.decideClassification({ token: decided, action: "reject" });
     const token = store.reviewClassification().item!.token;
+    const oldList = store.reviewClassificationList();
     reset();
     importLedgerRows(store);
     assert.equal(store.ledger({}).rows.at(-1)!.id, 1);
@@ -220,6 +318,7 @@ test("Migration preserves an existing ledger; current and older resets clear dec
       assert.throws(() => store.decideClassification({ token: oldToken, action }), /no longer available/);
     }
     assert.equal(store.reviewClassification().item!.id, 1);
+    assert.throws(() => store.approveClassificationList(bulk(oldList.snapshot)), StaleLabelSnapshot);
     assert.ok(store.ledger({}).rows.every(row => row.revision === 0));
     // Keep the next reset fixture independent.
     store.reset();

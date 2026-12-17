@@ -69,7 +69,17 @@ summary { cursor: pointer; font-weight: 600; padding: .65rem 0; min-height: 44px
 .proposal-lane > button { margin-block-start: .65rem; }
 .proposal-card { overflow-wrap: anywhere; }
 .proposal-card h5 { margin-block-start: .4rem; }
-.proposal-comparison { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: .65rem 1.25rem; margin-block-start: .65rem; }
+.label-scroll { max-height: min(65dvh, 40rem); overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
+#label-rows { margin: 0; padding: 0; list-style: none; }
+.label-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto; align-items: start;
+  gap: .25rem 1rem; padding: .55rem .7rem; font-size: .925rem; overflow-wrap: anywhere; }
+.label-row + .label-row { border-block-start: 1px solid var(--line); }
+.label-row h4 { font-size: inherit; }
+.label-preview { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
+.label-row summary { padding-block: .65rem; }
+.label-more { margin-block-end: .5rem; }
+.label-row .actions { align-self: center; gap: .35rem; }
+.label-review-warning { color: var(--danger); }
 .ledger-card { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) auto; gap: .65rem 1.25rem; align-items: start; }
 .ledger-card h3, .ledger-card p, .rule-card h3, .rule-card p { overflow-wrap: anywhere; }
 .ledger-card p { font-size: .925rem; }
@@ -104,6 +114,7 @@ dialog::backdrop { background: rgb(18 30 23 / .62); }
   .accounts-header nav { flex-basis: 100%; order: 1; }
   .accounts-header a { font-size: .875rem; }
   .controls > label { flex-basis: 8.25rem; }
+  .label-row { grid-template-columns: minmax(0, 1fr); }
   .ledger-card { grid-template-columns: minmax(0, 1fr) minmax(0, auto); }
   .ledger-identity { grid-column: 1 / -1; }
   .ledger-action { max-width: 8rem; text-align: end; }

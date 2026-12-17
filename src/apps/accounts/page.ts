@@ -137,11 +137,17 @@ export const page = `<!doctype html>
       <div class="intro"><h2 id="proposals-heading">Accounts proposals</h2></div>
       <section id="label-lane" class="proposal-lane" aria-labelledby="labels-heading">
         <h3 id="labels-heading">Transaction labels</h3>
-        <p>Review one transaction at a time, at your own pace. Approve updates just that transaction; Reject leaves it unchanged. Neither action saves a rule.</p>
-        <button id="refresh-labels" type="button">Refresh label queue</button>
+        <p>Review the proposed labels below. Approve updates just that transaction; Reject leaves it unchanged. Approve all applies the displayed list in one step. None of these actions saves or approves rules.</p>
+        <div class="actions pages">
+          <button id="refresh-labels" type="button">Refresh label queue</button>
+          <button id="approve-all-labels" type="button" class="primary" aria-describedby="label-scope" disabled>Approve all (0)</button>
+        </div>
         <p id="label-counts" class="notice" aria-live="polite"></p>
+        <p id="label-scope" class="muted"></p>
         <p id="label-status" class="notice" role="status"></p>
-        <div id="label-item"></div>
+        <div id="label-scroll" class="label-scroll" role="region" aria-label="Pending transaction label suggestions" tabindex="0" hidden>
+          <ul id="label-rows" role="list"></ul>
+        </div>
       </section>
       <section class="proposal-lane" aria-labelledby="rule-proposal-heading">
         <h3 id="rule-proposal-heading">Rule proposals</h3>

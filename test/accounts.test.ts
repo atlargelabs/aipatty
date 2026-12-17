@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { startApi } from "../src/api.ts";
 import { maxBatchCsvBytes, maxCsvBytes, maxImportRows, parseCsv } from "../src/apps/accounts/csv.ts";
-import { maxLedger, maxName, taxonomy, type Fields } from "../src/apps/accounts/model.ts";
+import { maxLedger, taxonomy, type Fields } from "../src/apps/accounts/model.ts";
 import { proposalIdSelect } from "../src/apps/accounts/proposal.ts";
 import { queryErrors } from "../src/apps/accounts/query-spec.js";
 import { blocks, totals, trend } from "../src/apps/accounts/report.ts";
@@ -593,7 +593,7 @@ test("Accounts connects only SQL reads and proposals, and only accepts decisions
   assert.equal((await post(labelPath, decision)).status, 400);
 });
 
-test("Accounts label tool accepts 250 distinct suggestions per call and rejects 251 without staging any", { timeout: 30_000 }, async t => {
+test("Accounts stages 1,000 labels through the model tool and approves the exact list through private HTTP", { timeout: 60_000 }, async t => {
   const dir = await fixture(t);
   const dbPath = join(dir, "apps", "accounts", "accounts.sqlite");
   const faux = fauxProvider();
@@ -606,14 +606,14 @@ test("Accounts label tool accepts 250 distinct suggestions per call and rejects 
   const post = (path: string, body: unknown) => fetch(`${origin}/apps/accounts/api/${path}`, {
     method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
-  const seed = input(Array.from({ length: 251 }, (_, i) => `2026-02-07,Example batch row ${i + 1},Card,-1.00,batch-${i}\n`).join(""));
+  const seed = input(Array.from({ length: 1_001 }, (_, i) => `2026-02-07,Example batch row ${i + 1},Card,-1.00,batch-${i}\n`).join(""));
   const preview = await post("import/preview", seed);
   assert.equal(preview.status, 200);
   const { token, additions } = await preview.json();
-  assert.equal(additions, 251);
+  assert.equal(additions, 1_001);
   const imported = await post("import/commit", { ...seed, token });
   assert.equal(imported.status, 200);
-  assert.deepEqual(await imported.json(), { added: 251, skipped: 0, repeated: false });
+  assert.deepEqual(await imported.json(), { added: 1_001, skipped: 0, repeated: false });
 
   const branch = await host.newBranch("Label batch example");
   const conversation = (await host.conversation(String(branch.id)))!;
@@ -623,8 +623,9 @@ test("Accounts label tool accepts 250 distinct suggestions per call and rejects 
   assert.equal(connect.status, 202);
   const labelsUrl = `${origin}/apps/accounts/api/classification-proposals`;
   const review = async () => {
-    const response = await fetch(labelsUrl);
+    const response = await fetch(`${labelsUrl}?view=list`);
     assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
     return response.json();
   };
   const labelTool = "accounts_propose_classification";
@@ -644,7 +645,7 @@ test("Accounts label tool accepts 250 distinct suggestions per call and rejects 
   const ids: string[] = [];
   if (accountsSqlAvailable) {
     let cursor = 0;
-    for (const size of [100, 100, 51]) {
+    for (const size of [...Array<number>(10).fill(100), 1]) {
       const result = await call("accounts_query_sql", { sql: `
         SELECT 'tx_' || i.generation || '_' || t.id AS id, t.id AS row_cursor
         FROM transactions AS t CROSS JOIN ledger_identity AS i
@@ -659,39 +660,56 @@ test("Accounts label tool accepts 250 distinct suggestions per call and rejects 
   } else {
     // Keep testing the staging wrapper on builds where chat SQL fails closed.
     const prefix = fixtureProposalId(dbPath, 1).slice(0, -1);
-    ids.push(...Array.from({ length: 251 }, (_, i) => prefix + (i + 1)));
+    ids.push(...Array.from({ length: 1_001 }, (_, i) => prefix + (i + 1)));
   }
-  assert.equal(new Set(ids).size, 251);
+  assert.equal(new Set(ids).size, 1_001);
   // A valid max-count payload above 64 KiB: shared HTTP body and tool-result
   // limits must not truncate model tool arguments.
-  const changes = ids.map((id, i) => ({ id, ...expense("Household", "Groceries", `${i}`.padStart(maxName, "例")) }));
+  const changes = ids.map((id, i) => ({ id, ...expense("Household", "Groceries", `Example 店 ${i}`) }));
   const counts = { pending: 0, approved: 0, rejected: 0, outdated: 0 };
   using db = new DatabaseSync(dbPath, { readOnly: true });
-  const ledger = () => db.prepare("SELECT * FROM transactions ORDER BY id").all();
+  const ledger = () => db.prepare("SELECT * FROM transactions ORDER BY id").all().map(row => ({ ...row }));
   const before = ledger();
   const overflow = await call(labelTool, { changes }, "overflow");
   assert.ok(overflow.isError);
-  assert.match(messageText(overflow), /Supply 1–250 distinct transaction IDs/);
-  assert.equal((parameters as { properties: { changes: { maxItems: number } } }).properties.changes.maxItems, 250);
-  assert.deepEqual(await review(), { counts, item: null });
+  assert.match(messageText(overflow), /Supply 1–1000 distinct transaction IDs/);
+  assert.equal((parameters as { properties: { changes: { maxItems: number } } }).properties.changes.maxItems, 1_000);
+  assert.deepEqual(await review(), { counts, items: [], snapshot: null });
 
-  const batch = { changes: changes.slice(0, 250) };
+  const batch = { changes: changes.slice(0, 1_000) };
   assert.ok(Buffer.byteLength(JSON.stringify(batch)) > 64 * 1024);
   const accepted = await call(labelTool, batch, "at-limit");
   assert.equal(accepted.isError, false, messageText(accepted));
   assert.deepEqual(JSON.parse(messageText(accepted)), {
-    status: "private_label_queue", review: "/apps/accounts/", tab: "Proposals", queued: 250, skipped: 0,
+    status: "private_label_queue", review: "/apps/accounts/", tab: "Proposals", queued: 1_000, skipped: 0,
   });
-  const { item, counts: queued } = await review();
-  assert.deepEqual(queued, { ...counts, pending: 250 });
-  assert.equal(item.id, 1);
-  assert.equal(item.after.merchant, changes[0].merchant);
+  const full = await review();
+  assert.deepEqual(full.counts, { ...counts, pending: 1_000 });
+  assert.deepEqual(full.items.map((item: { id: number }) => item.id), changes.slice(0, 1_000).map((_, i) => i + 1));
+  assert.equal(full.items.at(-1).after.merchant, changes[999].merchant);
   assert.deepEqual(ledger(), before, "staging does not write to any ledger transaction");
 
-  const decision = await post("classification-proposals", { token: item.token, action: "reject" });
+  const bulk = { action: "approve-all", snapshot: full.snapshot };
+  for (const origin of [null, "https://outside.example"]) {
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (origin) headers.set("Origin", origin);
+    assert.equal((await fetch(labelsUrl, { method: "POST", headers, body: JSON.stringify(bulk) })).status, 403);
+  }
+  assert.equal((await post("classification-proposals", { ...bulk, merchant: "Unreviewed assignment" })).status, 400);
+  assert.equal((await post("classification-proposals", { ...bulk, action: "reject-all" })).status, 400);
+  assert.deepEqual(ledger(), before);
+  const decision = await post("classification-proposals", bulk);
   assert.equal(decision.status, 200);
-  const next = await review();
-  assert.deepEqual(next.counts, { ...counts, pending: 249, rejected: 1 });
-  assert.equal(next.item.id, 2);
-  assert.deepEqual(ledger(), before, "rejecting one item does not write to any ledger transaction");
+  assert.deepEqual(await decision.json(), { status: "approved", approved: 1_000 });
+  const after = before.map((row, i) => {
+    if (i >= 1_000) return row;
+    const { kind, category, subcategory, merchant } = changes[i];
+    return { ...row, kind, category, subcategory, merchant, provenance: "approved", revision: 1 };
+  });
+  assert.deepEqual(ledger(), after);
+  const replay = await post("classification-proposals", bulk);
+  assert.equal(replay.status, 409);
+  assert.match((await replay.json()).error, /no longer current.*Refresh the label queue/);
+  assert.deepEqual(await review(), { counts: { ...counts, approved: 1_000 }, items: [], snapshot: null });
+  assert.deepEqual(ledger(), after, "a replay does not write again or affect rows outside the list");
 });

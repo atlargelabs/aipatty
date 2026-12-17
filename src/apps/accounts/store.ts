@@ -4,7 +4,8 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
 import { AccountsError, categoryPair, classification, currency, key, maxLedger, missingCategory, name, needsReviewSQL, unassigned,
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
-import { prepareRuleProposal, proposalDecision, proposedFields, proposalTargets, ruleProposalSampleSize, transactionTarget } from "./proposal.ts";
+import { labelBulkDecision, maxProposalRows, prepareRuleProposal, proposalDecision, proposedFields, proposalTargets,
+  ruleProposalSampleSize, StaleLabelSnapshot, transactionTarget } from "./proposal.ts";
 import { compileRulePattern, regexBudget } from "./rule-pattern.ts";
 
 const exactRulesSchema = `CREATE TABLE IF NOT EXISTS rules (
@@ -92,9 +93,12 @@ type ImportItem = { row: StatementRow; overlap: boolean; ledgerMatch: number | u
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const fieldsValues = ({ kind, category, subcategory, merchant }: Fields) => [kind, category, subcategory, merchant];
 const fieldNames = ["kind", "category", "subcategory", "merchant"] as const;
-type LabelProposal = { position: number; transactionId: number; generation: string; revision: number; token: string } &
-  ({ status: "pending"; patch: string } | { status: "approved" | "rejected"; patch: null });
+type LabelRef = { position: number; transactionId: number; revision: number; token: string };
+type LabelProposal = LabelRef & { generation: string } & ({ status: "pending"; patch: string } | { status: "approved" | "rejected"; patch: null });
 const labelColumns = `position, transaction_id AS transactionId, generation, revision, token, status, patch`;
+const labelJoin = "JOIN classification_proposals p ON p.transaction_id = t.id";
+const labelCurrent = "p.generation = ? AND p.revision = t.revision";
+const actionableLabel = `p.status = 'pending' AND ${labelCurrent}`;
 const labelStale = () => new AccountsError("This label suggestion is outdated. No changes were made. Refresh the label queue.");
 const setClassification = "SET kind = ?, category = ?, subcategory = ?, merchant = ?, revision = revision + 1";
 const decisions = (items: ImportItem[], batch: boolean) => items.map(({ row, overlap, ledgerMatch, rule }) =>
@@ -373,6 +377,7 @@ export function openAccountsStore(dir: string) {
       const retire = db.prepare("DELETE FROM classification_proposals WHERE position = ?");
       const insert = db.prepare(`INSERT INTO classification_proposals (transaction_id, generation, revision, token, status, patch)
         VALUES (?, ?, ?, ?, 'pending', ?)`);
+      const pending = Number(db.prepare(`SELECT count(*) AS count FROM transactions t ${labelJoin} WHERE ${actionableLabel}`).get(current)!.count);
       let queued = 0;
       for (const { generation: targetGeneration, rowId, revision, patch } of targets) {
         const row = targetGeneration === current ? labelTarget.get(rowId) as LabelTarget | undefined : undefined;
@@ -389,6 +394,9 @@ export function openAccountsStore(dir: string) {
         if (!includeClassified && (row.kind !== "unassigned" || row.provenance === "approved")) {
           throw new AccountsError("To propose corrections to classified or Operator-approved rows, get Steve's explicit request first.");
         }
+        if (pending + queued >= maxProposalRows) {
+          throw new AccountsError(`The label queue has room for at most ${maxProposalRows} actionable suggestions. Nothing was queued by this call. Review pending labels in Accounts → Proposals, or send a smaller call if there is room.`);
+        }
         // A fresh stale replacement is a new queue item, never a retargeted decision token.
         if (prior) retire.run(prior.position);
         insert.run(rowId, current, row.revision, randomUUID(), JSON.stringify(Object.fromEntries(diff.map(field => [field, after[field]]))));
@@ -398,56 +406,106 @@ export function openAccountsStore(dir: string) {
     });
   }
 
+  function labelCounts(current: string) {
+    const { pending, approved, rejected, outdated } = db.prepare(`SELECT count(*) FILTER (WHERE ${actionableLabel}) AS pending,
+      count(*) FILTER (WHERE p.status = 'approved') AS approved, count(*) FILTER (WHERE p.status = 'rejected') AS rejected,
+      count(*) FILTER (WHERE p.status = 'pending' AND NOT (${labelCurrent})) AS outdated
+      FROM transactions t ${labelJoin}`).get(current, current) as Record<"pending" | "approved" | "rejected" | "outdated", number>;
+    return { pending, approved, rejected, outdated };
+  }
+
+  function labelRows(current: string, limit: number) {
+    type ReviewRow = Pick<LedgerRow, "id" | "datetime" | "details" | "account" | "currency" | "amountIn" | "amountOut" | "provenance"> &
+      Fields & { token: string; patch: string };
+    const rows = db.prepare(`SELECT p.token, p.patch, t.id, t.datetime, t.details, a.name AS account, a.currency,
+      t.amount_in AS amountIn, t.amount_out AS amountOut, t.provenance, t.kind, t.category, t.subcategory, t.merchant
+      ${accountsJoin} ${labelJoin} WHERE ${actionableLabel} ORDER BY p.position LIMIT ?`).all(current, limit) as ReviewRow[];
+    return rows.map(({ token, patch, kind, category, subcategory, merchant, provenance, ...original }) => {
+      const before = { kind, category, subcategory, merchant, provenance };
+      const after = { ...proposedFields(before, JSON.parse(patch), original.amountIn), provenance: "approved" as const };
+      return { token, ...original, before, after };
+    });
+  }
+
+  function labelPlan(current: string) {
+    // Tokens bind immutable stored patches; revisions bind the transactions. Include the whole ordered
+    // actionable set, even for a legacy queue, but only buffer/allow writes to the displayed prefix.
+    const fingerprint = createHash("sha256").update(JSON.stringify(["accounts-label-list-v1", current, maxProposalRows]) + "\n");
+    const refs: LabelRef[] = [];
+    for (const ref of db.prepare(`SELECT p.position, p.transaction_id AS transactionId, p.revision, p.token
+      FROM transactions t ${labelJoin} WHERE ${actionableLabel} ORDER BY p.position`).iterate(current) as Iterable<LabelRef>) {
+      fingerprint.update(JSON.stringify([ref.position, ref.transactionId, ref.revision, ref.token]) + "\n");
+      if (refs.length < maxProposalRows) refs.push(ref);
+    }
+    return { refs, snapshot: refs.length ? fingerprint.digest("hex") : null };
+  }
+
+  // Keep single-item GET for older tabs. The current private UI requests the full bounded review list.
   function reviewClassification() {
-    // Counts and the displayed item come from one read snapshot. Never return a list of bank rows.
     return atomic(() => {
       const current = generation();
-      const eligible = "p.generation = ? AND p.revision = t.revision";
-      const { pending, approved, rejected, outdated } = db.prepare(`SELECT count(*) FILTER (WHERE p.status = 'pending' AND ${eligible}) AS pending,
-        count(*) FILTER (WHERE p.status = 'approved') AS approved, count(*) FILTER (WHERE p.status = 'rejected') AS rejected,
-        count(*) FILTER (WHERE p.status = 'pending' AND NOT (${eligible})) AS outdated
-        FROM classification_proposals p JOIN transactions t ON t.id = p.transaction_id`).get(current, current) as
-        Record<"pending" | "approved" | "rejected" | "outdated", number>;
-      const counts = { pending, approved, rejected, outdated };
-      const next = db.prepare(`SELECT p.token, p.patch, t.id, t.datetime, t.details, a.name AS account, a.currency,
-        t.amount_in AS amountIn, t.amount_out AS amountOut, t.provenance, t.kind, t.category, t.subcategory, t.merchant
-        ${accountsJoin} JOIN classification_proposals p ON p.transaction_id = t.id
-        WHERE p.status = 'pending' AND ${eligible} ORDER BY p.position LIMIT 1`).get(current) as
-        (Pick<LedgerRow, "id" | "datetime" | "details" | "account" | "currency" | "amountIn" | "amountOut" | "provenance"> &
-          Fields & { token: string; patch: string }) | undefined;
-      if (!next) return { counts, item: null };
-      const { token, patch, kind, category, subcategory, merchant, provenance, ...original } = next;
-      const before = { kind, category, subcategory, merchant, provenance };
-      const after = { ...before, ...JSON.parse(patch) as Partial<Fields>, provenance: "approved" as const };
-      return { counts, item: { token, ...original, before, after } };
+      return { counts: labelCounts(current), item: labelRows(current, 1)[0] ?? null };
     }, "BEGIN");
+  }
+
+  function reviewClassificationList() {
+    return atomic(() => {
+      const current = generation();
+      return { counts: labelCounts(current), items: labelRows(current, maxProposalRows), snapshot: labelPlan(current).snapshot };
+    }, "BEGIN");
+  }
+
+  const findLabel = db.prepare(`SELECT ${labelColumns} FROM classification_proposals WHERE token = ?`);
+  const approveLabel = db.prepare(`UPDATE transactions ${setClassification}, provenance = 'approved' WHERE id = ? AND revision = ?`);
+  const finishLabel = db.prepare(`UPDATE classification_proposals SET status = ?, patch = NULL
+    WHERE token = ? AND status = 'pending' AND generation = ? AND revision = ?`);
+
+  function applyLabelDecision(item: Extract<LabelProposal, { status: "pending" }>, status: "approved" | "rejected") {
+    const row = labelTarget.get(item.transactionId) as LabelTarget | undefined;
+    if (!row || row.revision !== item.revision) throw labelStale();
+    if (status === "approved") {
+      const after = proposedFields(row, JSON.parse(item.patch), row.amountIn);
+      if (approveLabel.run(...fieldsValues(after), item.transactionId, item.revision).changes !== 1) throw labelStale();
+    }
+    if (finishLabel.run(status, item.token, item.generation, item.revision).changes !== 1) throw labelStale();
+  }
+
+  function saveLabelDecision<T>(run: () => T): T {
+    try { return atomic(run); }
+    catch (error) {
+      if (error instanceof AccountsError) throw error;
+      // Let the API log a server error without passing through SQLite diagnostics or ledger data.
+      throw new Error("Could not save this decision. Refresh the label queue before trying again.");
+    }
   }
 
   function decideClassification(input: Record<string, unknown>) {
     const { token, action } = proposalDecision(input);
     const status = action === "approve" ? "approved" : "rejected";
-    try {
-      return atomic(() => {
-        const item = db.prepare(`SELECT ${labelColumns} FROM classification_proposals WHERE token = ?`).get(token) as LabelProposal | undefined;
-        if (!item || item.generation !== generation()) throw new AccountsError("That label suggestion is no longer available. Refresh the label queue.");
-        if (item.status === status) return { status }; // A lost response can be retried, without another write.
-        if (item.status !== "pending") throw new AccountsError("That label suggestion has already been decided. Refresh the label queue.");
-        const row = labelTarget.get(item.transactionId) as LabelTarget | undefined;
-        if (!row || row.revision !== item.revision) throw labelStale();
-        if (action === "approve") {
-          const after = proposedFields(row, JSON.parse(item.patch), row.amountIn);
-          const update = db.prepare(`UPDATE transactions ${setClassification}, provenance = 'approved' WHERE id = ? AND revision = ?`);
-          if (update.run(...fieldsValues(after), item.transactionId, item.revision).changes !== 1) throw labelStale();
-        }
-        const done = db.prepare("UPDATE classification_proposals SET status = ?, patch = NULL WHERE token = ? AND status = 'pending'");
-        if (done.run(status, token).changes !== 1) throw labelStale();
-        return { status };
-      });
-    } catch (error) {
-      if (error instanceof AccountsError) throw error;
-      // Let the API log a server error, without passing through SQLite diagnostics or ledger data.
-      throw new Error("Could not save this decision. Refresh the label queue before trying again.");
-    }
+    return saveLabelDecision(() => {
+      const item = findLabel.get(token) as LabelProposal | undefined;
+      if (!item || item.generation !== generation()) throw new AccountsError("That label suggestion is no longer available. Refresh the label queue.");
+      if (item.status === status) return { status }; // A lost response can be retried, without another write.
+      if (item.status !== "pending") throw new AccountsError("That label suggestion has already been decided. Refresh the label queue.");
+      applyLabelDecision(item, status);
+      return { status };
+    });
+  }
+
+  function approveClassificationList(input: Record<string, unknown>) {
+    const reviewed = labelBulkDecision(input);
+    return saveLabelDecision(() => {
+      const current = generation();
+      const { refs, snapshot } = labelPlan(current);
+      if (reviewed !== snapshot) throw new StaleLabelSnapshot();
+      for (const ref of refs) {
+        const item = findLabel.get(ref.token) as LabelProposal | undefined;
+        if (!item || item.status !== "pending" || item.generation !== current || item.position !== ref.position ||
+          item.transactionId !== ref.transactionId || item.revision !== ref.revision) throw new StaleLabelSnapshot();
+        applyLabelDecision(item, "approved");
+      }
+      return { status: "approved" as const, approved: refs.length };
+    });
   }
 
   function insertRule(matchMode: MatchMode, scope: readonly [number, number], matcher: string, exampleId: number, fields: Fields, paused: number) {
@@ -760,7 +818,8 @@ export function openAccountsStore(dir: string) {
   }
 
   return { path, accounts, checkImportAccount, previewImport, previewBatchImport, commitImport, commitBatchImport,
-    ledger, reportRows, queueClassification, reviewClassification, decideClassification, draftRules, applyRules,
+    ledger, reportRows, queueClassification, reviewClassification, reviewClassificationList, decideClassification, approveClassificationList,
+    draftRules, applyRules,
     editPreview, edit, rules, rulePreview, editRule, pauseRule, reset,
     close: () => db.close() };
 }

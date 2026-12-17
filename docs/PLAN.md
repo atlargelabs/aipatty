@@ -341,7 +341,8 @@ from a release that predates `/upgrade`, which is one more manual deploy. See
    On direct request, connected chat can run bounded, read-only SQL on the ledger tables without a second confirmation.
    Original bank details and merchant fields can reach the model and chat history. Chat can write label suggestions
    to a durable private queue or stage bounded rule batches separately. Only approval in private Accounts changes
-   transactions or saved rules; label suggestions are approved or rejected one at a time.
+   transactions or saved rules. Review up to 1,000 actionable labels together, with individual decisions or Approve all
+   guarded by the reviewed list; rule approval remains separate.
    Separate [chat attachment instructions](ACCOUNTS-APP.md#in-accounts-connected-chat)
    require explicit, informed permission for a specific file and task. No OCR, bank integration, scheduled imports,
    transfer matching, FX, or accounting system. Back up the app's SQLite file separately.

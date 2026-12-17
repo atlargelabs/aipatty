@@ -11,6 +11,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startApi } from "../src/api.ts";
 import { proposalIdSelect } from "../src/apps/accounts/proposal.ts";
+import { openAccountsStore } from "../src/apps/accounts/store.ts";
 import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
@@ -19,7 +20,7 @@ import { forkPromptEntryKind, messageText, piRunApiPath, piRunInspectionHeader, 
 import { createScheduleTask, scheduling } from "../src/schedules.ts";
 import { brandStylePath } from "../src/web/brand.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
-import { accountsSqlAvailable, fixtureProposalId } from "./fixtures/accounts-sql.ts";
+import { accountsSqlAvailable, fixtureProposalId, importLedgerRows } from "./fixtures/accounts-sql.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { fauxPages, pagesBrowserFixture } from "./fixtures/pages.ts";
 import { endTool, jsonLine, jsonLines, proseEvent, startTool, toolResultEvent, viewChild, viewJob, viewRun } from "./fixtures/pi-run-view.ts";
@@ -3492,7 +3493,7 @@ test("Accounts on a phone imports, learns from selected rows, and charts a later
   assert.deepEqual(browser.errors, []);
 });
 
-test("Accounts reviews labels one at a time on mobile, separately from a mixed rule batch", { skip: !chrome, timeout: 60_000 }, async t => {
+test("Accounts reviews individual labels on mobile, separately from a mixed rule batch", { skip: !chrome, timeout: 60_000 }, async t => {
   const models = createModels(), faux = fauxProvider();
   models.setProvider(faux.provider);
   const dir = await fixture(t);
@@ -3534,8 +3535,8 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
     ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id IN (1, 2) ORDER BY t.id LIMIT 2` }, "demo-sql")).rows.flat()
     : [1, 2].map(rowId => fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), rowId));
   const changes = [{ id: exampleIds[0], kind: "transfer", category: null, subcategory: null, merchant: "<em>New example</em>" }];
-  const first = await turn("accounts_propose_classification", { changes, includeClassified: true }, "demo-first");
-  await turn("accounts_propose_classification", { changes: [{ id: exampleIds[1], kind: "income", category: "Income", subcategory: "Other" }] }, "demo-second");
+  const first = await turn("accounts_propose_classification", { changes: [{ id: exampleIds[1], kind: "income", category: "Income", subcategory: "Other" }] }, "demo-first");
+  await turn("accounts_propose_classification", { changes, includeClassified: true }, "demo-second");
   const browser = await openBrowser(t);
   await browser.viewport(375, 780);
   const requests = await browser.watchRequests();
@@ -3546,41 +3547,46 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
   await until(() => browser.evaluate<boolean>("location.pathname === '/apps/accounts/' && document.querySelector('#startup')?.hidden"));
   assert.equal(await browser.evaluate("document.querySelector('#chat-link').getAttribute('href')"), `/#${side.id}`);
   await activate(browser, ".accounts-header nav a[href='#proposals']");
-  const { evaluate, hasText } = accountsEditorControls(browser);
-  await hasText("label-item", "After approval");
+  const { evaluate, hasText, wait } = accountsEditorControls(browser);
+  const label = (id: number) => `#label-rows [data-row-id="${id}"]`;
+  const decision = (id: number, action: "Approve" | "Reject") => `${label(id)} button[aria-label="${action} label for transaction #${id}"]`;
+  await hasText("approve-all-labels", "Approve all (2)");
   await hasText("label-counts", "2 pending · 0 approved · 0 rejected");
-  await hasText("label-item", "Money out");
-  await hasText("label-item", "already classified or Operator-approved");
-  const cells = await evaluate<string[][]>("Array.from(document.querySelectorAll('.proposal-comparison > div'), cell => Array.from(cell.children, item => item.textContent))");
-  assert.deepEqual(cells, [["Before", "Kind: Expense", "Category: Household", "Subcategory: Other", "Merchant: <b>Old example</b>", "Provenance: Operator-approved"],
-    ["After approval", "Kind: Transfer / card repayment", "Category: —", "Subcategory: —", "Merchant: <em>New example</em>", "Provenance: Operator-approved"]]);
-  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('#label-item button'), b => b.textContent)"), ["Approve", "Reject"]);
-  assert.equal(await evaluate("document.querySelector('#label-item .proposal-card > .bank-details').textContent"), "Fixture statement text");
-  assert.equal(await evaluate("document.querySelector('#label-item b, #label-item em') === null"), true);
+  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('#label-rows li'), row => row.dataset.rowId)"), ["2", "1"]);
+  await activate(browser, `${label(1)} summary`);
+  await hasText("label-rows", "Merchant: <b>Old example</b>");
+  const reviewLabels = await evaluate<string>(`document.querySelector(${JSON.stringify(label(1))}).innerText`);
+  for (const expected of ["Money out", "Example account · 2026-01-12", "Fixture statement text", "Current labels", "Provenance: Operator-approved",
+    "Category: Household", "Subcategory: Other", "Proposed: Transfer / card repayment", "Merchant: <em>New example</em>", "Changes existing labels"]) {
+    assert.ok(reviewLabels.includes(expected), expected);
+  }
+  assert.equal(await evaluate("document.querySelector('#label-rows b, #label-rows em') === null"), true);
   assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
   assert.equal((await request("transactions/1")).row.merchant, "<b>Old example</b>");
   const untouched = (await request("transactions/2")).row;
-  // Simulate a rapid second tap on the replacement button, even if the browser reports detail=1.
+  // Simulate a rapid second tap on a surviving row even if the browser reports detail=1.
   await evaluate(`{
-    const list = document.getElementById('label-item');
+    const list = document.getElementById('label-rows');
     new MutationObserver((_, watcher) => {
-      if (!list.querySelector('h4')?.textContent.includes('Transaction #2')) return;
+      if (list.children.length !== 1) return;
       watcher.disconnect();
-      list.querySelector('#approve-label').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+      list.querySelector('button').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
     }).observe(list, { childList: true });
   }`);
-  await activate(browser, "#approve-label");
+  await activate(browser, decision(1, "Approve"));
+  await hasText("label-counts", "1 pending · 1 approved · 0 rejected");
   await hasText("label-status", "Transaction label approved");
-  await hasText("label-item", "<b>Second statement text</b>");
-  await hasText("label-item", "Money in");
-  assert.equal(await evaluate("document.activeElement === document.querySelector('#label-item h4')"), true);
+  await hasText("label-rows", "<b>Second statement text</b>");
+  await hasText("label-rows", "Money in");
+  assert.equal(await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(`${label(2)} h4`)})`), true);
   await browser.key("Enter");
   assert.deepEqual((await request("transactions/2")).row, untouched);
+  await browser.navigate("about:blank");
   await browser.navigate(`${accounts}#proposals`); // New document, same durable queue.
   await hasText("label-counts", "1 pending · 1 approved · 0 rejected");
-  await hasText("label-item", "<b>Second statement text</b>");
+  await hasText("label-rows", "<b>Second statement text</b>");
   await browser.emulateTouch();
-  await touchButton(browser, "#reject-label");
+  await touchButton(browser, decision(2, "Reject"));
   await hasText("label-counts", "0 pending · 1 approved · 1 rejected");
   await hasText("label-status", "No pending label suggestions");
   assert.deepEqual((await request("transactions/2")).row, untouched);
@@ -3596,6 +3602,7 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
     "2026-02-01,<b>Fixture Market</b>,-5,market-anchor", "2026-02-01,Fixture Cafe 1,-7,cafe-anchor",
     "2026-02-01,Fixture Payroll,10,payroll-anchor", "2026-02-02,<b>Fixture Market</b>,-6,market-protected",
     ...Array.from({ length: 26 }, (_, i) => `2001-02-01,Fixture Cafe ${i + 10},-7,cafe-${i}`),
+    "2026-02-03,Fixture recovery row,-2,recovery-example",
   ]);
   const protectedRow = await request("transactions/6");
   await request("transactions/6", "PUT", { token: protectedRow.token, kind: "unassigned" });
@@ -3621,12 +3628,39 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
   assert.deepEqual((await request("rules?matchModes=all")).rows, []);
   assert.equal((await request("transactions/3")).row.kind, "unassigned");
 
+  const recoveryId = fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), 33);
+  await turn("accounts_propose_classification", { changes: [{ id: recoveryId, kind: "transfer" }] }, "recovery-label");
+  await activate(browser, "#refresh-labels");
+  await hasText("approve-all-labels", "Approve all (1)");
+  // The actual private POST commits, but its reply never reaches the decision handler.
+  await evaluate(`{
+    const realFetch = window.fetch.bind(window);
+    window.fetch = async (path, options) => {
+      const response = await realFetch(path, options);
+      if (path.endsWith('/api/classification-proposals') && options.method === 'POST' && response.ok) {
+        window.fetch = realFetch;
+        await response.json();
+        throw new TypeError('Synthetic lost label reply');
+      }
+      return response;
+    };
+  }`);
+  await activate(browser, "#approve-all-labels");
+  await hasText("label-status", "refresh to see whether your changes were saved");
+  assert.equal(await evaluate("document.getElementById('approve-all-labels').disabled"), true);
+  assert.equal((await request("transactions/33")).row.revision, 1);
+  assert.equal((await request("proposals")).proposal.token, proposal.token, "a bulk label decision never acts on the pending rule batch");
+  assert.deepEqual((await request("rules?matchModes=all")).rows, []);
+  await activate(browser, "#refresh-labels");
+  await hasText("label-counts", "0 pending · 2 approved · 1 rejected");
+  assert.equal((await request("transactions/33")).row.revision, 1, "recovery does not repeat the write");
+
   await turn("accounts_propose_classification", { changes: [
     { id: ids[0], ...fields }, { id: ids[2], kind: "income", merchant: "Example payroll" },
   ] }, "rule-lane-labels");
   await activate(browser, "#refresh-labels");
-  await hasText("label-item", "<b>Fixture Market</b>");
-  await hasText("label-counts", "2 pending · 1 approved · 1 rejected · 0 outdated");
+  await hasText("label-rows", "<b>Fixture Market</b>");
+  await hasText("label-counts", "2 pending · 2 approved · 1 rejected · 0 outdated");
   await activate(browser, "#refresh-proposal");
   await hasText("proposal-rows", "Existing rows to classify as Automatic: 28 · New active rules to save: 2");
   const review = await evaluate<string>("document.getElementById('proposal-rows').innerText");
@@ -3649,8 +3683,8 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
   await hasText("proposal-rows", "Existing rows to classify as Automatic: 29 · New active rules to save: 2");
   await activate(browser, "#approve-proposal");
   await hasText("proposal-status", "Rule batch approved");
-  await hasText("label-item", "Fixture Payroll");
-  await hasText("label-counts", "1 pending · 1 approved · 1 rejected · 1 outdated");
+  await hasText("label-rows", "Fixture Payroll");
+  await hasText("label-counts", "1 pending · 2 approved · 1 rejected · 1 outdated");
   assert.equal(await evaluate("document.querySelector('#approve-proposal').textContent"), "Approve entire rule batch");
   const actual = (await request("ledger")).rows;
   assert.equal(actual.filter((row: { provenance: string }) => row.provenance === "automatic").length, 29);
@@ -3660,14 +3694,86 @@ test("Accounts reviews labels one at a time on mobile, separately from a mixed r
   // A manual save in another client after the tab rendered the item invalidates even a Reject.
   const changed = await request("transactions/5");
   await request("transactions/5", "PUT", { token: changed.token, kind: "unassigned" });
-  await activate(browser, "#reject-label");
+  await activate(browser, decision(5, "Reject"));
   await hasText("label-status", "This label suggestion is outdated. No changes were made.");
-  assert.equal(await evaluate("document.querySelector('#label-item button') === null"), true);
+  assert.equal(await evaluate("document.querySelectorAll('#label-rows button:enabled').length"), 0);
   await activate(browser, "#refresh-labels");
-  await hasText("label-counts", "0 pending · 1 approved · 1 rejected · 2 outdated");
-  await hasText("label-status", "Outdated suggestions are skipped");
+  await hasText("label-counts", "0 pending · 2 approved · 1 rejected · 2 outdated");
+  await hasText("label-scope", "Outdated suggestions are skipped");
+  await wait("document.querySelector('#label-scroll').hidden && document.querySelector('#approve-all-labels').disabled");
   assert.ok(requests.filter(url => url.includes("/api/proposals")).every(url => url === `${accounts}api/proposals`));
-  assert.ok(requests.filter(url => url.includes("/api/classification-proposals")).every(url => url === `${accounts}api/classification-proposals`));
+  assert.ok(requests.filter(url => url.includes("/api/classification-proposals")).every(url =>
+    ["", "?view=list"].some(query => url === `${accounts}api/classification-proposals${query}`)));
+  assert.deepEqual(browser.errors, []);
+});
+
+test("Accounts shows the entire 1,000-label list and touch Approve all requires a fresh review after another client edits", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t), accountsDir = join(dir, "apps", "accounts");
+  await mkdir(accountsDir, { recursive: true });
+  const description = `<b>${"SyntheticLongDescription".repeat(35)}</b>`;
+  const store = openAccountsStore(accountsDir);
+  try {
+    importLedgerRows(store, Array.from({ length: 1_000 }, (_, i) =>
+      `2026-03-11,${i === 998 ? description : `Fixture row ${i + 1}`},Card,-1.25,large-fixture-${i}`));
+    const prefix = fixtureProposalId(store.path, 1).slice(0, -1);
+    store.queueClassification({ changes: Array.from({ length: 1_000 }, (_, i) => ({ id: prefix + (i + 1), kind: "transfer", merchant: "Example merchant" })) });
+  } finally { store.close(); }
+  const host = await openHost(fauxConfig(dir));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const origin = `http://127.0.0.1:${api.port}`, accounts = `${origin}/apps/accounts/`;
+  const getRow = async (id: number) => (await (await fetch(`${accounts}api/transactions/${id}`)).json()).row;
+  const browser = await openBrowser(t);
+  const { evaluate, hasText, wait } = accountsEditorControls(browser);
+  const requests = await browser.watchRequests();
+  await browser.viewport(1_280, 800);
+  await browser.navigate(`${accounts}#proposals`);
+  await hasText("approve-all-labels", "Approve all (1,000)");
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#label-rows > li'), row => Number(row.dataset.rowId))`),
+    Array.from({ length: 1_000 }, (_, i) => i + 1));
+  assert.equal(await evaluate(`{
+    const list = document.getElementById('label-scroll');
+    list.scrollHeight > 1_000 && list.clientHeight < 800;
+  }`), true);
+  assert.equal(requests.filter(url => url === `${accounts}api/classification-proposals?view=list`).length, 1, "one bounded GET, not one request per row");
+  for (const [width, height] of [[1_280, 800], [568, 320], [320, 720]]) {
+    await browser.viewport(width, height);
+    assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+  }
+  await browser.emulateTouch();
+  await activate(browser, '[data-row-id="999"] summary');
+  await hasText("label-rows", description);
+  assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
+  await touchButton(browser, 'button[aria-label="Reject label for transaction #998"]');
+  await hasText("label-counts", "999 pending · 0 approved · 1 rejected");
+  assert.equal(await evaluate(`document.querySelector('[data-row-id="999"] details').open &&
+    document.getElementById('label-scroll').scrollTop > 1_000`), true, "a row decision preserves expanded details and place in the list");
+  assert.equal((await getRow(998)).revision, 0);
+
+  const editUrl = `${accounts}api/transactions/11`;
+  const { token } = await (await fetch(editUrl)).json();
+  const edited = await fetch(editUrl, { method: "PUT", headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ token, kind: "unassigned" }) });
+  assert.equal(edited.status, 200);
+  // Deliberate second tap (the first pointer grace window was for rejecting #998).
+  await sleep(520);
+  await touchButton(browser, "#approve-all-labels");
+  await hasText("label-status", "The reviewed label list is no longer current. No changes were made");
+  assert.equal(await evaluate("document.getElementById('approve-all-labels').disabled"), true);
+  assert.equal((await getRow(1)).revision, 0);
+  await activate(browser, "#refresh-labels");
+  await hasText("approve-all-labels", "Approve all (998)");
+  await wait("!document.getElementById('approve-all-labels').disabled");
+  assert.equal((await getRow(999)).revision, 0, "refresh does not retry automatically");
+  await sleep(520);
+  await touchButton(browser, "#approve-all-labels");
+  await hasText("label-status", "Approved 998 transaction labels. No pending label suggestions.");
+  await hasText("label-counts", "0 pending · 998 approved · 1 rejected · 1 outdated");
+  assert.equal(await evaluate("document.getElementById('label-scroll').hidden && document.activeElement.id === 'refresh-labels'"), true);
+  const approved = await getRow(999);
+  assert.deepEqual([approved.details, approved.kind, approved.revision, approved.provenance], [description, "transfer", 1, "approved"]);
+  assert.equal((await getRow(11)).kind, "unassigned");
+  assert.equal((await getRow(998)).revision, 0);
   assert.deepEqual(browser.errors, []);
 });
 

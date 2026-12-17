@@ -5,7 +5,8 @@ import { maxRulePattern } from "./rule-pattern.ts";
 import type { AccountsStore } from "./store.ts";
 
 const transactionRef = /^tx_([a-f0-9]{32})_([1-9][0-9]{0,4})$/u;
-export const maxProposalRows = 250;
+// Both the per-call staging limit and the actionable queue/review-window limit.
+export const maxProposalRows = 1_000;
 export const maxProposalRules = 10;
 export const ruleProposalSampleSize = 5;
 export const proposalLifetimeSeconds = 10 * 60;
@@ -110,6 +111,17 @@ export function proposalDecision(input: Record<string, unknown>) {
     throw new AccountsError("Choose Approve or Reject in the Accounts app.");
   }
   return { token, action };
+}
+
+export class StaleLabelSnapshot extends AccountsError {
+  constructor() { super("The reviewed label list is no longer current. No changes were made by this request. Refresh the label queue and review it before approving again."); }
+}
+
+export function labelBulkDecision(input: Record<string, unknown>) {
+  if (Object.keys(input).length !== 2 || input.action !== "approve-all" || typeof input.snapshot !== "string" || !/^[a-f0-9]{64}$/u.test(input.snapshot)) {
+    throw new AccountsError("Choose Approve all from the reviewed transaction label list in Accounts.");
+  }
+  return input.snapshot;
 }
 
 export function accountsProposals(store: AccountsStore, now = () => performance.now()) {
