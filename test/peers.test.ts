@@ -289,7 +289,7 @@ test("the real Responses adapter serializes the peer envelope and current identi
   const operator = await api.call<{ submissionId: SubmissionId }>(api.path(target.id, "/messages"), "POST", { content: copied });
   assert.equal(operator.status, 202);
   assert.equal((await (await host.harness.submission(operator.body.submissionId, ctx))!.wait(ctx)).status, "done");
-  const spacedCopy = "  " + copied.replace("\n", " \t\r\n");
+  const spacedCopy = "\u0085\u200b \t\u2028\u0085  " + copied.replace("\n", " \t\r\n");
   const scheduled = await host.submit(target, { type: "input", content: spacedCopy, entry: { kind: scheduledEntryKind } });
   assert.equal((await scheduled.wait(ctx)).status, "done");
   const inline = "Explain the label Branch peer message (JSON): in this text.";

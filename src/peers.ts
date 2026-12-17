@@ -56,9 +56,16 @@ export function peerDraft(taskId: TaskId, data: PeerInput): InputSubmissionDraft
   };
 }
 
-// Match the first nonblank line as a whole, including copied headings with indentation or trailing
-// whitespace. A mention in prose or inside a tool argument is not a peer header.
-const startsFrame = (text: string) => text.trimStart().split(/[\n\r\u0085\u2028\u2029]/u, 1)[0].trim() === peerFrame;
+// Match the first nonblank line as a whole. Use one set of line breaks for both skipping blank
+// lines and finding the heading (including NEL, which JS trim() does not treat as whitespace).
+// Normalize lookalikes only for rejecting copies; genuine envelopes are bound to stored entries.
+function startsFrame(text: string): boolean {
+  for (const [line] of text.matchAll(/[^\n\v\f\r\u0085\u2028\u2029]+/gu)) {
+    const heading = line.normalize("NFKC").replace(/\p{Cf}/gu, "").trim().replace(/\s+/gu, " ");
+    if (heading) return heading.toLowerCase() === peerFrame.toLowerCase();
+  }
+  return false;
+}
 const isUser = (message: Message): message is UserMessage => message.role === "user";
 const looksLikePeer = (message: UserMessage) => typeof message.content === "string" ? startsFrame(message.content)
   : message.content.some(part => part.type === "text" && startsFrame(part.text));
