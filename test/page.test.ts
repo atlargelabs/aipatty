@@ -160,7 +160,7 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
     },
     timezone: (timezoneId: string) => send("Emulation.setTimezoneOverride", { timezoneId }),
     locale: (locale: string) => send("Emulation.setLocaleOverride", { locale }),
-    emulateTouch: () => send("Emulation.setTouchEmulationEnabled", { enabled: true }),
+    emulateTouch: (enabled = true) => send("Emulation.setTouchEmulationEnabled", { enabled }),
     async touch(x: number, y: number) {
       await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
       await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
@@ -172,8 +172,8 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       await send("Input.dispatchKeyEvent", { type: "keyUp", ...params });
     },
     /** Press or release the left mouse button at a point of the page, as a person's click does in two steps. */
-    mouse: (type: "mousePressed" | "mouseReleased", x: number, y: number) =>
-      send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }),
+    mouse: (type: "mousePressed" | "mouseReleased", x: number, y: number, clickCount = 1) =>
+      send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount }),
   };
 }
 
@@ -3213,12 +3213,14 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   assert.equal(await browser.evaluate(focusedUp), true);
   await activate(browser, action(staticPage, "down"));
   await order(longPath, htmlPath, jsPath);
+  await activate(browser, action(jsPage, "up"));
+  await order(longPath, jsPath, htmlPath);
 
   await browser.viewport(320, 650);
   await browser.emulateTouch();
   await browser.navigate(`${base + pagesPath}/`);
-  await order(longPath, htmlPath, jsPath);
-  await checkBounds(longPage, jsPage);
+  await order(longPath, jsPath, htmlPath);
+  await checkBounds(longPage, staticPage);
   assert.equal(await browser.evaluate(`document.fonts.ready.then(() => {
     const title = document.querySelector('#page-list a');
     const range = document.createRange();
@@ -3227,13 +3229,33 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
       && Array.from(document.querySelectorAll('#page-list :is(a, button)'), el => el.getBoundingClientRect())
         .every(({ width, height, left, right }) => width >= 44 && height >= 44 && left >= 0 && right <= innerWidth);
   })`), true, "narrow touch layout wraps a long unbroken title, fits controls, and has no horizontal scroll");
-  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('.mode-short[aria-hidden="true"]')].map(mode => mode.innerText)`), ["HTML", "HTML", "JS"]);
-  await browser.evaluate(`window.confirm = () => { throw new Error('Pages deletion must not ask for confirmation'); };
-    document.querySelector(${JSON.stringify(action(jsPage, "trash"))}).focus();`);
-  await touchButton(browser, action(jsPage, "trash"));
+  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('.mode-short[aria-hidden="true"]')].map(mode => mode.innerText)`), ["HTML", "JS", "HTML"]);
+
+  await browser.viewport(1040, 680);
+  await browser.emulateTouch(false);
+  const [x, y] = await browser.evaluate<[number, number]>(`(() => {
+    window.confirm = () => { throw new Error('Pages deletion must not ask for confirmation'); };
+    window.deleteRequests = 0;
+    const originalFetch = fetch;
+    window.fetch = (url, options) => {
+      if (options?.method === 'DELETE') window.deleteRequests++;
+      return originalFetch(url, options);
+    };
+    document.addEventListener('click', event => {
+      if (event.detail === 2) window.repeatTarget = event.target.closest('button[data-action="trash"]')?.closest('li').dataset.page;
+    });
+    const { left, top, width, height } = document.querySelector(${JSON.stringify(action(jsPage, "trash"))}).getBoundingClientRect();
+    return [left + width / 2, top + height / 2];
+  })()`);
+  await browser.mouse("mousePressed", x, y);
+  await browser.mouse("mouseReleased", x, y);
   await order(longPath, htmlPath);
   assert.match(await browser.evaluate<string>(status), /Page deleted/);
   assert.equal(await browser.evaluate(`document.activeElement.getAttribute('href')`), htmlPath, "focus moves to a nearby title after deletion");
+  await browser.mouse("mousePressed", x, y, 2);
+  await browser.mouse("mouseReleased", x, y, 2);
+  assert.deepEqual(await browser.evaluate("[window.repeatTarget, window.deleteRequests]"), [staticPage.id, 1],
+    "the second click of the same gesture must not delete the row that moved under the pointer");
   await checkBounds(longPage, staticPage);
   assert.equal((await fetch(base + jsPath)).status, 404);
   await browser.navigate(base + pagesPath);

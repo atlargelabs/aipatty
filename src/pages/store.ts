@@ -50,13 +50,13 @@ export function openPagesStore(path: string) {
     const needsFlatten = db.prepare(`SELECT 1 FROM pages GROUP BY section, position
       HAVING section <> ? OR COUNT(*) > 1 LIMIT 1`);
     if (needsFlatten.get(librarySection)) {
-      db.exec(`
+      db.prepare(`
         WITH ordered AS MATERIALIZED (
           SELECT id, ROW_NUMBER() OVER (ORDER BY section, position, id) - 1 AS position FROM pages
         )
-        UPDATE pages SET section = ${librarySection}, position = ordered.position
+        UPDATE pages SET section = ?, position = ordered.position
         FROM ordered WHERE pages.id = ordered.id;
-      `);
+      `).run(librarySection);
     }
 
     const insertPage = db.prepare(`INSERT INTO pages (id, title, mode, html, section, position)

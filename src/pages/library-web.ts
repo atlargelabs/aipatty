@@ -8,7 +8,7 @@ let busy = false;
 type Direction = "up" | "down";
 type Change = { action: "step"; id: string; direction: Direction } | { id: string };
 
-function button(icon: Direction | "trash", label: string, click: () => void) {
+function button(icon: Direction | "trash", label: string, click: (event: MouseEvent) => void) {
   const element = document.createElement("button");
   element.type = "button";
   element.dataset.action = icon;
@@ -48,7 +48,10 @@ function draw(pages: PageDetails[]) {
     const down = step("down");
     up.disabled = index === 0;
     down.disabled = index === pages.length - 1;
-    const remove = button("trash", `Delete ${title}`, () => void update({ id }));
+    const remove = button("trash", `Delete ${title}`, event => {
+      // After a fast DELETE, the next row can be under the second click of the same gesture.
+      if (event.detail <= 1) void update({ id });
+    });
     remove.classList.add("danger");
     actions.append(up, down, remove);
     row.append(link, badge, actions);
