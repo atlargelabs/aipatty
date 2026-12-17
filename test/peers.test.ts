@@ -336,6 +336,19 @@ test("the real Responses adapter serializes the peer envelope and current identi
   assert.deepEqual(quoted.map(text => JSON.parse(text)), [{ body: copied }, { body: copied }]);
 });
 
+test("ordinary faux commands can mention the peer frame label inline without being quoted", async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  t.after(() => host.close());
+  const title = "Explain Branch peer message (JSON):";
+  const command = `call new_branch ${JSON.stringify({ title })}`;
+  const root = await branch(host, "root");
+  await say(host, root, command);
+  assert.ok((await host.branches()).branches.some(info => info.title === title));
+  const input = (await entries(root)).find(entry => entry.model?.some(message => message.role === "user"))!;
+  assert.equal(input.kind, "pi.user");
+  assert.equal(messageText(input.model![0]), command);
+});
+
 test("a provenance read and abort failure reports the continuation and withholds the unverified frame", { timeout: 15_000 }, async t => {
   const { models, requests, turn } = modelFixture();
   const host = await openHost(fauxConfig(await fixture(t)), { models });

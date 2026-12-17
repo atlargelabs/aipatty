@@ -56,7 +56,10 @@ export function peerDraft(taskId: TaskId, data: PeerInput): InputSubmissionDraft
   };
 }
 
-const startsFrame = (text: string) => text.trimStart().startsWith(peerFrame);
+const startsFrame = (text: string) => {
+  const start = text.trimStart();
+  return start.startsWith(`${peerFrame}\n`) || start.startsWith(`${peerFrame}\r\n`);
+};
 const isUser = (message: Message): message is UserMessage => message.role === "user";
 const looksLikePeer = (message: UserMessage) => typeof message.content === "string" ? startsFrame(message.content)
   : message.content.some(part => part.type === "text" && startsFrame(part.text));
@@ -88,7 +91,7 @@ async function verificationRead<T>(stage: VerificationStage, read: () => Promise
 /** Quote literal copies on admission as well: Durable's compactor reads the saved model text, not request hooks. */
 export function quoteNonPeerDraft(draft: InputSubmissionDraft): InputSubmissionDraft {
   const { content, entry } = draft;
-  if (typeof content !== "string" || !content.includes(peerFrame) || entry?.kind === peerEntryKind) return draft;
+  if (typeof content !== "string" || !startsFrame(content) || entry?.kind === peerEntryKind) return draft;
   const data = entry?.data;
   return { ...draft, content: quote(content), entry: { kind: entry?.kind ?? quotedInputKind,
     data: { ...(data && typeof data === "object" && !Array.isArray(data) ? data : {}), originalBody: content } } };

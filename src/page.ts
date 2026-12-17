@@ -776,6 +776,19 @@ function connect(id) {
 let branchListRequest = 0;
 let branchListApplied = 0;
 let pendingBranchLink = null;
+function reportUnavailableBranchLink(id) {
+  const unavailable = "Branch #" + id + " is not available.";
+  notice(unavailable);
+  // An archived source still has a by-ID history. The normal sidebar and selection stay unchanged.
+  const readById = " To read its history, run: aipatty branches read " + id;
+  void api("/api/conversations/" + id + "?limit=1", { signal: AbortSignal.timeout(branchRequestMs) }).then(({ branch }) => {
+    if (branch?.archived && $("notice").textContent === unavailable) notice("Branch #" + id + " is archived." + readById);
+  }, error => {
+    if (error.status !== 404 && $("notice").textContent === unavailable) {
+      notice(unavailable + " Could not check whether it is archived." + readById);
+    }
+  });
+}
 async function refreshBranches() {
   const request = ++branchListRequest;
   const { branches, totalCost } = await api("/api/branches");
@@ -795,17 +808,7 @@ async function refreshBranches() {
     if (request > afterRequest) {
       pendingBranchLink = null;
       if (branches.some(branch => branch.id === id)) return selectBranch(id);
-      const unavailable = "Branch #" + id + " is not available.";
-      notice(unavailable);
-      // An archived source still has a by-ID history. The normal sidebar and selection stay unchanged.
-      const readById = " To read its history, run: aipatty branches read " + id;
-      void api("/api/conversations/" + id + "?limit=1", { signal: AbortSignal.timeout(branchRequestMs) }).then(({ branch }) => {
-        if (branch?.archived && $("notice").textContent === unavailable) notice("Branch #" + id + " is archived." + readById);
-      }, error => {
-        if (error.status !== 404 && $("notice").textContent === unavailable) {
-          notice(unavailable + " Could not check whether it is archived." + readById);
-        }
-      });
+      reportUnavailableBranchLink(id);
     }
   }
   if (app.branch !== null && !current()) await leaveArchivedBranch();
@@ -1081,7 +1084,9 @@ guard(async () => {
   await loadModels();
   await refreshBranches();
   const id = Number(location.hash.slice(1));
-  await selectBranch(app.branches.some(branch => branch.id === id) ? id : rootId);
+  const listed = app.branches.some(branch => branch.id === id);
+  await selectBranch(listed ? id : rootId);
+  if (!listed && Number.isSafeInteger(id) && id > 0) reportUnavailableBranchLink(id);
   setInterval(() => { refreshBranches().catch(() => {}); }, 10000);
 })();
 `;

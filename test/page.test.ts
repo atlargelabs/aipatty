@@ -925,6 +925,14 @@ test("phone branch roles are literal snapshots and peer links navigate by exact 
   assert.ok(archived.includes(`aipatty branches read ${first}`));
   assert.equal(await browser.evaluate("location.hash"), child.hash);
 
+  // A direct URL (including from a separately opened tab) shows the same guidance on startup.
+  const sourceUrl = await browser.evaluate<string>(`document.querySelector(${JSON.stringify(peer(0))}).href`);
+  await browser.navigate("about:blank");
+  await browser.navigate(sourceUrl);
+  await on(main, "Main", "Collect the garden notes here.");
+  assert.equal(await until(() => browser.evaluate<string>("document.querySelector('#notice').textContent"),
+    text => text.includes("is archived")), archived);
+
   // Simulate a lost response after the synthetic server receives the write: the modal must become dismissible,
   // and it must not suggest blindly creating a second branch. Speed up only the branch dialog's request deadline.
   await browser.evaluate(`window.realDeadline = AbortSignal.timeout;
