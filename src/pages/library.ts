@@ -53,6 +53,7 @@ main { max-width: var(--content-width); margin: 12px auto; padding-inline: 16px;
 .page-actions .danger:enabled:not([aria-disabled]):hover { background: var(--danger-fill); }
 .page-actions .icon-button:disabled { opacity: .38; }
 .page-actions .icon-button[aria-disabled] { opacity: .62; cursor: wait; }
+.page-actions .icon-button[aria-disabled]:hover { background: transparent; }
 .page-actions .icon-button:focus-visible { outline-offset: -2px; }
 @media (max-width: 600px), (any-pointer: coarse) {
   .page-actions .icon-button { width: 44px; height: 44px; }
