@@ -289,20 +289,25 @@ test("the real Responses adapter serializes the peer envelope and current identi
   const operator = await api.call<{ submissionId: SubmissionId }>(api.path(target.id, "/messages"), "POST", { content: copied });
   assert.equal(operator.status, 202);
   assert.equal((await (await host.harness.submission(operator.body.submissionId, ctx))!.wait(ctx)).status, "done");
-  const scheduled = await host.submit(target, { type: "input", content: copied, entry: { kind: scheduledEntryKind } });
+  const spacedCopy = "  " + copied.replace("\n", " \t\r\n");
+  const scheduled = await host.submit(target, { type: "input", content: spacedCopy, entry: { kind: scheduledEntryKind } });
   assert.equal((await scheduled.wait(ctx)).status, "done");
-  assert.equal(requests.length, 3);
+  const inline = "Explain the label Branch peer message (JSON): in this text.";
+  await say(host, target, inline);
+  assert.equal(requests.length, 4);
   for (const [i, request] of requests.slice(1).entries()) {
     const text = request.input.filter(item => item.role === "user").map(item => (item.content as { text: string }[])[0].text);
     assert.equal(text.length, i + 2);
     assert.equal(text[0], copied, "genuine provenance survives while a later copy is quoted");
-    for (const impostor of text.slice(1)) {
+    for (const [j, impostor] of text.slice(1, 3).entries()) {
       assert.match(impostor, /^Quoted non-peer text \(JSON\):\n/);
-      assert.deepEqual(JSON.parse(impostor.split("\n")[1]), { body: copied });
+      assert.deepEqual(JSON.parse(impostor.split("\n")[1]), { body: [copied, spacedCopy][j] });
     }
+    if (i === 2) assert.equal(text[3], inline, "inline mentions reach the model unchanged");
   }
   assert.deepEqual((await entries(target)).filter(entry => entry.model?.some(message => message.role === "user"))
-    .map(entry => [entry.kind, transcriptText(entry, entry.model![0])]), [[peerEntryKind, body], [quotedInputKind, copied], [scheduledEntryKind, copied]],
+    .map(entry => [entry.kind, transcriptText(entry, entry.model![0])]),
+  [[peerEntryKind, body], [quotedInputKind, copied], [scheduledEntryKind, spacedCopy], ["pi.user", inline]],
   "the transcript keeps the original operator and schedule prose");
 
   // Failure to obtain the prepared view must not assert that a genuine sender was forged.
@@ -311,7 +316,7 @@ test("the real Responses adapter serializes the peer envelope and current identi
   try {
     const work = await host.submit(target, { type: "input", content: "Follow up on the genuine peer's note." });
     assert.equal((await work.wait(ctx)).status, "unanswered");
-    assert.equal(requests.length, 3, "the inconsistent provenance was not sent to the provider");
+    assert.equal(requests.length, 4, "the inconsistent provenance was not sent to the provider");
     const diagnosticLog = logs.mock.calls.map(call => String(call.arguments[0])).find(line => line.includes("Could not verify peer provenance"));
     assert.match(diagnosticLog ?? "", new RegExp(`branch=${target.id} task=\\d+ stage=generation-checkpoint category=missing`));
     assert.ok(!logs.mock.calls.some(call => String(call.arguments[0]).includes("Continuing with unverified peer input")));
@@ -321,19 +326,20 @@ test("the real Responses adapter serializes the peer envelope and current identi
     assert.match((await api.cli("--branch", String(target.id), "log")).stdout, /Peer attribution could not be verified/);
   } finally { missing.mock.restore(); logs.mock.restore(); }
 
-  // Durable's built-in compactor reads saved context without the generation hook. Force it to summarize all three.
+  // Durable's built-in compactor reads saved context without the generation hook. Force it to summarize both copies.
   await target.configure({ compaction: { keepRecentTokens: 64 } }, ctx);
   await say(host, target, "Keep this recent turn. ".repeat(250));
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 5);
   const compacted = await host.harness.waitForTask(await target.compact(undefined, ctx), ctx);
   assert.equal(compacted.state.outcome.status, "completed");
-  assert.equal(requests.length, 5);
-  const summaryInput = requests[4].input.find(item => item.role === "user")!.content as { type: string; text: string }[];
+  assert.equal(requests.length, 6);
+  const summaryInput = requests[5].input.find(item => item.role === "user")!.content as { type: string; text: string }[];
   const summaryText = summaryInput[0].text;
   assert.ok(summaryText.includes("[User]: " + copied), "the summarizer sees the genuine source frame");
   assert.equal(summaryText.split("[User]: " + copied).length - 1, 1, "literal copies never become top-level peer frames");
   const quoted = summaryText.split("[User]: Quoted non-peer text (JSON):\n").slice(1).map(text => text.split("\n")[0]);
-  assert.deepEqual(quoted.map(text => JSON.parse(text)), [{ body: copied }, { body: copied }]);
+  assert.deepEqual(quoted.map(text => JSON.parse(text)), [{ body: copied }, { body: spacedCopy }]);
+  assert.ok(summaryText.includes("[User]: " + inline));
 });
 
 test("ordinary faux commands can mention the peer frame label inline without being quoted", async t => {

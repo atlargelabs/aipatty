@@ -18,13 +18,14 @@ const archiveId = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, descriptio
 const archiveParameters = obj({ ids: arr(archiveId, { minItems: 1, maxItems: maxArchiveIds, description: `1 to ${maxArchiveIds} explicit branch IDs` }) });
 const archiveArguments = compile(archiveParameters);
 const branchId = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Immutable numeric branch ID" });
+const submissionId = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Durable admission receipt ID, not a branch address" });
 const peerText = str({ minLength: 1, maxLength: maxPeerBytes, description: `Plain text, at most ${maxPeerBytes} UTF-8 bytes` });
 const birthFields = {
   title: str({ minLength: 1, maxLength: 100, description: "A short title for the branch list" }),
   role: opt(str({ maxLength: maxBranchRole, description: "Optional single-line free-text role; descriptive, not an address or credential" })),
   message: opt(peerText),
 };
-const birthResult = obj({ branch: branchId, submissionId: opt(branchId) });
+const birthResult = obj({ branch: branchId, submissionId: opt(submissionId) });
 
 function strictArguments<S extends Schema>(schema: S) {
   const validator = compile(schema);
@@ -175,7 +176,7 @@ export function treeExtension(getHost: () => AgentHost) {
       + "Cannot send to this branch or to an archived branch. No automatic replies or acknowledgments.",
     parameters: sendParameters,
     prepareArguments: strictArguments(sendParameters),
-    structuredOutputSchema: obj({ branch: branchId, submissionId: branchId }),
+    structuredOutputSchema: obj({ branch: branchId, submissionId }),
     replay: "safe",
     async execute({ branch, message }, api, context) {
       const delivery = await queued(getHost().sendPeer(api, branch, peerMessage(message), context), context);
