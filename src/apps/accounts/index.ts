@@ -6,7 +6,7 @@ import { maxBatchCsvBytes, maxBatchFiles, maxCsvBytes, maxImportRows } from "./c
 import { AccountsError, currencies, kinds, taxonomy } from "./model.ts";
 import { page } from "./page.ts";
 import { pdfImport } from "./pdf.ts";
-import { accountsProposals } from "./proposal.ts";
+import { accountsProposals, StaleLabelSnapshot } from "./proposal.ts";
 import { blocks, totals, trend } from "./report.ts";
 import { openAccountsStore } from "./store.ts";
 import { instructions, accountsTools } from "./tools.ts";
@@ -86,13 +86,16 @@ export const accountsApp: ConnectedApp = {
             if (path === "/api/classification-proposals" || path === "/api/proposals") {
               requireMethod(req, res, "GET", "POST");
               const labels = path === "/api/classification-proposals";
-              if (req.method === "GET") sendJson(res, 200, labels ? store.reviewClassification() : proposals.review());
-              else {
+              if (req.method === "GET") {
+                const review = labels ? (query.view === "list" ? store.reviewClassificationList() : store.reviewClassification()) : proposals.review();
+                sendJson(res, 200, review);
+              } else {
                 // The host checks Host and any Origin. Decisions also require an explicit same-origin request
                 // and a token from the corresponding private review lane, never from the chat tool.
                 if (!req.headers.origin) throw new HttpError(403, "Review and act on the proposal in the Accounts app.");
                 const body = await jsonBody(req, 1024);
-                sendJson(res, 200, labels ? store.decideClassification(body) : proposals.decide(body));
+                const decision = labels ? (body.action === "approve-all" ? store.approveClassificationList(body) : store.decideClassification(body)) : proposals.decide(body);
+                sendJson(res, 200, decision);
               }
               return;
             }
@@ -131,6 +134,7 @@ export const accountsApp: ConnectedApp = {
               default: throw new HttpError(404, "Accounts page not found");
             }
           } catch (error) {
+            if (error instanceof StaleLabelSnapshot) throw new HttpError(409, error.message);
             if (error instanceof AccountsError) throw new HttpError(400, error.message);
             throw error;
           }

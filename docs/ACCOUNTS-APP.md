@@ -309,10 +309,10 @@ or downgrade.
    ]}
    ```
 
-   `accounts_propose_classification` accepts **1–250** distinct current IDs per call. This is not a SQL page size:
-   gathering 250 IDs takes at least three SQL reads (e.g. 100 + 100 + 50 for a narrow result). Use smaller pages if the
-   SQL result would exceed the [result limits](#query-with-sql), and smaller staging calls if long labels or many fields
-   per row would strain the model's output budget. Multiple staging calls add to the same queue. Supply at least one of
+   `accounts_propose_classification` accepts **1–1,000** distinct current IDs per call. This is not a SQL page size:
+   gathering 1,000 IDs takes at least ten narrow reads of up to 100 rows each. The [SQL result limits](#query-with-sql)
+   are unchanged. In practice use smaller staging calls (e.g. 50–100 rows, or fewer for wide results, many fields or a
+   tight model output budget); multiple calls add to the same queue. Supply at least one of
    `kind`, `category`, `subcategory`, `merchant` per row. Omit a field to keep it unchanged; explicit `null` clears
    category, subcategory or merchant (not kind). The usual direction and taxonomy checks apply.
    If a new kind or category makes another field incompatible, explicitly replace or clear that field. Invalid input
@@ -320,21 +320,29 @@ or downgrade.
    classified or Operator-approved rows. Chat gets only counts of added and skipped suggestions and a generic review link.
 2. Follow the **Accounts** link above that branch's chat and select **Proposals → Transaction labels**. This keeps
    **Back to chat** pointed at the same branch. You can also open [Accounts directly](/apps/accounts/). Refresh the label
-   queue if needed. The page shows the next suggestion, original description, date, account and amount/direction, plus
-   kind, category, subcategory, merchant and provenance before and after. Choose **Approve** to update only that row and
-   mark it **Operator-approved**, or **Reject** to leave the ledger unchanged. The next pending suggestion loads
-   automatically; there is no bulk decision. Original statement data, import history and rules are not changed.
+   queue if needed. The compact, scrollable list shows all actionable suggestions (normally up to 1,000) with the
+   original description, date, account, amount/direction and proposed labels. Expand **Original and current labels**
+   for the full original description and current classification. Choose **Approve** to update only that row and mark
+   it **Operator-approved**, or **Reject** to leave the transaction unchanged. Press **Approve all** to approve the
+   displayed list in one step. There is no bulk reject. Neither individual nor bulk decisions change original data,
+   import history or saved rules, or decide anything in the separate **Rule proposals** section. Use **Skip to rule
+   proposals** to jump there without tabbing through the label list.
    The queue and counts survive reloads and restarts and don't expire. No chat tool can read or approve the private
    queue. Generic tools must not open the review or act on your behalf. Decisions require the existing private host
    access and a same-origin POST; the service does not distinguish between local clients with that access.
 
 The queue is shared across Accounts-connected branches and bounded to one record per transaction (at most 50,000).
-Only an opaque token, target ID/generation/revision, status and changed label fields are stored; the app loads one
-pending transaction's context at a time from the ledger. No-op suggestions and repeat requests for a row already
-pending at the same revision are skipped; a differing suggestion never replaces the one Steve is reviewing. Decisions
-are retained (without the suggested patch); a decided row cannot be queued again this ledger generation, even with
-another suggested label. Use the ledger editor for later changes. A retry of the same private decision is harmless;
-using its token for the opposite action does not change anything.
+Only an opaque token, target ID/generation/revision, status and changed label fields are stored; the app loads context
+from the ledger for at most 1,000 actionable suggestions per review. At most **1,000 actionable pending** suggestions
+can be queued normally. Outdated and decided rows don't use pending capacity, and idempotent skips don't consume slots.
+If the additions in a call would exceed capacity, nothing from that call is queued. For an older queue with more than
+1,000 actionable suggestions, none are deleted: review the first 1,000 and use individual decisions or **Approve shown**
+for that window. As the queue drains, later rows become visible. No additions can push an oversized queue higher.
+
+No-op suggestions and repeat requests for a row already pending at the same revision are skipped; a differing suggestion
+never replaces the one Steve is reviewing. Decisions are retained (without the suggested patch); a decided row cannot be
+queued again this ledger generation, even with another suggested label. Use the ledger editor for later changes. A retry
+of an individual decision is harmless; using its token for the opposite action does not change anything.
 
 An edit to a transaction (including application of a rule) advances that row's revision: a pending suggestion for it
 becomes **outdated** and can no longer be approved or rejected. It is skipped in review, not moved to another row. Only
@@ -342,8 +350,11 @@ on explicit request, `refreshStale: true` lets a new call with current IDs, revi
 replace an outdated, undecided suggestion. Select `t.revision` alongside `id` and pass it as `revision` for each row.
 A supplied revision must still match at staging, so a retry cannot target another edit. A replacement goes to the
 end of the queue with a new token. It still requires `includeClassified: true` if the current row is classified or
-Operator-approved. If a decision response is lost or a tab goes stale, refresh to check what is still pending. Reset
-clears the queue and invalidates old IDs and tokens.
+Operator-approved. Bulk approval is atomic and uses the exact actionable queue snapshot from review. If the set has
+changed (for example, another tab decided a row, a transaction was edited, or new suggestions arrived), the old bulk
+request changes nothing. Refresh, review the new list, and intentionally press the button again. If a decision response
+is lost, refresh to check what was saved; replaying the old bulk request won't apply labels twice or to a new list.
+Reset clears the queue and invalidates old IDs and tokens.
 
 ### Propose a batch of rules
 

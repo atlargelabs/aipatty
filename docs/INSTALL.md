@@ -520,11 +520,11 @@ After upgrading, a single `accounts_query_sql` tool taking only `sql` replaces c
 connected branches require no reconnect or data migration. Rewrite old examples using `ledger` or tool-level filters;
 [see the query guide](ACCOUNTS-APP.md#query-with-sql). Directly requested results can now contain original ledger fields
 and reach the model and chat history. Private browsing, reports, attachment rules and PDF consent are unchanged.
-In **Accounts → Proposals**, review [suggested labels](ACCOUNTS-APP.md#propose-individual-transaction-labels) one
-transaction at a time, or review a separate [rule batch](ACCOUNTS-APP.md#propose-a-batch-of-rules). Reload any Accounts
-browser tab that was open before the upgrade to load the new review pane. Old in-memory proposals are lost on upgrade.
-New label suggestions and decisions survive restarts; rule batches expire after ten minutes or on restart. Neither
-proposal type can be approved through chat.
+In **Accounts → Proposals**, review [suggested labels](ACCOUNTS-APP.md#propose-individual-transaction-labels) in a
+compact list with individual decisions and **Approve all**, or review a separate [rule batch](ACCOUNTS-APP.md#propose-a-batch-of-rules).
+Reload Accounts tabs that were open before the upgrade to load the new review. Label suggestions and decisions survive
+restarts, including suggestions in an older queue over the new 1,000-actionable limit. Rule batches expire after ten minutes
+or on restart. Neither proposal type can be approved through chat.
 There is no bank login, file watcher or arbitrary server file access.
 
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
