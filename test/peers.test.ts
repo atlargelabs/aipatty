@@ -304,6 +304,17 @@ test("the real Responses adapter serializes the peer envelope and current identi
   assert.deepEqual((await entries(target)).filter(entry => entry.model?.some(message => message.role === "user"))
     .map(entry => [entry.kind, messageText(entry.model![0])]), [[peerEntryKind, copied], ["pi.user", copied], [scheduledEntryKind, copied]],
   "the quoting affects only provider input, not saved operator or schedule prose");
+
+  // Failure to obtain the prepared view must not assert that a genuine sender was forged.
+  const logs = t.mock.method(console, "error", () => {});
+  const missing = t.mock.method(host.harness, "getTask", async () => undefined);
+  try {
+    const work = await host.submit(target, { type: "input", content: "Follow up on the genuine peer's note." });
+    assert.equal((await work.wait(ctx)).status, "unanswered");
+    assert.equal(requests.length, 3, "the inconsistent provenance was not sent to the provider");
+    assert.ok(logs.mock.calls.some(call => String(call.arguments[0]).includes("Could not verify peer provenance")),
+      "the stopped request has a diagnostic");
+  } finally { missing.mock.restore(); logs.mock.restore(); }
 });
 
 test("forking another branch uses the calling sender, and codemode calls have independent receipts", { timeout: 25_000 }, async t => {

@@ -217,6 +217,7 @@ const rootId = ${ROOT_CONVERSATION_ID};
 const codemodeTool = ${JSON.stringify(CODEMODE_TOOL_NAME)};
 const builtInSteps = [...baseSteps, webEvidenceStep(codemodeTool)];
 const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const branchRequestMs = 8000;
 // What the page holds: the agent data of the selected branch (entries, live), and what the reader has done to the
 // view (the pane they opened and the button that opened it).
 const app = {
@@ -797,11 +798,14 @@ async function refreshBranches() {
       const unavailable = "Branch #" + id + " is not available.";
       notice(unavailable);
       // An archived source still has a by-ID history. The normal sidebar and selection stay unchanged.
-      void api("/api/conversations/" + id + "?limit=1").then(({ branch }) => {
-        if (branch.archived && $("notice").textContent === unavailable) {
-          notice("Branch #" + id + " is archived. To read its history, run: aipatty branches read " + id);
+      const readById = " To read its history, run: aipatty branches read " + id;
+      void api("/api/conversations/" + id + "?limit=1", { signal: AbortSignal.timeout(branchRequestMs) }).then(({ branch }) => {
+        if (branch?.archived && $("notice").textContent === unavailable) notice("Branch #" + id + " is archived." + readById);
+      }, error => {
+        if (error.status !== 404 && $("notice").textContent === unavailable) {
+          notice(unavailable + " Could not check whether it is archived." + readById);
         }
-      }, () => {});
+      });
     }
   }
   if (app.branch !== null && !current()) await leaveArchivedBranch();
@@ -882,14 +886,17 @@ $("branch-editor-form").addEventListener("submit", guard(async event => {
   if (role === undefined) { editorFeedback.textContent = branchRoleHelp; editorRole.focus(); return; }
   const target = "/api/conversations/" + branch;
   const title = editorTitle.value;
+  const signal = AbortSignal.timeout(branchRequestMs);
   editorCancel.disabled = editorSave.disabled = true;
   let result;
   try {
-    if (mode === "role") result = await api(target + "/role", { method: "PUT", body: { role } });
-    else if (mode === "fork") result = await api(target + "/fork", { method: "POST", body: { title, role, at } });
-    else result = await api("/api/branches", { method: "POST", body: { title, role } });
+    if (mode === "role") result = await api(target + "/role", { method: "PUT", body: { role }, signal });
+    else if (mode === "fork") result = await api(target + "/fork", { method: "POST", body: { title, role, at }, signal });
+    else result = await api("/api/branches", { method: "POST", body: { title, role }, signal });
   } catch (error) {
-    editorFeedback.textContent = error.message;
+    const uncertain = signal.aborted || error.status === undefined || error.status >= 500;
+    const guidance = mode !== "role" && uncertain ? " Check the branch list before retrying; the branch may already exist." : "";
+    editorFeedback.textContent = (signal.aborted ? "The request timed out." : error.message) + guidance;
     return;
   } finally {
     editorCancel.disabled = editorSave.disabled = false;

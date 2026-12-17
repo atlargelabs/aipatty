@@ -924,6 +924,33 @@ test("phone branch roles are literal snapshots and peer links navigate by exact 
     text => text.includes("is archived"), 15_000);
   assert.ok(archived.includes(`aipatty branches read ${first}`));
   assert.equal(await browser.evaluate("location.hash"), child.hash);
+
+  // Simulate a lost response after the synthetic server receives the write: the modal must become dismissible,
+  // and it must not suggest blindly creating a second branch. Speed up only the branch dialog's request deadline.
+  await browser.evaluate(`window.realDeadline = AbortSignal.timeout;
+    AbortSignal.timeout = ms => window.realDeadline(ms === 8000 ? 150 : ms);
+    window.realFetch = window.fetch;
+    window.fetch = (url, options) => {
+      if (url !== '/api/branches' || options?.method !== 'POST') return window.realFetch(url, options);
+      void window.realFetch(url, { ...options, signal: undefined });
+      return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true }));
+    };`);
+  try {
+    await touch("#new");
+    await fillBranchEditor(browser, "New branch", "Lost response fixture");
+    await touch("#branch-editor-save");
+    const failure = await until(() => browser.evaluate<string>("document.querySelector('#branch-editor-status').textContent"));
+    assert.match(failure, /request timed out.*Check the branch list before retrying; the branch may already exist/);
+    assert.equal(await browser.evaluate("document.querySelector('#branch-editor-cancel').disabled"), false);
+    await browser.key("Escape");
+    assert.equal(await browser.evaluate("document.querySelector('#branch-editor').open"), false);
+    assert.equal(await browser.evaluate("document.activeElement.id"), "new");
+    const createdDespiteTimeout = await until(async () => (await host.branches()).branches.filter(info => info.title === "Lost response fixture"),
+      matches => matches.length > 0);
+    assert.equal(createdDespiteTimeout.length, 1);
+  } finally {
+    await browser.evaluate("AbortSignal.timeout = window.realDeadline; window.fetch = window.realFetch;");
+  }
   assert.deepEqual(browser.errors, []);
   t.diagnostic(`Checked ${finalIds.length} peer cards, ${found.length} search links, one User card, one inherited peer card, and archived-source guidance.`);
 });
