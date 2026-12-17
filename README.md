@@ -435,9 +435,9 @@ This keeps the URL and library position. Edits cannot change whether JavaScript 
 change that. Old chat records stay as written, and already-open pages or previews can show the old content until
 refreshed or reopened. There is no revision history.
 
-The **Pages** link in chat opens the instance's library: new links go to **Unsorted**, and you can create named
-sections, move or reorder links, and confirm deletion there. The library never runs page code. See
-[installation notes](docs/INSTALL.md#pages) for backups.
+The **Pages** link in chat opens a single ordered library. New pages appear at the end. Use the up and down
+arrows to reorder them; the trash button deletes a page immediately, without confirmation or undo. The library
+never runs page code. See the [installation notes](docs/INSTALL.md#pages) for backups and upgrade behavior.
 
 Successful publishes and edits preview in chat whether aipatty calls `publish_page` directly or from a codemode
 script. A script's result keeps its output and shows a preview for each distinct page it successfully published

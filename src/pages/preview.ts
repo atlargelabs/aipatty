@@ -1,5 +1,5 @@
 import type { Precard } from "../web/cards.ts";
-import { pagePath, pagesLibraryApi, publishedPagesField, publishPageTool, readPageDetails, type PageDetails, type PageSection } from "./shared.ts";
+import { pagePath, pagesLibraryApi, publishedPagesField, publishPageTool, readPageDetails, type PageDetails, type PagesLibrary } from "./shared.ts";
 
 type Availability = "available" | "missing";
 interface Preview {
@@ -75,7 +75,7 @@ export function pagePreviews(preserveScroll: PreserveScroll, codemodeTool: strin
         const response = await fetch(pagesLibraryApi);
         if (response.status === 404) ids = new Set(); // The server no longer serves the library (e.g. after rollback).
         else if (response.ok) {
-          const { sections } = await response.json() as { sections: PageSection[] };
+          const { sections } = await response.json() as PagesLibrary;
           ids = new Set(sections.flatMap(section => section.pages.map(page => page.id)));
         }
       } catch { /* Keep the title readable if the library cannot be reached. */ }

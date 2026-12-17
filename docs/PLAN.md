@@ -138,7 +138,7 @@ changing the setting. See [INSTALL.md](INSTALL.md) for the first pinned deploy a
 | `pi` | Runs one Pi session on a bounded coding or research task and returns the result to the calling branch. A project checkout and a reviewed PR are the defaults; no-PR runs can also opt out of the checkout. One active run at a time per conversation branch, including cleanup; branches run independently. |
 | `fork_branch`, `list_branches`, `read_branch`, `set_model` | Tree management, plus paging and text search over any branch. |
 | `archive_branches` | Review using `list_branches`, then archive 1–20 explicit IDs with a result per ID. Refuses root, self, busy branches and pending schedules. Reuses Archive, serializing each decision with admission and schedule changes. Available in chat and codemode; narrower than manual Archive. |
-| `publish_page` | Publish sandboxed standalone HTML from any branch, or update its title or HTML in place by `pageId`. Edits keep the URL, library position and execution mode; no revision history. Organize or delete links in the instance-wide [Pages library](INSTALL.md#pages), not in Git or the transcript. |
+| `publish_page` | Publish sandboxed standalone HTML from any branch, or update its title or HTML in place by `pageId`. Edits keep the URL, library position and execution mode; no revision history. New pages append to one ordered [Pages library](INSTALL.md#pages); arrow moves persist and the trash button deletes immediately without confirmation. The transcript is not changed. |
 | `mcp_status`, `mcp_reload`, `mcp_sign_in` | Later: server state, re-reading `mcp.json`, and OAuth by link. |
 
 Pass relevant conversation context in the handoff. A branch-reading interface for Pi can come later if needed;
