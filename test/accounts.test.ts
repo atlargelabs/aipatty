@@ -457,6 +457,8 @@ test("Accounts connects only SQL reads and proposals, and only accepts decisions
   assert.deepEqual(seen.sort(), ["accounts_propose_classification", "accounts_propose_rules", "accounts_query_sql"]);
   assert.match(system, /Use accounts_propose_rules only on Steve's direct request/);
   assert.match(system, /Use accounts_propose_classification only on Steve's direct request.*never on import or as a background job/);
+  assert.match(system, /Set updatePending: true only when Steve directly asks to revise existing pending suggestions.*provides explicit corrections/);
+  assert.match(system, /With updatePending or refreshStale, select t.revision alongside id/);
   assert.match(system, /remaining Unassigned rows, add AND t.kind = 'unassigned' AND t.provenance <> 'approved'/);
   assert.match(system, /Skip ambiguous transactions/);
   assert.match(system, /Use accounts_query_sql only on Steve's direct request.*without an extra confirmation step/);
@@ -593,7 +595,7 @@ test("Accounts connects only SQL reads and proposals, and only accepts decisions
   assert.equal((await post(labelPath, decision)).status, 400);
 });
 
-test("Accounts stages 1,000 labels through the model tool and approves the exact list through private HTTP", { timeout: 60_000 }, async t => {
+test("Accounts stages and amends labels at capacity through the model tool, then approves the reviewed list through private HTTP", { timeout: 60_000 }, async t => {
   const dir = await fixture(t);
   const dbPath = join(dir, "apps", "accounts", "accounts.sqlite");
   const faux = fauxProvider();
@@ -615,12 +617,15 @@ test("Accounts stages 1,000 labels through the model tool and approves the exact
   assert.equal(imported.status, 200);
   assert.deepEqual(await imported.json(), { added: 1_001, skipped: 0, repeated: false });
 
-  const branch = await host.newBranch("Label batch example");
-  const conversation = (await host.conversation(String(branch.id)))!;
-  const connect = await fetch(`${origin}/api/conversations/${branch.id}/messages`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: "/connect accounts" }),
-  });
-  assert.equal(connect.status, 202);
+  const connectedConversation = async (title: string) => {
+    const branch = await host.newBranch(title);
+    const connect = await fetch(`${origin}/api/conversations/${branch.id}/messages`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: "/connect accounts" }),
+    });
+    assert.equal(connect.status, 202);
+    return (await host.conversation(String(branch.id)))!;
+  };
+  let conversation = await connectedConversation("Label batch example");
   const labelsUrl = `${origin}/apps/accounts/api/classification-proposals`;
   const review = async () => {
     const response = await fetch(`${labelsUrl}?view=list`);
@@ -673,7 +678,9 @@ test("Accounts stages 1,000 labels through the model tool and approves the exact
   const overflow = await call(labelTool, { changes }, "overflow");
   assert.ok(overflow.isError);
   assert.match(messageText(overflow), /Supply 1–1000 distinct transaction IDs/);
-  assert.equal((parameters as { properties: { changes: { maxItems: number } } }).properties.changes.maxItems, 1_000);
+  const schema = (parameters as { properties: { changes: { maxItems: number }; updatePending: { description: string } } }).properties;
+  assert.equal(schema.changes.maxItems, 1_000);
+  assert.match(schema.updatePending.description, /only on Steve's direct request/);
   assert.deepEqual(await review(), { counts, items: [], snapshot: null });
 
   const batch = { changes: changes.slice(0, 1_000) };
@@ -689,7 +696,52 @@ test("Accounts stages 1,000 labels through the model tool and approves the exact
   assert.equal(full.items.at(-1).after.merchant, changes[999].merchant);
   assert.deepEqual(ledger(), before, "staging does not write to any ledger transaction");
 
-  const bulk = { action: "approve-all", snapshot: full.snapshot };
+  // A fresh chat avoids compacting the two synthetic >64 KiB calls; the private queue is shared.
+  conversation = await connectedConversation("Label correction example");
+  let targets = [1, 1_000].map(i => ({ id: ids[i], revision: 0 }));
+  if (accountsSqlAvailable) {
+    const result = await call("accounts_query_sql", { sql: `
+      SELECT 'tx_' || i.generation || '_' || t.id AS id, t.revision
+      FROM transactions AS t CROSS JOIN ledger_identity AS i
+      WHERE i.singleton = 1 AND t.id IN (2, 1001) ORDER BY t.id LIMIT 2`.trim() }, "correction-targets");
+    assert.equal(result.isError, false, messageText(result));
+    const { rows } = JSON.parse(messageText(result)) as { rows: [string, number][] };
+    assert.deepEqual(rows, targets.map(({ id, revision }) => [id, revision]));
+    targets = rows.map(([id, revision]) => ({ id, revision }));
+  }
+  const invalid = await call(labelTool, { updatePending: true, changes: [{ id: targets[0].id, merchant: null }] }, "missing-revision");
+  assert.ok(invalid.isError);
+  assert.match(messageText(invalid), /Include the current SQL revision/);
+  assert.deepEqual(await review(), full);
+  const correction = { updatePending: true, changes: targets.map(target => ({ ...target, merchant: null })) };
+  const amended = await call(labelTool, correction, "correction");
+  assert.equal(amended.isError, false, messageText(amended));
+  assert.deepEqual(JSON.parse(messageText(amended)), {
+    status: "private_label_queue", review: "/apps/accounts/", tab: "Proposals", updated: 1, skipped: 1,
+  });
+  const fresh = await review();
+  assert.deepEqual(fresh.counts, full.counts);
+  assert.notEqual(fresh.items[1].token, full.items[1].token);
+  assert.notEqual(fresh.snapshot, full.snapshot);
+  assert.deepEqual(fresh.items, full.items.map((item: typeof full.items[number], i: number) => i === 1
+    ? { ...item, token: fresh.items[1].token, after: { ...item.after, merchant: null } } : item));
+  const retry = await call(labelTool, correction, "correction-replayed");
+  assert.equal(retry.isError, false, messageText(retry));
+  assert.deepEqual(JSON.parse(messageText(retry)), {
+    status: "private_label_queue", review: "/apps/accounts/", tab: "Proposals", updated: 0, skipped: 2,
+  });
+  for (const action of ["approve", "reject"]) for (const snapshot of [undefined, full.snapshot]) {
+    const staleRow = await post("classification-proposals", { action, token: full.items[1].token, snapshot });
+    assert.equal(staleRow.status, 400);
+    assert.match((await staleRow.json()).error, /no longer available.*No changes were made.*Refresh the label queue/);
+  }
+  const staleBulk = await post("classification-proposals", { action: "approve-all", snapshot: full.snapshot });
+  assert.equal(staleBulk.status, 409);
+  assert.match((await staleBulk.json()).error, /no longer current.*Refresh the label queue/);
+  assert.deepEqual(await review(), fresh);
+  assert.deepEqual(ledger(), before);
+
+  const bulk = { action: "approve-all", snapshot: fresh.snapshot };
   for (const origin of [null, "https://outside.example"]) {
     const headers = new Headers({ "Content-Type": "application/json" });
     if (origin) headers.set("Origin", origin);
@@ -704,7 +756,7 @@ test("Accounts stages 1,000 labels through the model tool and approves the exact
   const after = before.map((row, i) => {
     if (i >= 1_000) return row;
     const { kind, category, subcategory, merchant } = changes[i];
-    return { ...row, kind, category, subcategory, merchant, provenance: "approved", revision: 1 };
+    return { ...row, kind, category, subcategory, merchant: i === 1 ? null : merchant, provenance: "approved", revision: 1 };
   });
   assert.deepEqual(ledger(), after);
   const replay = await post("classification-proposals", bulk);

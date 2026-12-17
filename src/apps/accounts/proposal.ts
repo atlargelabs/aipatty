@@ -18,9 +18,10 @@ const label = nullable(str({ minLength: 1, maxLength: maxName }));
 export const proposalInput = obj({
   includeClassified: opt(bool({ description: "Set true only if Steve explicitly asked for corrections to already classified or Operator-approved rows." })),
   refreshStale: opt(bool({ description: "Set true only if Steve explicitly asked for fresh proposals for rows that changed since they were queued. Never reopens a decision." })),
+  updatePending: opt(bool({ description: "Set true only on Steve's direct request to revise existing pending labels for specific transactions, using his explicit corrections. Omit includeClassified and refreshStale. Never queues new labels or reopens a decision." })),
   changes: arr(obj({
     id: str({ pattern: transactionRef.source, description: "Copy the exact generation-bound id from the Accounts proposal ID SELECT, not transactions.id or source_id." }),
-    revision: opt(int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Copy t.revision from the same SQL result as id. Required with refreshStale." })),
+    revision: opt(int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Copy t.revision from the same SQL result as id. Required with refreshStale or updatePending." })),
     kind: opt(oneOf(kindKeys)),
     category: opt(category),
     subcategory: opt(label),
@@ -69,6 +70,14 @@ export function prepareProposal(input: unknown) {
   if (!validProposal.check(input)) {
     throw new AccountsError(`Supply 1–${maxProposalRows} distinct transaction IDs from accounts_query_sql with typed classification fields. Only category, subcategory and merchant can be null.`);
   }
+  if (input.updatePending) {
+    if (input.includeClassified !== undefined || input.refreshStale !== undefined) {
+      throw new AccountsError("Omit includeClassified and refreshStale when updating pending suggestions.");
+    }
+    if (input.changes.some(change => change.revision === undefined)) {
+      throw new AccountsError("Include the current SQL revision for each transaction when updating pending suggestions.");
+    }
+  }
   if (input.refreshStale && input.changes.some(change => change.revision === undefined)) {
     throw new AccountsError("Include the current SQL revision for each transaction when requesting fresh suggestions for outdated rows.");
   }
@@ -95,14 +104,15 @@ export function proposedFields(before: Fields, patch: Partial<Fields>, amountIn:
 }
 
 export function proposalTargets(input: unknown) {
-  const { changes, includeClassified, refreshStale } = prepareProposal(input);
+  const { changes, ...options } = prepareProposal(input);
   const seen = new Set<string>();
   const targets = changes.map(({ id, revision, ...patch }) => {
     if (seen.has(id)) throw new AccountsError("Use each transaction ID at most once in a call.");
+    if (!Object.keys(patch).length) throw new AccountsError("Supply at least one classification field for every transaction.");
     seen.add(id);
     return { ...transactionTarget(id), revision, patch };
   });
-  return { targets, includeClassified, refreshStale };
+  return { targets, ...options };
 }
 
 export function proposalDecision(input: Record<string, unknown>) {
@@ -144,7 +154,7 @@ export function accountsProposals(store: AccountsStore, now = () => performance.
     try {
       return { status: "private_label_queue", review: proposalPath, tab: "Proposals", ...store.queueClassification(input) };
     } catch (error) {
-      throw error instanceof AccountsError ? error : new AccountsError("Could not queue Accounts labels. Refresh Proposals before trying again.");
+      throw error instanceof AccountsError ? error : new AccountsError("Could not save Accounts label suggestions. Refresh Proposals before trying again.");
     }
   }
   function stageRules(input: unknown) {

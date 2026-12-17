@@ -420,8 +420,9 @@ limits. There is no bank connection or automatic upload. In a connected branch, 
 request without a second confirmation. SQL and results, including original bank descriptions, payment types, bank IDs and
 merchant fields, may reach the model provider and chat history. Use the private app for anything you don't want in chat.
 Chat can queue [transaction label suggestions](docs/ACCOUNTS-APP.md#propose-individual-transaction-labels) for you to
-review together in **Accounts → Proposals**. Approve or reject individual rows, or press **Approve all** for the
-reviewed label list. The queue holds up to 1,000 actionable suggestions and survives restarts; chat cannot approve them. Separate [exact and regex rule batches](docs/ACCOUNTS-APP.md#propose-a-batch-of-rules)
+review together in **Accounts → Proposals**. On explicit feedback it can also [revise specific pending suggestions](docs/ACCOUNTS-APP.md#revise-pending-transaction-labels).
+Refresh and review before approving or rejecting individual rows or pressing **Approve all** for the reviewed label list.
+The queue holds up to 1,000 actionable suggestions and survives restarts; chat cannot approve them. Separate [exact and regex rule batches](docs/ACCOUNTS-APP.md#propose-a-batch-of-rules)
 can apply to Unassigned matches or save rules for future imports, but only after private approval. See the
 [connected-chat privacy guidance](docs/ACCOUNTS-APP.md#in-accounts-connected-chat) for the separate statement attachment
 rules. The Accounts database is not in the `/upgrade` backup.
