@@ -117,8 +117,16 @@ export class StaleLabelSnapshot extends AccountsError {
   constructor() { super("The reviewed label list is no longer current. No changes were made by this request. Refresh the label queue and review it before approving again."); }
 }
 
+const isLabelSnapshot = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+
+export function labelRowDecision(input: Record<string, unknown>) {
+  const { snapshot, ...decision } = input;
+  if (snapshot !== undefined && !isLabelSnapshot(snapshot)) throw new AccountsError("Refresh the label queue before making a decision.");
+  return { ...proposalDecision(decision), snapshot };
+}
+
 export function labelBulkDecision(input: Record<string, unknown>) {
-  if (Object.keys(input).length !== 2 || input.action !== "approve-all" || typeof input.snapshot !== "string" || !/^[a-f0-9]{64}$/u.test(input.snapshot)) {
+  if (Object.keys(input).length !== 2 || input.action !== "approve-all" || !isLabelSnapshot(input.snapshot)) {
     throw new AccountsError("Choose Approve all from the reviewed transaction label list in Accounts.");
   }
   return input.snapshot;

@@ -591,7 +591,7 @@ function proposalFields(heading, fields) {
 
 const labelPath = "classification-proposals";
 const labelRows = $("label-rows"), labelScroll = $("label-scroll"), refreshLabels = $("refresh-labels"), approveAllLabels = $("approve-all-labels");
-let labelEntries = new Map(), labelSequence = 0, labelSnapshot, decidingLabel = false, labelPointerReady = 0;
+let labelEntries = new Map(), labelSequence = 0, labelSnapshot, decidingLabel = false, labelRefreshRequested = false, labelPointerReady = 0;
 
 function accidentalLabelClick(event) {
   // A rapid second click/tap can hit the row that just slid up, even with detail == 1.
@@ -648,10 +648,9 @@ function setLabelSnapshot(snapshot) {
   for (const entry of labelEntries.values()) for (const control of entry.buttons) control.disabled = !snapshot;
 }
 
-function renderLabels(items) {
+function renderLabels(next) {
   // Keep surviving rows (and any open details) in place, rather than rebuilding the whole list
   // or returning the scroll pane/focused reader to the top after an individual decision.
-  const next = new Map(items.map(row => [row.token, labelEntries.get(row.token) ?? labelEntry(row)]));
   const focusedRow = document.activeElement.closest(".label-row");
   const neighbor = focusedRow?.nextElementSibling ?? focusedRow?.previousElementSibling;
   for (const [token, entry] of labelEntries) if (!next.has(token)) entry.item.remove();
@@ -660,31 +659,38 @@ function renderLabels(items) {
     if (item === cursor) cursor = cursor.nextElementSibling;
     else labelRows.insertBefore(item, cursor);
   }
-  labelScroll.hidden = !items.length;
+  labelScroll.hidden = !next.size;
   labelEntries = next;
-  if (panel === "proposals" && (focusedRow && !focusedRow.isConnected || (!items.length && document.activeElement === labelScroll))) {
+  if (panel === "proposals" && (focusedRow && !focusedRow.isConnected || (!next.size && document.activeElement === labelScroll))) {
     (neighbor?.isConnected ? neighbor.querySelector("h4") : refreshLabels).focus({ preventScroll: true });
   }
 }
 
+function showLabelReview({ counts, snapshot }, next, note) {
+  renderLabels(next);
+  const shown = next.size.toLocaleString("en");
+  approveAllLabels.textContent = `${counts.pending > next.size ? "Approve shown" : "Approve all"} (${shown})`;
+  setStatus("label-counts", `${counts.pending} pending · ${counts.approved} approved · ${counts.rejected} rejected · ${counts.outdated} outdated`);
+  const scope = [];
+  if (counts.pending > next.size) scope.push(`Older queue: showing the first ${shown} pending suggestions. Approve shown applies only these rows; later rows remain queued.`);
+  if (counts.outdated) scope.push("Outdated suggestions are skipped because those transactions changed.");
+  setStatus("label-scope", scope.join(" "));
+  setStatus("label-status", [note, next.size ? "" : "No pending label suggestions."].filter(Boolean).join(" "));
+  if (note) labelPointerReady = performance.now() + 500;
+  setLabelSnapshot(snapshot);
+}
+
 async function loadLabels(note = "") {
-  if (decidingLabel) return;
+  if (decidingLabel) { labelRefreshRequested = true; return; }
+  labelRefreshRequested = false;
   const sequence = ++labelSequence;
   setLabelSnapshot(undefined);
   setStatus("label-status", note ? `${note} Refreshing label queue…` : "Loading label queue…");
   try {
     const { counts, items, snapshot } = await api(labelPath, { view: "list" });
     if (sequence !== labelSequence) return;
-    renderLabels(items);
-    approveAllLabels.textContent = `${counts.pending > items.length ? "Approve shown" : "Approve all"} (${items.length.toLocaleString("en")})`;
-    setStatus("label-counts", `${counts.pending} pending · ${counts.approved} approved · ${counts.rejected} rejected · ${counts.outdated} outdated`);
-    const scope = [];
-    if (counts.pending > items.length) scope.push(`Older queue: showing the first ${items.length.toLocaleString("en")} pending suggestions. Approve shown applies only these rows; later rows remain queued.`);
-    if (counts.outdated) scope.push("Outdated suggestions are skipped because those transactions changed.");
-    setStatus("label-scope", scope.join(" "));
-    setStatus("label-status", [note, items.length ? "" : "No pending label suggestions."].filter(Boolean).join(" "));
-    if (note) labelPointerReady = performance.now() + 500;
-    setLabelSnapshot(snapshot);
+    const next = new Map(items.map(row => [row.token, labelEntries.get(row.token) ?? labelEntry(row)]));
+    showLabelReview({ counts, snapshot }, next, note);
   } catch (error) {
     if (sequence === labelSequence) setStatus("label-status", `${note ? note + " " : ""}Could not load the label queue. ${error.message} Use Refresh label queue to retry.`, true);
   }
@@ -692,6 +698,7 @@ async function loadLabels(note = "") {
 
 async function decideLabel(decision, focus) {
   if (!labelSnapshot || decidingLabel) return;
+  const snapshot = labelSnapshot;
   decidingLabel = true;
   if (panel === "proposals" && (document.activeElement === document.body || $("label-lane").contains(document.activeElement))) {
     focus.focus({ preventScroll: true });
@@ -699,9 +706,11 @@ async function decideLabel(decision, focus) {
   setLabelSnapshot(undefined);
   refreshLabels.setAttribute("aria-disabled", "true");
   setStatus("label-status", "Saving decision…");
-  let note;
+  let note, review;
   try {
-    const { status, approved } = await api(labelPath, null, "POST", decision);
+    const response = await api(labelPath, null, "POST", { ...decision, snapshot });
+    const { status, approved } = response;
+    review = response.review;
     note = approved ? `Approved ${approved.toLocaleString("en")} transaction label${approved === 1 ? "" : "s"}.` :
       status === "approved" ? "Transaction label approved." : "Suggestion rejected. Transaction unchanged.";
   } catch (error) {
@@ -712,12 +721,17 @@ async function decideLabel(decision, focus) {
     decidingLabel = false;
     refreshLabels.removeAttribute("aria-disabled");
   }
-  if (note) await loadLabels(note);
+  if (review && !labelRefreshRequested) {
+    const next = new Map(labelEntries);
+    next.delete(decision.token);
+    showLabelReview(review, next, note);
+  } else if (note) await loadLabels(note);
 }
 refreshLabels.addEventListener("click", () => void loadLabels());
 approveAllLabels.addEventListener("click", event => {
-  if (!accidentalLabelClick(event)) void decideLabel({ action: "approve-all", snapshot: labelSnapshot }, refreshLabels);
+  if (!accidentalLabelClick(event)) void decideLabel({ action: "approve-all" }, refreshLabels);
 });
+$("skip-to-rule-proposals").addEventListener("click", () => $("rule-proposal-heading").focus());
 $("label-lane").addEventListener("keydown", event => {
   if (event.repeat && (event.key === "Enter" || event.key === " ") && event.target.closest("button")) event.preventDefault();
 });

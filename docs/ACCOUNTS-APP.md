@@ -325,7 +325,8 @@ or downgrade.
    for the full original description and current classification. Choose **Approve** to update only that row and mark
    it **Operator-approved**, or **Reject** to leave the transaction unchanged. Press **Approve all** to approve the
    displayed list in one step. There is no bulk reject. Neither individual nor bulk decisions change original data,
-   import history or saved rules, or decide anything in the separate **Rule proposals** section.
+   import history or saved rules, or decide anything in the separate **Rule proposals** section. Use **Skip to rule
+   proposals** to jump there without tabbing through the label list.
    The queue and counts survive reloads and restarts and don't expire. No chat tool can read or approve the private
    queue. Generic tools must not open the review or act on your behalf. Decisions require the existing private host
    access and a same-origin POST; the service does not distinguish between local clients with that access.

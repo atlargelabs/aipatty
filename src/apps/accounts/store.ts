@@ -4,7 +4,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { errorLimit, maxBatchCsvBytes, maxBatchFiles, original, parseCsv, type Original, type StatementRow } from "./csv.ts";
 import { AccountsError, categoryPair, classification, currency, key, maxLedger, missingCategory, name, needsReviewSQL, unassigned,
   windowOf, type Currency, type Fields, type Provenance } from "./model.ts";
-import { labelBulkDecision, maxProposalRows, prepareRuleProposal, proposalDecision, proposedFields, proposalTargets,
+import { labelBulkDecision, labelRowDecision, maxProposalRows, prepareRuleProposal, proposedFields, proposalTargets,
   ruleProposalSampleSize, StaleLabelSnapshot, transactionTarget } from "./proposal.ts";
 import { compileRulePattern, regexBudget } from "./rule-pattern.ts";
 
@@ -95,6 +95,7 @@ const fieldsValues = ({ kind, category, subcategory, merchant }: Fields) => [kin
 const fieldNames = ["kind", "category", "subcategory", "merchant"] as const;
 type LabelRef = { position: number; transactionId: number; revision: number; token: string };
 type LabelProposal = LabelRef & { generation: string } & ({ status: "pending"; patch: string } | { status: "approved" | "rejected"; patch: null });
+const sameLabelRef = (a: LabelRef, b: LabelRef) => a.position === b.position && a.transactionId === b.transactionId && a.revision === b.revision && a.token === b.token;
 const labelColumns = `position, transaction_id AS transactionId, generation, revision, token, status, patch`;
 const labelJoin = "JOIN classification_proposals p ON p.transaction_id = t.id";
 const labelCurrent = "p.generation = ? AND p.revision = t.revision";
@@ -432,12 +433,13 @@ export function openAccountsStore(dir: string) {
     // actionable set, even for a legacy queue, but only buffer/allow writes to the displayed prefix.
     const fingerprint = createHash("sha256").update(JSON.stringify(["accounts-label-list-v1", current, maxProposalRows]) + "\n");
     const refs: LabelRef[] = [];
+    let pending = 0;
     for (const ref of db.prepare(`SELECT p.position, p.transaction_id AS transactionId, p.revision, p.token
       FROM transactions t ${labelJoin} WHERE ${actionableLabel} ORDER BY p.position`).iterate(current) as Iterable<LabelRef>) {
       fingerprint.update(JSON.stringify([ref.position, ref.transactionId, ref.revision, ref.token]) + "\n");
-      if (refs.length < maxProposalRows) refs.push(ref);
+      if (pending++ < maxProposalRows) refs.push(ref);
     }
-    return { refs, snapshot: refs.length ? fingerprint.digest("hex") : null };
+    return { refs, pending, snapshot: pending ? fingerprint.digest("hex") : null };
   }
 
   // Keep single-item GET for older tabs. The current private UI requests the full bounded review list.
@@ -480,14 +482,25 @@ export function openAccountsStore(dir: string) {
   }
 
   function decideClassification(input: Record<string, unknown>) {
-    const { token, action } = proposalDecision(input);
+    const { token, action, snapshot } = labelRowDecision(input);
     const status = action === "approve" ? "approved" : "rejected";
     return saveLabelDecision(() => {
+      const current = generation();
       const item = findLabel.get(token) as LabelProposal | undefined;
-      if (!item || item.generation !== generation()) throw new AccountsError("That label suggestion is no longer available. Refresh the label queue.");
+      if (!item || item.generation !== current) throw new AccountsError("That label suggestion is no longer available. Refresh the label queue.");
       if (item.status === status) return { status }; // A lost response can be retried, without another write.
       if (item.status !== "pending") throw new AccountsError("That label suggestion has already been decided. Refresh the label queue.");
+      const before = snapshot && labelPlan(current);
       applyLabelDecision(item, status);
+      // The client can remove just this row when it already has the exact remaining list. A changed review
+      // or a legacy window that can refill needs a full refresh, but doesn't invalidate a current single-row decision.
+      if (before && before.snapshot === snapshot && before.pending === before.refs.length) {
+        const remaining = before.refs.filter(ref => ref.token !== token);
+        const after = labelPlan(current);
+        if (after.pending === remaining.length && after.refs.every((ref, index) => sameLabelRef(ref, remaining[index]))) {
+          return { status, review: { counts: labelCounts(current), snapshot: after.snapshot } };
+        }
+      }
       return { status };
     });
   }
@@ -500,8 +513,7 @@ export function openAccountsStore(dir: string) {
       if (reviewed !== snapshot) throw new StaleLabelSnapshot();
       for (const ref of refs) {
         const item = findLabel.get(ref.token) as LabelProposal | undefined;
-        if (!item || item.status !== "pending" || item.generation !== current || item.position !== ref.position ||
-          item.transactionId !== ref.transactionId || item.revision !== ref.revision) throw new StaleLabelSnapshot();
+        if (!item || item.status !== "pending" || item.generation !== current || !sameLabelRef(item, ref)) throw new StaleLabelSnapshot();
         applyLabelDecision(item, "approved");
       }
       return { status: "approved" as const, approved: refs.length };

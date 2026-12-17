@@ -203,6 +203,22 @@ test("Bulk approval binds ordered targets and revisions, rolls back a mid-batch 
   unchangedBy(input, StaleLabelSnapshot);
 });
 
+test("A single decision returns compact review metadata only when the tab already has the remaining list", async t => {
+  const { store, ids } = await setup(t);
+  const change = (id: string) => ({ id, merchant: "Example label" });
+  store.queueClassification({ changes: ids.slice(0, 2).map(change) });
+  const { items: [a, b], snapshot } = store.reviewClassificationList();
+  const { status, review } = store.decideClassification({ token: a.token, action: "reject", snapshot });
+  assert.equal(status, "rejected");
+  assert.ok(review);
+  assert.deepEqual({ ...review, items: [b] }, store.reviewClassificationList());
+  store.queueClassification({ changes: [change(ids[2])] });
+  assert.deepEqual(store.decideClassification({ token: b.token, action: "approve", snapshot: review.snapshot }), { status: "approved" },
+    "decide the selected row, but require a full review to see the later arrival");
+  assert.throws(() => store.approveClassificationList(bulk(review.snapshot)), StaleLabelSnapshot);
+  assert.equal(store.reviewClassificationList().items[0].id, 3);
+});
+
 const syntheticRows = (count: number) => Array.from({ length: count }, (_, i) => `2026-01-07,Example row ${i + 1},Card,-1.00,synthetic-${i}`);
 
 test("Only actionable additions use capacity; overflow rolls back stale replacements and new suggestions", async t => {

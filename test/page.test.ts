@@ -3735,7 +3735,12 @@ test("Accounts shows the entire 1,000-label list and touch Approve all requires 
     const list = document.getElementById('label-scroll');
     list.scrollHeight > 1_000 && list.clientHeight < 800;
   }`), true);
-  assert.equal(requests.filter(url => url === `${accounts}api/classification-proposals?view=list`).length, 1, "one bounded GET, not one request per row");
+  const labelGets = () => requests.filter(url => url === `${accounts}api/classification-proposals?view=list`).length;
+  assert.equal(labelGets(), 1, "one bounded GET, not one request per row");
+  await activate(browser, "#skip-to-rule-proposals");
+  assert.equal(await evaluate("document.activeElement.id"), "rule-proposal-heading");
+  await browser.key("Tab");
+  assert.equal(await evaluate("document.activeElement.id"), "refresh-proposal");
   for (const [width, height] of [[1_280, 800], [568, 320], [320, 720]]) {
     await browser.viewport(width, height);
     assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
@@ -3746,6 +3751,7 @@ test("Accounts shows the entire 1,000-label list and touch Approve all requires 
   assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
   await touchButton(browser, 'button[aria-label="Reject label for transaction #998"]');
   await hasText("label-counts", "999 pending · 0 approved · 1 rejected");
+  assert.equal(labelGets(), 1, "an isolated row decision does not download the remaining 999 rows again");
   assert.equal(await evaluate(`document.querySelector('[data-row-id="999"] details').open &&
     document.getElementById('label-scroll').scrollTop > 1_000`), true, "a row decision preserves expanded details and place in the list");
   assert.equal((await getRow(998)).revision, 0);

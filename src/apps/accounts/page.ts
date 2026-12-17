@@ -141,6 +141,7 @@ export const page = `<!doctype html>
         <div class="actions pages">
           <button id="refresh-labels" type="button">Refresh label queue</button>
           <button id="approve-all-labels" type="button" class="primary" aria-describedby="label-scope" disabled>Approve all (0)</button>
+          <button id="skip-to-rule-proposals" type="button">Skip to rule proposals</button>
         </div>
         <p id="label-counts" class="notice" aria-live="polite"></p>
         <p id="label-scope" class="muted"></p>
@@ -150,7 +151,7 @@ export const page = `<!doctype html>
         </div>
       </section>
       <section class="proposal-lane" aria-labelledby="rule-proposal-heading">
-        <h3 id="rule-proposal-heading">Rule proposals</h3>
+        <h3 id="rule-proposal-heading" tabindex="-1">Rule proposals</h3>
         <p>Rule batches are separate from transaction labels. Review the whole batch before acting. Rule proposals expire after ten minutes.</p>
         <button id="refresh-proposal" type="button">Refresh rule proposal</button>
         <p id="proposal-status" class="notice" role="status"></p>
