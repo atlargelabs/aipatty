@@ -23,7 +23,7 @@ import { HttpError } from "./http.ts";
 import { ownDataDir } from "./ownership.ts";
 import { openModels } from "./models.ts";
 import { openPages, type Pages } from "./pages/index.ts";
-import { branchIdentity, branchRole, peerDraft, PeerCallDoc, peerRequestPrefix, type PeerBirth, type PeerDelivery } from "./peers.ts";
+import { branchIdentity, branchRole, peerDraft, PeerCallDoc, peerRequestPrefix, quoteNonPeerDraft, type PeerBirth, type PeerDelivery } from "./peers.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, promptAttribution, transcriptText, usageCost, type AppCommand } from "./protocol.ts";
@@ -872,7 +872,7 @@ async function openOwnedHost(config: Config, {
           await assertAvailable(target);
           const submission = files?.length
             ? (await harness.submission(await uploads.admit(target, draft, files, ctx), ctx))!
-            : await target.submit(draft, ctx);
+            : await target.submit(quoteNonPeerDraft(draft), ctx);
           if (files?.length) uploads.kick();
           logFailure(submission);
           return submission;

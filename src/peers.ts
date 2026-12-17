@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { BranchDoc } from "./branches.ts";
 import { HttpError } from "./http.ts";
-import { branchRoleHelp, peerEntryKind, peerInput, validBranchRole, type PeerInput } from "./web/shared.ts";
+import { branchRoleHelp, peerEntryKind, peerInput, peerNoticeKind, quotedInputKind, validBranchRole, type PeerInput } from "./web/shared.ts";
 
 export const peerRequestPrefix = "aipatty:peer:";
 export const maxPeerBytes = 16 * 1024;
@@ -61,6 +61,15 @@ const isUser = (message: Message): message is UserMessage => message.role === "u
 const looksLikePeer = (message: UserMessage) => typeof message.content === "string" ? startsFrame(message.content)
   : message.content.some(part => part.type === "text" && startsFrame(part.text));
 const quote = (body: string) => `Quoted non-peer text (JSON):\n${promptJson({ body })}`;
+
+/** Quote literal copies on admission as well: Durable's compactor reads the saved model text, not request hooks. */
+export function quoteNonPeerDraft(draft: InputSubmissionDraft): InputSubmissionDraft {
+  const { content, entry } = draft;
+  if (typeof content !== "string" || !content.includes(peerFrame) || entry?.kind === peerEntryKind) return draft;
+  const data = entry?.data;
+  return { ...draft, content: quote(content), entry: { kind: entry?.kind ?? quotedInputKind,
+    data: { ...(data && typeof data === "object" && !Array.isArray(data) ? data : {}), originalBody: content } } };
+}
 
 /** Verify alignment even when some user messages have multiple text or image blocks. */
 function sameUserMessage(a: UserMessage, b: UserMessage): boolean {
@@ -127,6 +136,10 @@ export function branchIdentity(getHarness: () => Harness) {
         } catch {
           context.abortSignal?.throwIfAborted();
           console.error(`Could not verify peer provenance for the model request on branch ${api.conversationId}`);
+          const target = await harness.conversation(api.conversationId, context).catch(() => undefined);
+          // A display-only notice explains the stopped turn without becoming model input or changing admission.
+          await target?.submit({ type: "write", entry: { kind: peerNoticeKind,
+            data: { text: "Peer attribution could not be verified. Check the server log before retrying this turn." } } }, context).catch(() => {});
           // A normal hook exception is reported and ignored by Durable. Abort just this generation with its own
           // context: publishing the abort cancels this wait before abortTask tries to join this same invocation.
           if (context.abortSignal) {

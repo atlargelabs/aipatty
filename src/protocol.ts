@@ -2,7 +2,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { contentText, type Message } from "@earendil-works/pi-ai";
 import type { ConversationView, EntryRecord, LiveState, ModelRef, UsageState } from "@earendil-works/pi-durable";
 import type { RunOutcome } from "./pi-run.ts";
-import { peerInput } from "./web/shared.ts";
+import { originalInput } from "./web/shared.ts";
 
 // Shared with the page's own modules, which cannot import this file.
 export { appEntryKind, forkPromptEntryKind, isOwnMessage, operatorNotice, piChildLog, piChildLogs, piRunApiPath, piRunId,
@@ -180,7 +180,7 @@ export function messageText(message: Pick<Message, "content">): string {
 }
 
 export function transcriptText(entry: EntryRecord, message: Message): string {
-  return peerInput(entry, message.role)?.body ?? messageText(message);
+  return originalInput(entry, message.role) ?? messageText(message);
 }
 
 /** In a line-based transcript, only the renderer can put an entry heading at the start of a line. */

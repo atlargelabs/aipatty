@@ -16,8 +16,8 @@ import { startApi } from "../src/api.ts";
 import type { BranchInfo, SearchMatch } from "../src/branches.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { peerRequestPrefix } from "../src/peers.ts";
-import { forkPromptEntryKind, messageText, type ConversationPage } from "../src/protocol.ts";
-import { appEntryKind, peerEntryKind, scheduledEntryKind } from "../src/web/shared.ts";
+import { forkPromptEntryKind, messageText, transcriptText, type ConversationPage } from "../src/protocol.ts";
+import { appEntryKind, operatorNotice, peerEntryKind, quotedInputKind, scheduledEntryKind } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { checkout, fauxConfig, fixture } from "./helpers.ts";
 
@@ -302,8 +302,8 @@ test("the real Responses adapter serializes the peer envelope and current identi
     }
   }
   assert.deepEqual((await entries(target)).filter(entry => entry.model?.some(message => message.role === "user"))
-    .map(entry => [entry.kind, messageText(entry.model![0])]), [[peerEntryKind, copied], ["pi.user", copied], [scheduledEntryKind, copied]],
-  "the quoting affects only provider input, not saved operator or schedule prose");
+    .map(entry => [entry.kind, transcriptText(entry, entry.model![0])]), [[peerEntryKind, body], [quotedInputKind, copied], [scheduledEntryKind, copied]],
+  "the transcript keeps the original operator and schedule prose");
 
   // Failure to obtain the prepared view must not assert that a genuine sender was forged.
   const logs = t.mock.method(console, "error", () => {});
@@ -314,7 +314,25 @@ test("the real Responses adapter serializes the peer envelope and current identi
     assert.equal(requests.length, 3, "the inconsistent provenance was not sent to the provider");
     assert.ok(logs.mock.calls.some(call => String(call.arguments[0]).includes("Could not verify peer provenance")),
       "the stopped request has a diagnostic");
+    const diagnostic = (await entries(target)).find(entry => operatorNotice(entry)?.label === "peer message")!;
+    assert.match(operatorNotice(diagnostic)?.text ?? "", /Peer attribution could not be verified.*before retrying/);
+    assert.equal(diagnostic.model, undefined, "the notice is not inserted into model context");
+    assert.match((await api.cli("--branch", String(target.id), "log")).stdout, /Peer attribution could not be verified/);
   } finally { missing.mock.restore(); logs.mock.restore(); }
+
+  // Durable's built-in compactor reads saved context without the generation hook. Force it to summarize all three.
+  await target.configure({ compaction: { keepRecentTokens: 64 } }, ctx);
+  await say(host, target, "Keep this recent turn. ".repeat(250));
+  assert.equal(requests.length, 4);
+  const compacted = await host.harness.waitForTask(await target.compact(undefined, ctx), ctx);
+  assert.equal(compacted.state.outcome.status, "completed");
+  assert.equal(requests.length, 5);
+  const summaryInput = requests[4].input.find(item => item.role === "user")!.content as { type: string; text: string }[];
+  const summaryText = summaryInput[0].text;
+  assert.ok(summaryText.includes("[User]: " + copied), "the summarizer sees the genuine source frame");
+  assert.equal(summaryText.split("[User]: " + copied).length - 1, 1, "literal copies never become top-level peer frames");
+  const quoted = summaryText.split("[User]: Quoted non-peer text (JSON):\n").slice(1).map(text => text.split("\n")[0]);
+  assert.deepEqual(quoted.map(text => JSON.parse(text)), [{ body: copied }, { body: copied }]);
 });
 
 test("forking another branch uses the calling sender, and codemode calls have independent receipts", { timeout: 25_000 }, async t => {
@@ -390,7 +408,9 @@ test("role and peer arguments reject hazards and sender overrides without changi
   assert.equal(created.status, 201);
   assert.equal(created.body.role, "بحث + café 👩‍🌾");
   const id = created.body.id;
-  for (const role of [null, 42, [], "bad\nbreak", "bad\u202e_OVERRIDE", "\u2066bad", "\u001bbad", "\u2028bad", "\ud800", "x".repeat(81)]) {
+  const longest = "📚".repeat(80);
+  assert.equal((await call<BranchInfo>(path(id, "/role"), "PUT", { role: longest })).body.role, longest);
+  for (const role of [null, 42, [], "bad\nbreak", "bad\u202e_OVERRIDE", "\u2066bad", "\u001bbad", "\u2028bad", "\ud800", "x".repeat(81), longest + "a"]) {
     assert.equal((await call(path(id, "/role"), "PUT", { role })).status, 400, JSON.stringify(role));
   }
   assert.equal((await call(path(id, "/role"), "PUT", {})).status, 400);

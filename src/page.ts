@@ -120,7 +120,7 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
       <p id="branch-editor-context" hidden></p>
       <form id="branch-editor-form">
         <label id="branch-editor-title-field">Title <input id="branch-editor-title" maxlength="100" required></label>
-        <label>Role (optional) <input id="branch-editor-role" type="text" maxlength="${maxBranchRole}" dir="auto" aria-describedby="branch-editor-role-help"></label>
+        <label>Role (optional) <input id="branch-editor-role" type="text" maxlength="${2 * maxBranchRole}" dir="auto" aria-describedby="branch-editor-role-help"></label>
         <p id="branch-editor-role-help">${branchRoleHelp} Roles describe a branch; its number is its address.</p>
         <p id="branch-editor-status" role="status"></p>
         <div class="branch-editor-actions">

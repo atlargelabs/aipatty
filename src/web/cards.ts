@@ -10,7 +10,7 @@
  */
 import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { EntryRecord, LiveState, RunFailure, ToolSlot } from "@earendil-works/pi-durable";
-import { entryAttachments, operatorNotice, peerInput, promptAttribution } from "./shared.ts";
+import { entryAttachments, operatorNotice, originalInput, promptAttribution } from "./shared.ts";
 
 /** What the pipeline reads: the selected branch's loaded entries, oldest first, and its live state. */
 export interface AgentData {
@@ -225,14 +225,13 @@ export function initial(data: AgentData, pane?: PaneRef): Derived {
         return;
       }
       if (message.role !== "assistant") {
-        const peer = peerInput(entry, message.role);
-        const text = peer?.body ?? plainText(message.content);
+        const text = originalInput(entry, message.role) ?? plainText(message.content);
         if (text || (message.role === "user" && entryAttachments(entry).length)) {
           const attribution = promptAttribution(entry, message.role);
           const displayRole = attribution?.displayRole ?? message.role;
           const label = !attribution || attribution.displayRole ? heading(attribution?.label ?? displayRole) : attribution.label;
           precards.push({ ...settled, kind: "prose", key, label, text, message, displayRole,
-            ...(peer ? { sourceBranch: peer.sourceBranch } : {}) });
+            ...(attribution?.sourceBranch ? { sourceBranch: attribution.sourceBranch } : {}) });
         }
         return;
       }

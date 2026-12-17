@@ -6,6 +6,7 @@ import { compile, int, obj, opt, str, type Static } from "@earendil-works/pi-sch
 import { createHash } from "node:crypto";
 import { BranchDoc, ROOT_TITLE, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
+import { quoteNonPeerDraft } from "./peers.ts";
 import { appCommand, isUpgradeCommand } from "./protocol.ts";
 import { displayInstant, displayPattern, localTime, nextOccurrence, resolveEditedTime, resolveScheduleTime, scheduleEditTimeSchema,
   scheduleTimeSchema, serverZone, type ScheduleTime } from "./schedule-time.ts";
@@ -105,8 +106,8 @@ async function wake(tx: Tx, job: Job, branch: Conversation, gate: DispatchGate, 
   }
   if (now < dueAt) return { state: sleepUntil(dueAt) };
   const priorQueued = source.lastAdmitted !== undefined && (await tx.submission(source.lastAdmitted.id))?.status === "queued";
-  const admit = () => branch.admit(tx, { type: "input", content, requestId: requestId(id, rule && dueAt), whenBusy: "followUp",
-    entry: { kind: scheduledEntryKind, data: { scheduleId: id, dueAt } } });
+  const admit = () => branch.admit(tx, quoteNonPeerDraft({ type: "input", content, requestId: requestId(id, rule && dueAt), whenBusy: "followUp",
+    entry: { kind: scheduledEntryKind, data: { scheduleId: id, dueAt } } }));
 
   if (!rule) {
     // A one-shot runs once, however late: it waits for the server and for an earlier occurrence still in the queue.

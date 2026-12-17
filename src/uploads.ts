@@ -10,6 +10,7 @@ import { link, lstat, mkdir, open, readdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { BranchDoc } from "./branches.ts";
 import { HttpError } from "./http.ts";
+import { quoteNonPeerDraft } from "./peers.ts";
 import { attachmentEntryKind, attachmentId, attachmentLimits, entryAttachments, type Attachment } from "./web/shared.ts";
 
 const MiB = 1024 * 1024;
@@ -220,7 +221,7 @@ export class Uploads {
       if (selected.reduce((sum, file) => sum + file.size, 0) > attachmentLimits.messageBytes) {
         throw new HttpError(413, "Attachments exceed the 48 MiB per-message limit");
       }
-      const submission = await target.admit(tx, { ...draft, entry: { kind: attachmentEntryKind, data: { files: selected } } });
+      const submission = await target.admit(tx, quoteNonPeerDraft({ ...draft, entry: { kind: attachmentEntryKind, data: { files: selected } } }));
       for (const { id } of selected) files[id].submission = submission;
       return submission;
     }, context));
