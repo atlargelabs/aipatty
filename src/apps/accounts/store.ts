@@ -370,26 +370,58 @@ export function openAccountsStore(dir: string) {
   const labelTarget = db.prepare(`SELECT kind, category, subcategory, merchant, amount_in AS amountIn, revision, provenance
     FROM transactions WHERE id = ?`);
 
+  const existingLabel = db.prepare(`SELECT ${labelColumns} FROM classification_proposals WHERE transaction_id = ?`);
+
   function queueClassification(input: unknown) {
-    const { targets, includeClassified, refreshStale } = proposalTargets(input);
+    const { targets, includeClassified, refreshStale, updatePending } = proposalTargets(input);
     return atomic(() => {
       const current = generation();
-      const existing = db.prepare(`SELECT ${labelColumns} FROM classification_proposals WHERE transaction_id = ?`);
-      const retire = db.prepare("DELETE FROM classification_proposals WHERE position = ?");
-      const insert = db.prepare(`INSERT INTO classification_proposals (transaction_id, generation, revision, token, status, patch)
-        VALUES (?, ?, ?, ?, 'pending', ?)`);
-      const pending = Number(db.prepare(`SELECT count(*) AS count FROM transactions t ${labelJoin} WHERE ${actionableLabel}`).get(current)!.count);
-      let queued = 0;
-      for (const { generation: targetGeneration, rowId, revision, patch } of targets) {
+      function currentRow({ generation: targetGeneration, rowId, revision }: (typeof targets)[number]) {
         const row = targetGeneration === current ? labelTarget.get(rowId) as LabelTarget | undefined : undefined;
         if (!row) throw new AccountsError("A transaction ID is not in the current ledger. Query Accounts again for current IDs.");
         if (revision !== undefined && revision !== row.revision) {
           throw new AccountsError("A transaction changed since it was queried. Query Accounts again for current revisions.");
         }
+        return row;
+      }
+      if (updatePending) {
+        const amend = db.prepare("UPDATE classification_proposals SET patch = ?, token = ? WHERE position = ?");
+        let updated = 0;
+        for (const target of targets) {
+          const row = currentRow(target);
+          const prior = existingLabel.get(target.rowId) as LabelProposal | undefined;
+          // This authorizes revising an existing suggestion only, even on classified rows.
+          if (prior?.status !== "pending" || prior.generation !== current || prior.revision !== row.revision) continue;
+          const patch = JSON.parse(prior.patch) as Partial<Fields>;
+          const before = proposedFields(row, patch, row.amountIn);
+          let after;
+          try { after = proposedFields(row, { ...patch, ...target.patch }, row.amountIn); }
+          catch (error) {
+            if (!(error instanceof AccountsError)) throw error;
+            throw new AccountsError("Invalid or incompatible corrected labels. Nothing was updated. Review pending labels in Accounts → Proposals and supply valid corrections.");
+          }
+          const diff = fieldNames.filter(field => before[field] !== after[field]);
+          if (!diff.length) continue;
+          // Preserve the position and omitted fields. Rotate the review capability in the same
+          // write as the patch; a token always identifies one version of the proposed labels.
+          const amended = { ...patch, ...Object.fromEntries(diff.map(field => [field, after[field]])) };
+          amend.run(JSON.stringify(amended), randomUUID(), prior.position);
+          updated++;
+        }
+        return { updated, skipped: targets.length - updated };
+      }
+      const retire = db.prepare("DELETE FROM classification_proposals WHERE position = ?");
+      const insert = db.prepare(`INSERT INTO classification_proposals (transaction_id, generation, revision, token, status, patch)
+        VALUES (?, ?, ?, ?, 'pending', ?)`);
+      const pending = Number(db.prepare(`SELECT count(*) AS count FROM transactions t ${labelJoin} WHERE ${actionableLabel}`).get(current)!.count);
+      let queued = 0;
+      for (const target of targets) {
+        const { rowId, patch } = target;
+        const row = currentRow(target);
         const after = proposedFields(row, patch, row.amountIn);
         const diff = fieldNames.filter(field => after[field] !== row[field]);
         if (!diff.length) continue;
-        const prior = existing.get(rowId) as LabelProposal | undefined;
+        const prior = existingLabel.get(rowId) as LabelProposal | undefined;
         if (prior && (prior.status !== "pending" || !refreshStale ||
           (prior.generation === current && prior.revision === row.revision))) continue;
         if (!includeClassified && (row.kind !== "unassigned" || row.provenance === "approved")) {
@@ -487,7 +519,7 @@ export function openAccountsStore(dir: string) {
     return saveLabelDecision(() => {
       const current = generation();
       const item = findLabel.get(token) as LabelProposal | undefined;
-      if (!item || item.generation !== current) throw new AccountsError("That label suggestion is no longer available. Refresh the label queue.");
+      if (!item || item.generation !== current) throw new AccountsError("That label suggestion is no longer available as reviewed. No changes were made. Refresh the label queue.");
       if (item.status === status) return { status }; // A lost response can be retried, without another write.
       if (item.status !== "pending") throw new AccountsError("That label suggestion has already been decided. Refresh the label queue.");
       const before = snapshot && labelPlan(current);

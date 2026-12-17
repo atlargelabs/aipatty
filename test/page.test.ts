@@ -3603,9 +3603,10 @@ test("Accounts reviews individual labels on mobile, separately from a mixed rule
     assert.ok(result?.role === "toolResult" && !result.isError);
     return JSON.parse(messageText(result));
   };
-  const exampleIds: string[] = accountsSqlAvailable
-    ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect} AND t.id IN (1, 2) ORDER BY t.id LIMIT 2` }, "demo-sql")).rows.flat()
-    : [1, 2].map(rowId => fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), rowId));
+  const targets: [string, number][] = accountsSqlAvailable
+    ? (await turn("accounts_query_sql", { sql: `${proposalIdSelect.replace(" AS id FROM", " AS id, t.revision FROM")} AND t.id IN (1, 2) ORDER BY t.id LIMIT 2` }, "demo-sql")).rows
+    : [1, 2].map(rowId => [fixtureProposalId(join(dir, "apps", "accounts", "accounts.sqlite"), rowId), rowId === 1 ? 1 : 0]);
+  const exampleIds = targets.map(([id]) => id);
   const changes = [{ id: exampleIds[0], kind: "transfer", category: null, subcategory: null, merchant: "<em>New example</em>" }];
   const first = await turn("accounts_propose_classification", { changes: [{ id: exampleIds[1], kind: "income", category: "Income", subcategory: "Other" }] }, "demo-first");
   await turn("accounts_propose_classification", { changes, includeClassified: true }, "demo-second");
@@ -3634,7 +3635,19 @@ test("Accounts reviews individual labels on mobile, separately from a mixed rule
   }
   assert.equal(await evaluate("document.querySelector('#label-rows b, #label-rows em') === null"), true);
   assert.equal(await evaluate("document.documentElement.scrollWidth === document.documentElement.clientWidth"), true);
-  assert.equal((await request("transactions/1")).row.merchant, "<b>Old example</b>");
+  const beforeCorrection = (await request("transactions/1")).row;
+  assert.equal(beforeCorrection.merchant, "<b>Old example</b>");
+  const amended = await turn("accounts_propose_classification", { updatePending: true,
+    changes: [{ id: targets[0][0], revision: targets[0][1], merchant: "<em>Corrected example</em>" }] }, "demo-correction");
+  assert.deepEqual(amended, { status: "private_label_queue", review: "/apps/accounts/", tab: "Proposals", updated: 1, skipped: 0 });
+  await activate(browser, decision(1, "Reject"));
+  await hasText("label-status", "No changes were made. Refresh the label queue.");
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(decision(1, "Approve"))}).disabled`), true);
+  assert.deepEqual((await request("transactions/1")).row, beforeCorrection);
+  await activate(browser, "#refresh-labels");
+  await hasText("label-rows", "Merchant: <em>Corrected example</em>");
+  await hasText("label-counts", "2 pending · 0 approved · 0 rejected");
+  assert.deepEqual((await request("transactions/1")).row, beforeCorrection, "refresh does not retry the decision");
   const untouched = (await request("transactions/2")).row;
   // Simulate a rapid second tap on a surviving row even if the browser reports detail=1.
   await evaluate(`{
@@ -3664,7 +3677,7 @@ test("Accounts reviews individual labels on mobile, separately from a mixed rule
   assert.deepEqual((await request("transactions/2")).row, untouched);
   const { row } = await request("transactions/1");
   assert.deepEqual([row.details, row.kind, row.category, row.subcategory, row.merchant, row.provenance, row.revision],
-    ["Fixture statement text", "transfer", null, null, "<em>New example</em>", "approved", 2]);
+    ["Fixture statement text", "transfer", null, null, "<em>Corrected example</em>", "approved", 2]);
   async function importFixture(csvRows: string[]) {
     const fixture = { ...file, csv: `date,details,amount,transaction_id\n${csvRows.join("\n")}` };
     const { token } = await request("import/preview", "POST", fixture);

@@ -90,6 +90,102 @@ test("Approve A and Reject B are isolated, preserve originals and rules, and ret
   assert.deepEqual([originals(), history()], untouched);
 });
 
+test("Pending amendments merge corrections in place, persist, and only invalidate review on effective changes", async t => {
+  const { dir, store, ids, proposals, ledger, records } = await setup(t);
+  editLedgerRow(store, 1, { ...expense, saveRule: true });
+  const before = ledger(), savedRules = store.rules("0");
+  const original = { id: ids[0], revision: before[0].revision, category: "Personal", subcategory: "Other", merchant: "Synthetic suggestion" };
+  proposals.stage({ includeClassified: true, changes: [{ id: ids[1], kind: "income", category: "Income" }, original] });
+  const view = store.reviewClassificationList(), queue = records();
+  proposals.stageRules({ rules: [{ exampleId: ids[0], matchMode: "exact", applyExisting: true, saveForFuture: false, classification: expense }] });
+  const rule = proposals.review();
+  const correction = { id: original.id, revision: original.revision, merchant: null };
+  assert.equal(proposals.stage({ includeClassified: true, changes: [correction] }).queued, 0);
+  assert.deepEqual(store.reviewClassificationList(), view);
+
+  assert.deepEqual(proposals.stage({ updatePending: true, changes: [correction, { id: ids[2], revision: 0, ...expense }] }),
+    { status: "private_label_queue", review: "/apps/accounts/", tab: "Proposals", updated: 1, skipped: 1 });
+  const amended = store.reviewClassificationList();
+  assert.deepEqual(amended.items[1].after, { ...expense, category: "Personal", subcategory: "Other", merchant: null, provenance: "approved" });
+  assert.notEqual(amended.items[1].token, view.items[1].token);
+  assert.notEqual(amended.snapshot, view.snapshot);
+
+  // Another writer using the same ledger revision merges against the latest patch, not the first review's values.
+  const other = openAccountsStore(dir);
+  try {
+    assert.deepEqual(other.queueClassification({ updatePending: true,
+      changes: [{ id: original.id, revision: original.revision, subcategory: null, category: null }] }), { updated: 1, skipped: 0 });
+  } finally { other.close(); }
+  const latest = store.reviewClassificationList();
+  assert.deepEqual(latest.items.map(row => row.id), [2, 1]);
+  assert.deepEqual(latest.items[0], view.items[0]);
+  assert.deepEqual(latest.items[1].after, { ...expense, category: null, subcategory: null, merchant: null, provenance: "approved" });
+  assert.equal(records()[1].position, queue[1].position);
+  assert.deepEqual(latest.counts, view.counts);
+  assert.deepEqual(ledger(), before);
+  assert.deepEqual(store.rules("0"), savedRules);
+  assert.deepEqual(proposals.review().proposal?.token, rule.proposal?.token);
+
+  const reopened = openAccountsStore(dir);
+  try {
+    const saved = records();
+    assert.deepEqual(reopened.queueClassification({ updatePending: true, changes: [
+      { ...correction, category: null, subcategory: null, kind: "expense" }, // Same outcome; includes an unchanged ledger field.
+    ] }), { updated: 0, skipped: 1 });
+    assert.deepEqual(records(), saved, "no-op replay preserves the patch and token, regardless of property order or redundant fields");
+    assert.deepEqual(reopened.reviewClassificationList(), latest);
+    for (const previous of [view, amended]) {
+      for (const action of ["approve", "reject"]) {
+        assert.throws(() => reopened.decideClassification({ token: previous.items[1].token, action }), /no longer available/);
+      }
+      assert.throws(() => reopened.approveClassificationList(bulk(previous.snapshot)), StaleLabelSnapshot);
+    }
+    assert.deepEqual(ledger(), before);
+    assert.deepEqual(records(), saved);
+    assert.deepEqual(reopened.decideClassification({ token: latest.items[1].token, action: "approve" }), { status: "approved" });
+    assert.deepEqual(ledger()[0], { ...before[0], category: null, subcategory: null, merchant: null, revision: before[0].revision + 1, needsReview: 1 });
+    const restore = { id: ids[1], revision: before[1].revision, kind: "unassigned", category: null };
+    assert.deepEqual(reopened.queueClassification({ updatePending: true, changes: [restore] }), { updated: 1, skipped: 0 });
+    const reverted = reopened.reviewClassification().item!;
+    assert.equal(reverted.after.kind, before[1].kind);
+    assert.notEqual(reverted.token, latest.items[0].token, "returning to ledger values changes the reviewed suggestion, not its decision");
+    assert.deepEqual(ledger()[1], before[1]);
+  } finally { reopened.close(); }
+});
+
+test("Pending amendment batches roll back invalid corrections and cannot refresh stale or reopen decided rows", async t => {
+  const { store, ids, ledger, records } = await setup(t);
+  importLedgerRows(store, syntheticRows(2));
+  const [approved, rejected, outdated, ...eligible] = [...ids, ...[4, 5].map(id => fixtureProposalId(store.path, id))];
+  store.queueClassification({ changes: [approved, rejected, outdated, ...eligible].map(id => ({ id, ...expense, kind: id === rejected ? "refund" : "expense" })) });
+  const view = store.reviewClassificationList();
+  store.decideClassification({ token: view.items[0].token, action: "approve" });
+  store.decideClassification({ token: view.items[1].token, action: "reject" });
+  for (const rowId of [1, 2, 3]) editLedgerRow(store, rowId, { kind: "unassigned" });
+  const before = [ledger(), records()] as const;
+  const changes = [approved, rejected, outdated].map((id, i) => ({ id, revision: before[0][i].revision, merchant: null }));
+  assert.deepEqual(store.queueClassification({ updatePending: true, changes }), { updated: 0, skipped: 3 });
+  const valid = { id: eligible[0], revision: 0, merchant: "Corrected synthetic label" };
+  const second = { id: eligible[1], revision: 0 };
+  for (const invalid of [
+    { id: eligible[1], merchant: null }, // No revision.
+    { ...second, kind: "income" }, // Wrong direction.
+    { ...second, category: "Personal" }, // Incompatible with omitted, still-proposed subcategory.
+    { ...second, merchant: " " },
+    { ...second, merchant: null, revision: 1 },
+    { ...second, merchant: null, id: eligible[1].replace(/_5$/u, "_99") },
+    { ...second, merchant: null, id: "tx_00000000000000000000000000000000_5" },
+    { ...second, merchant: null, id: "5" }, second, valid,
+  ]) {
+    assert.throws(() => store.queueClassification({ updatePending: true, changes: [valid, invalid] }));
+    assert.deepEqual([ledger(), records()], before);
+  }
+  for (const conflict of [{ includeClassified: true }, { refreshStale: true }, { refreshStale: false }]) {
+    assert.throws(() => store.queueClassification({ ...conflict, updatePending: true, changes: [valid] }), /Omit includeClassified and refreshStale/);
+    assert.deepEqual([ledger(), records()], before);
+  }
+});
+
 test("A failed decision leaves both the transaction and its queue item unchanged, and retryable", async t => {
   const { proposals, ids, store, ledger, db } = await setup(t);
   proposals.stage({ changes: [{ id: ids[0], ...expense }, { id: ids[1], kind: "income" }] });
@@ -276,8 +372,14 @@ test("A grandfathered queue is preserved across restarts and drains in bounded r
     const change = (id: number) => ({ id: fixtureProposalId(restarted.path, id), merchant: "Legacy window" });
     assert.deepEqual(restarted.queueClassification({ changes: [change(1)] }), { queued: 0, skipped: 1 });
     assert.throws(() => restarted.queueClassification({ changes: [change(count + 1)] }), /at most 1000 actionable/);
+    const hidden = { id: fixtureProposalId(restarted.path, count - 1), revision: 0, merchant: "Corrected overflow label" };
+    assert.deepEqual(restarted.queueClassification({ updatePending: true, changes: [hidden] }), { updated: 1, skipped: 0 });
+    assert.throws(() => restarted.approveClassificationList(bulk(view.snapshot)), StaleLabelSnapshot, "an amendment beyond the displayed prefix stales the snapshot");
+    const amended = restarted.reviewClassificationList();
+    assert.deepEqual(amended.items, view.items, "old bulk request did not approve any visible rows");
+    assert.deepEqual(amended.counts, view.counts);
     editLedgerRow(restarted, count, { kind: "unassigned" });
-    assert.throws(() => restarted.approveClassificationList(bulk(view.snapshot)), StaleLabelSnapshot, "even a change beyond the displayed prefix stales the snapshot");
+    assert.throws(() => restarted.approveClassificationList(bulk(amended.snapshot)), StaleLabelSnapshot, "an edit beyond the displayed prefix also stales the snapshot");
     const refreshed = restarted.reviewClassificationList();
     assert.deepEqual(refreshed.items, view.items);
     assert.deepEqual(restarted.approveClassificationList(bulk(refreshed.snapshot)), { status: "approved", approved: maxProposalRows });
@@ -289,6 +391,7 @@ test("A grandfathered queue is preserved across restarts and drains in bounded r
     const remaining = resumed.reviewClassificationList();
     assert.deepEqual(remaining.counts, { ...empty, pending: 24, approved: maxProposalRows, outdated: 1 });
     assert.deepEqual(remaining.items.map(row => row.id), Array.from({ length: 24 }, (_, i) => maxProposalRows + 1 + i));
+    assert.equal(remaining.items.at(-1)!.after.merchant, "Corrected overflow label");
     assert.deepEqual(resumed.approveClassificationList(bulk(remaining.snapshot)), { status: "approved", approved: 24 });
     assert.deepEqual(resumed.reviewClassificationList(), { counts: { ...empty, approved: count - 1, outdated: 1 }, items: [], snapshot: null });
   } finally { resumed.close(); }
@@ -328,7 +431,9 @@ test("Migration preserves an existing ledger; current and older resets clear dec
     assert.equal(store.ledger({}).rows.at(-1)!.id, 1);
     assert.deepEqual(store.reviewClassification(), { counts: empty, item: null });
     assert.throws(() => store.queueClassification({ changes: [change] }), /not in the current ledger/);
+    assert.throws(() => store.queueClassification({ updatePending: true, changes: [{ ...change, revision: 0 }] }), /not in the current ledger/);
     const fresh = fixtureProposalId(store.path, 1);
+    assert.deepEqual(store.queueClassification({ updatePending: true, changes: [{ ...change, id: fresh, revision: 0 }] }), { updated: 0, skipped: 1 });
     store.queueClassification({ changes: [{ ...change, id: fresh }] });
     for (const oldToken of [token, decided]) for (const action of ["approve", "reject"]) {
       assert.throws(() => store.decideClassification({ token: oldToken, action }), /no longer available/);

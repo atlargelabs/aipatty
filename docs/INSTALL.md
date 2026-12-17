@@ -523,8 +523,9 @@ and reach the model and chat history. Private browsing, reports, attachment rule
 In **Accounts → Proposals**, review [suggested labels](ACCOUNTS-APP.md#propose-individual-transaction-labels) in a
 compact list with individual decisions and **Approve all**, or review a separate [rule batch](ACCOUNTS-APP.md#propose-a-batch-of-rules).
 Reload Accounts tabs that were open before the upgrade to load the new review. Label suggestions and decisions survive
-restarts, including suggestions in an older queue over the new 1,000-actionable limit. Rule batches expire after ten minutes
-or on restart. Neither proposal type can be approved through chat.
+restarts, including suggestions in an older queue over the 1,000-actionable limit. Targeted amendments to pending labels
+require no database migration and invalidate any older review of those labels. Rule batches expire after ten minutes or
+on restart. Neither proposal type can be approved through chat.
 There is no bank login, file watcher or arbitrary server file access.
 
 **Optional PDF setup:** Provision Poppler on the host (`brew install poppler` on macOS; `sudo apt-get install poppler-utils`
