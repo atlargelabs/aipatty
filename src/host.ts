@@ -207,6 +207,8 @@ async function openOwnedHost(config: Config, {
   await mkdir(config.workDir, { recursive: true, mode: 0o700 });
   const storage = await openNodeSqliteStorage(join(config.dataDir, "aipatty.sqlite"));
   const registry = createRegistry();
+  // This hook maps peer envelopes to the prepared user-message positions before any other hook rewrites them.
+  registry.install(branchIdentity(() => harness));
   const sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
   // The model's own tools work in `work/`, for inspection and scratch files. Work meant for a PR goes through `pi`.
   registry.install(createCodingTools());
@@ -215,7 +217,6 @@ async function openOwnedHost(config: Config, {
   const web = webTools();
   registry.install(web.extension);
   registry.install(piExtension(() => runs));
-  registry.install(branchIdentity);
   let uploads: Uploads;
   registry.install(uploadsExtension(() => uploads, (id, context) => harness.conversation(id, context)));
   // The tools need the host, which needs the open Harness: they reach it through this binding.
@@ -472,6 +473,7 @@ async function openOwnedHost(config: Config, {
         id: target.id,
         title: doc?.title || (target.id === ROOT_CONVERSATION_ID ? ROOT_TITLE : `Branch ${target.id}`),
         ...(doc?.role ? { role: doc.role } : {}),
+        ...(doc?.archived ? { archived: true as const } : {}),
         parent: record?.parent ? { id: record.parent.conversationId, at: record.parent.at } : null,
         model: model.model,
         modelStatus: model.modelStatus,
@@ -844,7 +846,7 @@ async function openOwnedHost(config: Config, {
           const page: Page<EntryRecord, Cursor> = await target.entries(before === undefined ? {} : { maxEntryId: (before - 1) as EntryId }, searchScanPage, cursor, ctx);
           for (const entry of page.items) {
             for (const message of entry.model ?? []) {
-              const text = transcriptText(entry, message).replace(/\s+/g, " ");
+              const text = transcriptText(entry, message).replace(/[\s\u0085]+/g, " ");
               const index = text.toLowerCase().indexOf(needle);
               if (index < 0) continue;
               const start = Math.max(0, index - 80);

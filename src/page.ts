@@ -794,7 +794,14 @@ async function refreshBranches() {
     if (request > afterRequest) {
       pendingBranchLink = null;
       if (branches.some(branch => branch.id === id)) return selectBranch(id);
-      notice("Branch #" + id + " is not available.");
+      const unavailable = "Branch #" + id + " is not available.";
+      notice(unavailable);
+      // An archived source still has a by-ID history. The normal sidebar and selection stay unchanged.
+      void api("/api/conversations/" + id + "?limit=1").then(({ branch }) => {
+        if (branch.archived && $("notice").textContent === unavailable) {
+          notice("Branch #" + id + " is archived. To read its history, run: aipatty branches read " + id);
+        }
+      }, () => {});
     }
   }
   if (app.branch !== null && !current()) await leaveArchivedBranch();

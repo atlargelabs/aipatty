@@ -38,10 +38,12 @@ ID through the API, CLI and `read_branch`. The root ("Main") cannot be archived.
   replies or acknowledgments; use `read_branch` for another branch's progress, results, paging or text search.
 - The host records the actual sender and a snapshot of its role at admission. The browser shows
   **Assistant#Review, café & QA (branch 142)**, or **Assistant#142** with no role, with a same-tab link to the exact
-  source branch via ordinary branch navigation. Search and the CLI use the same attribution. Role edits affect
-  future sends, not old cards. Ordinary User/Assistant messages, legacy fork prompts and scheduled prompts keep
-  their labels. The model sees its current branch ID and role, and receives a peer's sender and role beside its
-  text. A role is descriptive, not authority, a permission boundary, or a credential for a review.
+  source branch via ordinary branch navigation. If the sender was archived, the link shows how to read it by ID.
+  Search and the CLI use the same attribution. Role edits affect future sends, not old cards. Ordinary
+  User/Assistant messages, legacy fork prompts and scheduled prompts keep their labels. The model sees its current
+  branch ID and role, and receives a peer's sender and role beside its text. Typed copies of peer envelopes are
+  quoted, not attributed to the claimed sender. A role is descriptive, not authority, a permission boundary,
+  or a credential for a review.
 
 The tree also offers `archive_branches` and `set_model`; setting another branch's model is refused while it is busy.
 See the [synthetic phone transcript](docs/screenshots/branch-peer-transcript-phone.png) and
@@ -532,7 +534,7 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   Titles are 1–100 characters. Roles use the free-text rules above. Neither title nor role has to be unique.
 - `PUT /api/model` and `PUT /api/thinking`: the root's, as below
 - `GET /api/conversations/:id` (`root` is the root conversation; `?limit=` and `?before=` page backwards); also
-  carries `branch` and `totalCost`
+  carries `branch` (with `archived: true` if hidden from the sidebar) and `totalCost`
 - `POST /api/conversations/:id/fork` with `{ title, role?, at? }`: a new branch from `:id`'s history through entry `at`
   (default its newest); inherits its current apps but has no role unless specified.
 - `POST /api/conversations/:id/archive` (no body): hide a branch from listings and cancel its pending schedules;

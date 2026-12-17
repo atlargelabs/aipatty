@@ -7,7 +7,7 @@ import { arr, compile, int, obj, oneOf, opt, str, type Schema } from "@earendil-
 import { thinkingLevels, type ArchiveOutcome, type BranchInfo } from "./branches.ts";
 import type { AgentHost } from "./host.ts";
 import { maxPeerBytes, peerMessage } from "./peers.ts";
-import { promptAttribution, transcriptText } from "./protocol.ts";
+import { promptAttribution, transcriptContinuation, transcriptText } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
 import { entryAttachments, maxBranchRole } from "./web/shared.ts";
 
@@ -160,7 +160,7 @@ export function treeExtension(getHost: () => AgentHost) {
           if (!body && !files) continue;
           if (body.length > maxEntryText) body = `${body.slice(0, maxEntryText)}… (${body.length - maxEntryText} more characters)`;
           if (files) body += `${body ? " " : ""}[${files} attached ${files === 1 ? "file" : "files"}]`;
-          lines.push(`[${entry.id}] ${promptAttribution(entry, message.role)?.label ?? message.role}: ${body}`);
+          lines.push(`[${entry.id}] ${promptAttribution(entry, message.role)?.label ?? message.role}: ${transcriptContinuation(body)}`);
         }
       }
       return text(lines.length ? lines.join("\n") : `Branch ${conversation.id} has no messages${args.before ? " before that entry" : ""}.`);
@@ -212,9 +212,12 @@ export function treeExtension(getHost: () => AgentHost) {
       + "Forks do not report back automatically; use read_branch to check progress.",
     parameters: forkParameters,
     prepareArguments: strictArguments(forkParameters),
-    structuredOutputSchema: birthResult,
     replay: "safe",
-    execute: ({ from, at, ...args }, api, context) => createAndSeed(getHost(), api, context, { ...args, fork: { from, at } }),
+    async execute({ from, at, ...args }, api, context) {
+      const result = await createAndSeed(getHost(), api, context, { ...args, fork: { from, at } });
+      // Keep the existing plain-text output for codemode callers.
+      return { output: result.output, isError: "isError" in result && result.isError };
+    },
   });
 
   const setModel = defineTool({

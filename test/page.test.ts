@@ -915,8 +915,17 @@ test("phone branch roles are literal snapshots and peer links navigate by exact 
   await browser.key("Escape");
   assert.equal(await browser.evaluate("document.querySelector('#branch-editor').open"), false);
   assert.equal(await browser.evaluate("location.hash"), child.hash);
+  await host.archive((await host.conversation(String(first)))!);
+  await browser.navigate("about:blank");
+  await browser.navigate(`${base}/${child.hash}`);
+  await on(child.hash, "Garden follow-up", body);
+  await touch(peer(0));
+  const archived = await until(() => browser.evaluate<string>("document.querySelector('#notice').textContent"),
+    text => text.includes("is archived"), 15_000);
+  assert.ok(archived.includes(`aipatty branches read ${first}`));
+  assert.equal(await browser.evaluate("location.hash"), child.hash);
   assert.deepEqual(browser.errors, []);
-  t.diagnostic(`Checked ${finalIds.length} peer cards, ${found.length} search links, one User card, and one inherited peer card.`);
+  t.diagnostic(`Checked ${finalIds.length} peer cards, ${found.length} search links, one User card, one inherited peer card, and archived-source guidance.`);
 });
 
 async function assertBranding(browser: Awaited<ReturnType<typeof openBrowser>>, name: string, title: string) {
