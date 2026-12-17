@@ -186,7 +186,7 @@ export function branchIdentity(getHarness: () => Harness) {
           const continuation = "Could not stop this turn. It is continuing with unverified branch input withheld. Check the outcome before retrying.";
           console.error(`Continuing with unverified peer input withheld: ${location} stage=abort category=${signal ? "not-cancelled" : "no-signal"}`);
           await notice(continuation);
-          return { messages: messages.map(message => isUser(message) && looksLikePeer(message) ? mapPeerText(message, () => withheld) : message) };
+          prompt = messages.map(message => isUser(message) && looksLikePeer(message) ? mapPeerText(message, () => withheld) : message);
         }
         // Request-only, so no old self-identity becomes a positional system message inherited by a fork.
         const identity = `Your current aipatty branch identity (JSON): ${promptJson({ branch: api.conversationId, role: branch?.role ?? null })}\n`

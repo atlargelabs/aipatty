@@ -341,7 +341,7 @@ test("a provenance read and abort failure reports the continuation and withholds
   const host = await openHost(fauxConfig(await fixture(t)), { models });
   t.after(() => host.close());
   const root = await branch(host, "root");
-  const target = await branch(host, (await host.newBranch("Fixture recipient")).id);
+  const target = await branch(host, (await host.newBranch("Fixture recipient", "Reviewer, 雪 & QA")).id);
   const body = "Private fixture peer body never logged.";
   assert.equal((await turn(host, root, "send_to_branch", { branch: target.id, message: body })).isError, false);
   await target.waitForIdle(ctx);
@@ -356,8 +356,13 @@ test("a provenance read and abort failure reports the continuation and withholds
     await say(host, target, input);
     assert.equal(lookup.mock.callCount(), 1);
     assert.equal(abort.mock.callCount(), 1);
-    const modelInput = requests.at(-1)!.filter(message => message.role === "user").map(messageText);
+    const lastRequest = requests.at(-1)!;
+    const modelInput = lastRequest.filter(message => message.role === "user").map(messageText);
     assert.deepEqual(modelInput, ["Branch-like input withheld: its sender could not be verified.", input]);
+    assert.deepEqual(selfIdentity(lastRequest), { branch: target.id, role: "Reviewer, 雪 & QA" });
+    const identity = lastRequest.find(message => message.role === "system" && message.sections?.["branch-identity"]);
+    assert.ok(identity?.role === "system");
+    assert.match(identity.sections?.["branch-identity"] ?? "", /Do not send automatic replies or acknowledgments/);
     const notices = (await entries(target)).filter(entry => operatorNotice(entry)?.label === "peer message");
     assert.equal(notices.length, 2);
     assert.ok(notices.every(entry => entry.model === undefined));
