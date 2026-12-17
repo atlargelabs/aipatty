@@ -6,13 +6,13 @@ export const publishPageTool = "publish_page";
 // Host-owned field on settled codemode results, never read from the script's output or return value.
 export const publishedPagesField = "aipattyPublishedPages";
 export const maxPageTitle = 100;
-export const maxSectionName = 60;
 const pageIdSource = "[0-9a-f]{32}";
 export const pageIdPattern = new RegExp(`^${pageIdSource}$`);
 export const pagePathPattern = new RegExp(`^${pagesPath}/(${pageIdSource})/$`);
 
 export type PageDetails = { id: string; title: string; mode: "static" | "interactive" };
-export type PageSection = { id: number; name: string; pages: PageDetails[] };
+// Legacy read envelope, kept for already-open chat tabs; there are no section operations.
+export type PagesLibrary = { sections: { pages: PageDetails[] }[] };
 
 export function pagePath(id: string): string {
   return `${pagesPath}/${id}/`;

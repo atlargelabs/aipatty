@@ -570,10 +570,17 @@ stored HTML is done. Use **Open full page** before following GitHub diff links, 
 
 `pages.sqlite` stays outside the release and survives ordinary restarts and upgrades. The upgrade backup does
 **not** include it. To back it up, stop the server and copy the file to a private location after the process
-exits. The library holds up to 128 pages of at most 256 KiB each and 32 sections including Unsorted. Editing a
-page in place with `publish_page` does not count as a new page. There is no browser editing API. The instance's
-existing SSH/tailnet access governs the library and direct page URLs; there is no separate login, publish
-listener, proxy or server-side page runtime.
+exits. The library holds up to 128 pages of at most 256 KiB each in one ordered list. New pages append, edits
+keep their position, and arrow moves persist. The trash button deletes immediately without confirmation or
+undo; saved conversations are unchanged. There is no browser editing API. The instance's existing SSH/tailnet
+access governs the library and direct page URLs; there is no separate login, publish listener, proxy or
+server-side page runtime.
+
+On upgrade from a version with sections, startup atomically flattens the library in its previous display order
+(section creation order, then position), without changing page URLs, titles, execution modes or HTML. The old
+schema and section names remain for ordinary rollback, which shows the flattened pages under **Unsorted**;
+rolling back the release does not restore the old grouping or recover deleted pages. An already-open chat tab
+can still check preview availability across the switch; reload an open library tab to get the new controls.
 
 The trial `/pages/ai-patty-usage` Tailscale mount is not a managed page and is not imported. Leave its routing
 and files as they are; any import is a separate operator follow-up.

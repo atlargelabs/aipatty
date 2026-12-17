@@ -135,12 +135,11 @@ function openPagesAt(path: string) {
         if (req.method !== "GET") {
           const body = await jsonBody(req);
           if (req.method === "DELETE") store.delete(body.id);
-          else if (body.action === "create") store.createSection(body.name);
-          else if (body.action === "move") store.move(body.id, body.section);
           else if (body.action === "step") store.step(body.id, body.direction);
           else throw new HttpError(400, "Unknown library action.");
         }
-        sendJson(res, 200, { sections: store.library() });
+        // Keep the read envelope so open chat tabs can check previews across upgrades and rollbacks.
+        sendJson(res, 200, { sections: [{ id: 1, name: "Unsorted", pages: store.library() }] });
       } else {
         const id = pagePathPattern.exec(pathname)?.[1];
         if (!id) throw new HttpError(404, "Page not found.");

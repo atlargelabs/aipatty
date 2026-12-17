@@ -1,5 +1,5 @@
 import { brandStylePath } from "../web/brand.ts";
-import { maxSectionName, pagesPath } from "./shared.ts";
+import { pagesPath } from "./shared.ts";
 
 export const libraryScriptPath = `${pagesPath}/library.js`;
 export const libraryStylePath = `${pagesPath}/library.css`;
@@ -22,14 +22,8 @@ export const libraryHtml = `<!doctype html>
   </div>
 </header>
 <main>
-  <p>Ask aipatty in any branch to publish a page. New pages appear in Unsorted. Opening a JavaScript page runs its code in a sandbox.</p>
-  <form id="new-section">
-    <label>Section name <input name="name" maxlength="${maxSectionName}" required></label>
-    <button type="submit" class="primary">Add section</button>
-    <button id="refresh" type="button">Refresh</button>
-  </form>
-  <p id="status" role="status">Loading library…</p>
-  <div id="sections"></div>
+  <p id="status" role="status" tabindex="-1">Loading library…</p>
+  <ul id="page-list" role="list" hidden></ul>
   <noscript>The library needs JavaScript to show and organize links. It does not run any published pages.</noscript>
 </main>
 </body>
@@ -38,16 +32,35 @@ export const libraryHtml = `<!doctype html>
 
 export const libraryCss = `
 :root { --content-width: 54rem; }
-main { max-width: var(--content-width); margin: 16px auto; padding-inline: 16px; }
-h2 { font-size: 1.125rem; }
-h2, p { overflow-wrap: anywhere; }
-label, input, select { min-width: 0; max-width: 100%; }
-input, select { font-size: 1rem; }
-button, select, input { min-height: 44px; }
-form, .page-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-section { margin-block: 12px; padding: 0 16px 8px; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; }
-li { margin-block: 12px; overflow-wrap: anywhere; }
-li small { margin-inline-start: 8px; color: var(--muted); }
-.page-actions { margin-top: 4px; }
-#status { min-height: 1.55em; }
+main { max-width: var(--content-width); margin: 12px auto; padding-inline: 16px; }
+#status { margin: 0 0 6px; color: var(--muted); font-size: .8125rem; overflow-wrap: anywhere; }
+#page-list { margin: 0; padding: 0; list-style: none; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; }
+#page-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 12px;
+  min-height: 39px;
+  padding-inline: 12px 8px;
+}
+#page-list li + li { border-top: 1px solid var(--line); }
+.page-title { display: grid; align-self: stretch; align-content: center; padding-block: 4px; font-weight: 600; overflow-wrap: anywhere; }
+.page-mode { color: var(--muted); white-space: nowrap; }
+.mode-short { display: none; }
+.page-actions { display: flex; }
+.page-actions .icon-button { width: 32px; height: 32px; border-color: transparent; background: transparent; }
+.page-actions .icon-button:enabled:not([aria-disabled]):hover { background: var(--quiet); }
+.page-actions .danger:enabled:not([aria-disabled]):hover { background: var(--danger-fill); }
+.page-actions .icon-button:disabled { opacity: .38; }
+.page-actions .icon-button[aria-disabled] { opacity: .62; cursor: wait; }
+.page-actions .icon-button:focus-visible { outline-offset: -2px; }
+@media (max-width: 600px), (any-pointer: coarse) {
+  .page-actions .icon-button { width: 44px; height: 44px; }
+}
+@media (max-width: 480px) {
+  main { padding-inline: 12px; }
+  #page-list li { padding-inline: 8px 4px; column-gap: 8px; }
+  .mode-full { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .mode-short { display: inline; }
+}
 `;

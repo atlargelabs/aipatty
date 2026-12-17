@@ -4,11 +4,12 @@ import assert from "node:assert/strict";
 import { mkdir, stat } from "node:fs/promises";
 import { get } from "node:http";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { startApi } from "../src/api.ts";
 import { openHost } from "../src/host.ts";
-import { pagePath, pagesLibraryApi, pagesPath, pagesPreviewScript, publishedPagesField, publishPageTool, type PageDetails, type PageSection } from "../src/pages/shared.ts";
-import { maxHtmlBytes } from "../src/pages/store.ts";
+import { pagePath, pagesLibraryApi, pagesPath, pagesPreviewScript, publishedPagesField, publishPageTool, type PageDetails, type PagesLibrary } from "../src/pages/shared.ts";
+import { maxHtmlBytes, openPagesStore } from "../src/pages/store.ts";
 import { messageText, type ConversationPage } from "../src/protocol.ts";
 import { brandStylePath } from "../src/web/brand.ts";
 import { fauxPages } from "./fixtures/pages.ts";
@@ -32,10 +33,13 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
     host = await openHost(config, { models: faux.models });
     api = await start();
   };
-  const sections = async () => {
+  const library = async () => {
     const response = await request(pagesLibraryApi);
     assert.equal(response.status, 200);
-    return (await response.json() as { sections: PageSection[] }).sections;
+    const { sections } = await response.json() as PagesLibrary;
+    const pages = sections.flatMap(section => section.pages);
+    assert.deepEqual(sections, [{ id: 1, name: "Unsorted", pages }], "keep the existing read envelope for open chat previews");
+    return pages;
   };
   const edit = (body: object, method = "POST", headers?: Record<string, string>) => request(pagesLibraryApi, {
     method, body: JSON.stringify(body), headers: { "Content-Type": "application/json", ...headers },
@@ -51,7 +55,7 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   const fontPolicy = (origin: string) => `font-src ${fontPaths.map(path => origin + path).join(" ")}`;
 
   assert.ok((await stat(join(dir, "pages.sqlite"))).isFile());
-  assert.deepEqual(await sections(), [{ id: 1, name: "Unsorted", pages: [] }]);
+  assert.deepEqual(await library(), []);
   const chat = await request("/");
   assert.match(await chat.text(), /href="\/pages">Pages</);
   assert.match(chat.headers.get("content-security-policy")!, /frame-src 'self'/);
@@ -149,14 +153,11 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   assert.equal((await edit({ id: first.page.id }, "DELETE", { Origin: "null" })).status, 403);
   assert.equal((await edit({ id: first.page.id }, "DELETE", { "Content-Type": "text/plain" })).status, 415);
   assert.equal((await request(pagesLibraryApi, { method: "OPTIONS" })).status, 405);
-  assert.deepEqual(await sections(), [{ id: 1, name: "Unsorted", pages: [first.page, second.page] }]);
+  assert.deepEqual(await library(), [first.page, second.page]);
 
-  assert.equal((await edit({ action: "create", name: "Reports" }, "POST", { Origin: base() })).status, 200);
-  const [, reports] = await sections();
-  for (const { page } of [first, second]) {
-    assert.equal((await edit({ action: "move", id: page.id, section: reports.id })).status, 200);
-  }
-  assert.equal((await edit({ action: "step", id: second.page.id, direction: "up" })).status, 200);
+  assert.equal((await edit({ action: "create", name: "Reports" })).status, 400);
+  assert.equal((await edit({ action: "move", id: first.page.id, section: 1 })).status, 400);
+  assert.equal((await edit({ action: "step", id: second.page.id, direction: "up" }, "POST", { Origin: base() })).status, 200);
   const pageId = first.page.id;
   const updated = await faux.publish(host, independent, { pageId, title: "Renamed", interactive: false });
   assert.deepEqual(updated.page, { ...first.page, title: "Renamed" });
@@ -180,26 +181,96 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   await rejectPublish({ pageId: null, title, html: contents[2] }, /\/pageId: expected string/);
   await rejectPublish({ pageId: "0".repeat(32), title, html: contents[2] }, /Page no longer available/);
   await restart();
-  assert.deepEqual(await sections(), [
-    { id: 1, name: "Unsorted", pages: [] },
-    { ...reports, pages: [second.page, updated.page] },
-  ]);
+  assert.deepEqual(await library(), [second.page, updated.page]);
   await checkPage(updated.page, revisedHtml);
   await checkPage(second.page, revisedHtml);
   const third = await publish(independent, 2);
   assert.equal((await edit({ id: pageId }, "DELETE")).status, 200);
   await rejectPublish({ pageId, title, html: contents[0] }, /Page no longer available/);
   await restart();
-  assert.deepEqual(await sections(), [
-    { id: 1, name: "Unsorted", pages: [third.page] },
-    { ...reports, pages: [second.page] },
-  ]);
+  assert.deepEqual(await library(), [second.page, third.page]);
   assert.equal((await request(pagePath(pageId))).status, 404);
   const { entries } = await (await request("/api/conversations/root?limit=100")).json() as ConversationPage;
   const original = entries.flatMap(entry => entry.model ?? []).find(message =>
     message.role === "toolResult" && message.toolName === publishPageTool && messageText(message) === first.text);
   assert.ok(original?.role === "toolResult", "editing and deleting leave the original result text unchanged");
   assert.deepEqual(original.details, first.page);
+});
+
+const legacyHtml = (page: PageDetails) => Buffer.from(`<p>${page.title} 🟢</p>`);
+
+function seedLegacyPages(path: string, rows: [PageDetails, number, number][]) {
+  using db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE sections (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE) STRICT;
+    INSERT INTO sections (id, name) VALUES (1, 'Unsorted'), (3, 'Zebra'), (5, 'Empty'), (9, 'Alpha');
+    CREATE TABLE pages (
+      id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, mode TEXT NOT NULL CHECK (mode IN ('static', 'interactive')),
+      html BLOB NOT NULL, section INTEGER NOT NULL REFERENCES sections(id), position INTEGER NOT NULL
+    ) STRICT;
+  `);
+  const insert = db.prepare("INSERT INTO pages (id, title, mode, html, section, position) VALUES (?, ?, ?, ?, ?, ?)");
+  for (const [page, section, position] of rows) insert.run(page.id, page.title, page.mode, legacyHtml(page), section, position);
+}
+
+type Store = ReturnType<typeof openPagesStore>;
+function withStore<T>(path: string, use: (store: Store) => T): T {
+  const store = openPagesStore(path);
+  try { return use(store); } finally { store.close(); }
+}
+
+test("opening the legacy Pages schema preserves every page in one durable library order", async t => {
+  const path = join(await fixture(t), "pages.sqlite");
+  const [first, boundary, next, tied, last] = [5, 2, 3, 4, 1].map((n, i): PageDetails => ({
+    id: String(n).repeat(32), title: `Legacy ${i + 1}`, mode: i % 2 ? "interactive" : "static",
+  }));
+  const original = [first, boundary, next, tied, last];
+  seedLegacyPages(path, [[last, 9, 0], [tied, 3, 3], [first, 1, 2], [next, 3, 3], [boundary, 1, 10]]);
+
+  const library = (store: Store) => store.library().map(page => ({ ...page }));
+  withStore(path, store => {
+    assert.deepEqual(library(store), original);
+    for (const page of original) {
+      const served = store.page(page.id)!;
+      assert.equal(served.mode, page.mode);
+      assert.deepEqual(Buffer.from(served.html), legacyHtml(page));
+    }
+    store.step(next.id, "up"); // Cross what was the boundary between Unsorted and Zebra.
+  });
+  const edited = { ...first, title: "Renamed" };
+  const appended = withStore(path, store => {
+    assert.deepEqual(library(store), [first, next, boundary, tied, last]);
+    store.step(first.id, "up");
+    store.step(last.id, "down");
+    store.save({ pageId: first.id, title: edited.title });
+    const added = store.save({ title: "New page", html: "<p>New</p>" });
+    store.delete(boundary.id);
+    return added;
+  });
+  const final = [edited, next, tied, last, appended];
+  withStore(path, store => {
+    assert.deepEqual(library(store), final);
+    assert.equal(store.page(boundary.id), undefined);
+    assert.deepEqual(Buffer.from(store.page(first.id)!.html), legacyHtml(first), "editing the title keeps the original bytes");
+  });
+
+  using rollback = new DatabaseSync(path, { readOnly: true });
+  assert.deepEqual(rollback.prepare("SELECT name FROM sections ORDER BY id").all().map(row => row.name), ["Unsorted", "Zebra", "Empty", "Alpha"]);
+  const oldOrder = rollback.prepare("SELECT id, position FROM pages WHERE section = 1 ORDER BY position").all();
+  assert.deepEqual(oldOrder.map(row => row.id), final.map(page => page.id));
+  assert.deepEqual(oldOrder.map(row => row.position), [0, 1, 3, 4, 5], "reopening an already flat library doesn't renumber it");
+});
+
+test("tied legacy page positions can be reordered even if all pages were in Unsorted", async t => {
+  const path = join(await fixture(t), "pages.sqlite");
+  const first: PageDetails = { id: "a".repeat(32), title: "First", mode: "static" };
+  const second: PageDetails = { id: "b".repeat(32), title: "Second", mode: "static" };
+  seedLegacyPages(path, [[second, 1, 7], [first, 1, 7]]);
+  withStore(path, store => {
+    assert.deepEqual(store.library().map(page => page.id), [first.id, second.id]);
+    store.step(second.id, "up");
+  });
+  withStore(path, store => assert.deepEqual(store.library().map(page => page.id), [second.id, first.id]));
 });
 
 test("the conversation model sees the brand default and reviewed PR handoff instructions", async t => {

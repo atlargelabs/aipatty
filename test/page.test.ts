@@ -3158,37 +3158,87 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   checkReport(false, 1);
   await intact();
 
-  const beforeLibrary = requested.filter(url => url === base + jsPath || url === base + htmlPath).length;
+  const longTitle = "W".repeat(100);
+  const { page: longPage } = await faux.publish(host, String(safeBranch.id), { title: longTitle, html: "<p>Long title</p>" });
+  const longPath = pagePath(longPage.id);
+  const pageRequests = () => requested.filter(url => [htmlPath, jsPath, longPath].some(path => url === base + path)).length;
+  const beforeLibrary = pageRequests();
+  const row = (page: PageDetails) => `#page-list li[data-page="${page.id}"]`;
+  const action = (page: PageDetails, which: string) => `${row(page)} button[data-action="${which}"]`;
+  const status = "document.querySelector('#status[role=status]').textContent";
+  const order = (...paths: string[]) => until(() => browser.evaluate<string[]>(`Array.from(
+    document.querySelectorAll('#page-list a'), a => a.getAttribute('href'))`), links => links.join() === paths.join());
+  const checkBounds = async (first: PageDetails, last: PageDetails) => {
+    const disabled = await browser.evaluate(`Array.from(document.querySelectorAll('#page-list button:disabled'),
+      button => [button.closest('li').dataset.page, button.dataset.action])`);
+    assert.deepEqual(disabled, [[first.id, "up"], [last.id, "down"]]);
+  };
+
+  await browser.viewport(1040, 680);
   await browser.navigate(base + pagesPath);
   await assertBranding(browser, "Pages", "Pages · aipatty");
-  await wait("document.querySelectorAll('#sections li').length === 2");
+  await order(htmlPath, jsPath, longPath);
   assert.deepEqual(await browser.evaluate(`[
-    document.querySelector('#sections h2').textContent, document.querySelector('#sections a').textContent,
-    document.querySelectorAll('#sections em, iframe').length,
-  ]`), ["Unsorted", title, 0]);
+    document.querySelector('header a[href="/"]').textContent,
+    document.querySelectorAll('main ul').length,
+    document.querySelectorAll('main h2, main section, main form, main select, main em, iframe, #page-list a[target]').length,
+    [...document.querySelectorAll('#page-list a')].map(a => a.textContent),
+    [...document.querySelectorAll('.page-mode')].map(mode => mode.innerText),
+  ]`), ["Back to chat", 1, 0, [title, "Interactive", longTitle], ["Static HTML", "JavaScript", "Static HTML"]]);
+  await assertIconButtons(browser, "#page-list button", [title, "Interactive", longTitle].flatMap(name => [
+    `Move ${name} up`, `Move ${name} down`, `Delete ${name}`,
+  ]));
+  await checkBounds(staticPage, longPage);
+  const compact = await browser.evaluate(`Array.from(document.querySelectorAll('#page-list li')).slice(0, 2).every(row => {
+    const { height } = row.getBoundingClientRect();
+    const title = row.querySelector('a'), link = title.getBoundingClientRect();
+    const buttons = Array.from(row.querySelectorAll('button'), button => button.getBoundingClientRect());
+    return height >= 39 && height <= 40 && getComputedStyle(title).textDecorationLine === 'underline'
+      && buttons.every(({ left, top, bottom, width }) => left >= link.right && top >= link.top && bottom <= link.bottom && width <= 40);
+  })`);
+  assert.equal(compact, true, "short desktop rows keep underlined titles and all actions on one line");
+
+  const focusedUp = `document.activeElement === document.querySelector(${JSON.stringify(action(longPage, "up"))})`;
   await browser.evaluate(`window.originalFetch = fetch;
-    window.fetch = (...args) => new Promise(resolve => { window.saveLibrary = () => resolve(originalFetch(...args)); });
-    document.querySelector('#new-section input').value = 'Reports <b>as text</b>';
-    document.querySelector('#new-section').requestSubmit()`);
-  assert.deepEqual(await browser.evaluate(`[document.querySelector('#new-section').inert, document.querySelector('#sections').inert,
-    document.querySelector('#status').textContent]`), [true, true, "Saving…"]);
+    window.fetch = (...args) => new Promise(resolve => { window.saveLibrary = () => resolve(originalFetch(...args)); });`);
+  await activate(browser, action(longPage, "up"));
+  await wait("typeof window.saveLibrary === 'function'");
+  assert.deepEqual(await browser.evaluate(`[${focusedUp}, ${status},
+    [...document.querySelectorAll('#page-list button:enabled')].every(button => button.ariaDisabled === 'true')]`),
+  [true, "Saving…", true], "pending actions are marked unavailable without taking focus");
   await browser.evaluate("window.fetch = originalFetch; window.saveLibrary(); undefined");
-  await wait("document.querySelectorAll('#sections section').length === 2 && !document.querySelector('#sections').inert");
-  assert.equal(await browser.evaluate("document.querySelector('#sections section:last-child h2').textContent"), "Reports <b>as text</b>");
-  for (const [index, path] of [htmlPath, jsPath].entries()) {
-    await browser.evaluate(`{
-      const select = document.querySelector('a[href="${path}"]').closest('li').querySelector('select');
-      select.selectedIndex = 1; select.dispatchEvent(new Event('change'));
-    }`);
-    await wait(`document.querySelectorAll('#sections section:last-child li').length === ${index + 1}`);
-  }
-  await tap('button[aria-label="Move Interactive up"]');
-  await wait(`document.querySelector('#sections section:last-child a').getAttribute('href') === '${jsPath}'`);
-  await browser.evaluate(`window.confirm = message => { window.confirmation = message; return true; };`);
-  await tap('button[aria-label="Delete Interactive"]');
-  await wait(`!document.querySelector('#sections a[href="${jsPath}"]')`);
-  assert.match(await browser.evaluate<string>("window.confirmation"), /Delete “Interactive”.*history will be kept/i);
-  assert.equal(requested.filter(url => url === base + jsPath || url === base + htmlPath).length, beforeLibrary, "the trusted library requests no published HTML");
+  await order(htmlPath, longPath, jsPath);
+  await checkBounds(staticPage, jsPage);
+  assert.equal(await browser.evaluate(status), "Moved page up.");
+  assert.equal(await browser.evaluate(focusedUp), true);
+  await activate(browser, action(staticPage, "down"));
+  await order(longPath, htmlPath, jsPath);
+
+  await browser.viewport(320, 650);
+  await browser.emulateTouch();
+  await browser.navigate(`${base + pagesPath}/`);
+  await order(longPath, htmlPath, jsPath);
+  await checkBounds(longPage, jsPage);
+  assert.equal(await browser.evaluate(`document.fonts.ready.then(() => {
+    const title = document.querySelector('#page-list a');
+    const range = document.createRange();
+    range.selectNodeContents(title);
+    return document.documentElement.scrollWidth === innerWidth && range.getClientRects().length > 1
+      && Array.from(document.querySelectorAll('#page-list :is(a, button)'), el => el.getBoundingClientRect())
+        .every(({ width, height, left, right }) => width >= 44 && height >= 44 && left >= 0 && right <= innerWidth);
+  })`), true, "narrow touch layout wraps a long unbroken title, fits controls, and has no horizontal scroll");
+  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('.mode-short[aria-hidden="true"]')].map(mode => mode.innerText)`), ["HTML", "HTML", "JS"]);
+  await browser.evaluate(`window.confirm = () => { throw new Error('Pages deletion must not ask for confirmation'); };
+    document.querySelector(${JSON.stringify(action(jsPage, "trash"))}).focus();`);
+  await touchButton(browser, action(jsPage, "trash"));
+  await order(longPath, htmlPath);
+  assert.match(await browser.evaluate<string>(status), /Page deleted/);
+  assert.equal(await browser.evaluate(`document.activeElement.getAttribute('href')`), htmlPath, "focus moves to a nearby title after deletion");
+  await checkBounds(longPage, staticPage);
+  assert.equal((await fetch(base + jsPath)).status, 404);
+  await browser.navigate(base + pagesPath);
+  await order(longPath, htmlPath);
+  assert.equal(pageRequests(), beforeLibrary, "the trusted library requests no published HTML");
 
   await browser.navigate(base);
   await wait(`document.querySelector('#entries').textContent.includes('Page no longer available.')`);
