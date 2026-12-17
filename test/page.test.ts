@@ -19,6 +19,7 @@ import { runInspector } from "../src/pi-run-inspect.ts";
 import { forkPromptEntryKind, messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
 import { createScheduleTask, scheduling } from "../src/schedules.ts";
 import { brandStylePath } from "../src/web/brand.ts";
+import { peerEntryKind } from "../src/web/shared.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { accountsSqlAvailable, fixtureProposalId, importLedgerRows } from "./fixtures/accounts-sql.ts";
 import { fixtureApp } from "./fixtures/app.ts";
@@ -529,19 +530,33 @@ test("unread dots follow saved messages and the selected masthead follows the ru
   assert.deepEqual(browser.errors, []);
 });
 
-test("a tool-authored fork prompt is saved Assistant prose, but identical browser input is User", { skip: !chrome, timeout: 60_000 }, async t => {
+async function fillBranchEditor(browser: Awaited<ReturnType<typeof openBrowser>>, heading: string, title: string, role = "") {
+  assert.deepEqual(await browser.evaluate(`[
+    document.querySelector('#branch-editor').matches(':modal'),
+    document.querySelector('#branch-editor-heading').textContent,
+    document.activeElement.id,
+    document.querySelector('#branch-editor-role').value,
+  ]`), [true, heading, "branch-editor-title", ""]);
+  await browser.type(title);
+  if (role) {
+    await browser.key("Tab");
+    assert.equal(await browser.evaluate("document.activeElement.id"), "branch-editor-role");
+    await browser.type(role);
+  }
+}
+
+test("a legacy fork prompt is saved Assistant prose, but identical browser input is User", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(fauxConfig(await fixture(t)));
   const api = await startApi(host, health, 0);
   t.after(async () => { await api.close(); await host.close(); });
   const base = `http://127.0.0.1:${api.port}`;
   const title = "Sample review";
   const content = "Review the **sample** notes.";
-  await say(host, "root", `call fork_branch ${JSON.stringify({ title, message: content })}`);
-  const created = (await host.branches()).branches.find(info => info.title === title)!;
+  const created = await host.fork((await host.conversation("root"))!, { title });
   const branch = (await host.conversation(String(created.id)))!;
-  await branch.waitForIdle(ctx);
-  const { items } = await branch.entries({}, 10, undefined, ctx);
-  const seed = items.find(entry => entry.kind === forkPromptEntryKind)!;
+  // The current fork tool delivers a peer message. Seed the older saved entry kind explicitly.
+  const seed = await (await branch.submit({ type: "input", content, entry: { kind: forkPromptEntryKind } }, ctx)).wait(ctx);
+  assert.equal(seed.status, "done");
 
   const browser = await openBrowser(t);
   await browser.navigate(`${base}/#${branch.id}`);
@@ -562,8 +577,8 @@ test("a tool-authored fork prompt is saved Assistant prose, but identical browse
       colors: [style.borderInlineStartColor, style.backgroundColor, getComputedStyle(role).backgroundColor],
       strong: card.querySelector('.card-body strong')?.textContent };
   })`);
-  assert.equal(prompt.key, `${seed.id}:0`);
-  assert.equal(prompt.label, `Assistant · ${seed.id}`);
+  assert.equal(prompt.key, `${seed.entry}:0`);
+  assert.equal(prompt.label, `Assistant · ${seed.entry}`);
   assert.equal(prompt.strong, "sample");
   assert.equal(answer.classes, "entry prose assistant");
   assert.match(answer.label, /^Assistant · \d+$/);
@@ -577,12 +592,14 @@ test("a tool-authored fork prompt is saved Assistant prose, but identical browse
 
   await browser.evaluate(`window.prompt = () => 'sample'; document.querySelector('#search').click()`);
   const search = await until(() => browser.evaluate<string>("document.querySelector('#notice').textContent"), text => text.includes(content));
-  assert.ok(search.split("\n").includes(`[${seed.id}] Assistant: ${content}`));
+  assert.ok(search.split("\n").includes(`[${seed.entry}] Assistant: ${content}`));
   assert.ok(search.split("\n").includes(`[${user.key.split(":")[0]}] user: ${content}`));
 
   const forkHere = `#entries [data-key="${prompt.key}"] button[data-action="fork"]`;
   await assertIconButtons(browser, forkHere, ["Fork here"]);
-  await browser.evaluate(`window.prompt = () => 'Inherited sample'; document.querySelector(${JSON.stringify(forkHere)}).click()`);
+  await browser.evaluate(click(forkHere));
+  await fillBranchEditor(browser, "Fork branch", "Inherited sample");
+  await browser.key("Enter");
   await waitFor(browser, "the fork from the first prompt", state =>
     state.title === "Inherited sample" && state.messages.at(-1) === "Review the sample notes.");
   const marker = `#entries .prose.assistant.inherited[data-key="${prompt.key}"] .inherited-marker:not([hidden])`;
@@ -622,12 +639,14 @@ test("toolbar New starts blank, Fork here keeps history, and Archive works while
   assert.equal(await browser.evaluate(`document.querySelector('#new').textContent`), "New");
   const forkHere = '#entries .assistant button[data-action="fork"]';
   await assertIconButtons(browser, forkHere, ["Fork here"]);
-  await browser.evaluate(`window.prompt = () => 'Main'; document.querySelector('#entries .user button').focus()`);
+  await browser.evaluate(`document.querySelector('#entries .user button').focus()`);
   await browser.key("Tab");
   assert.equal(await browser.evaluate(`(() => {
     const focused = document.activeElement;
     return focused.matches(${JSON.stringify(forkHere)} + ':focus-visible') && getComputedStyle(focused).outlineStyle === 'solid';
   })()`), true);
+  await browser.key("Enter");
+  await fillBranchEditor(browser, "Fork branch", "Main");
   await browser.key("Enter");
   const side = await waitFor(browser, "the fork at the selected entry", state => state.current === "Main" && state.messages.length === 2);
   assert.deepEqual(side.messages, home.messages.slice(0, 2));
@@ -665,7 +684,9 @@ test("toolbar New starts blank, Fork here keeps history, and Archive works while
   assert.deepEqual(await row(), running);
   assert.deepEqual(await browser.evaluate(`[${lineage}.getAttribute('d'), getComputedStyle(${lineage}).stroke]`), [path, cyan]);
 
-  await browser.evaluate(`window.prompt = () => 'Fresh'; document.querySelector('#new').click()`);
+  await browser.evaluate(click("#new"));
+  await fillBranchEditor(browser, "New branch", "Fresh");
+  await browser.key("Enter");
   const fresh = await waitFor(browser, "a blank branch", state => state.current === "Fresh" && state.messages.length === 0);
   const mutedRing = await browser.evaluate(`getComputedStyle(document.querySelector('li[data-branch="1"] .branch-ring')).borderTopColor`);
   assert.deepEqual(await row(), { ...running, current: null, ring: mutedRing });
@@ -709,6 +730,193 @@ test("toolbar New starts blank, Fork here keeps history, and Archive works while
   assert.equal(await browser.evaluate(`document.querySelector('#input').value`), "unsent draft");
   assert.match(await browser.evaluate<string>(`document.querySelector('#notice:not([hidden])').textContent`), /draft was kept.*root branch/);
   assert.deepEqual(browser.errors, []);
+});
+
+test("phone branch roles are literal snapshots and peer links navigate by exact branch ID", { skip: !chrome, timeout: 60_000 }, async t => {
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}`;
+  const recipient = (await host.conversation("root"))!;
+  const role = "R&D <b> café・雪";
+  const revised = "Plan — café + 雪";
+  const deliveries = [
+    ["Share the pea notes.", "Garden note: sow the peas."],
+    ["Share the bean notes.", "Garden note: label the beans."],
+    ["Share the tray notes.", "Garden note: move the trays."],
+    ["Share the seed notes.", "Garden note: count the seeds."],
+  ] as const;
+  const respond: FauxResponseFactory = ({ messages }) => {
+    const last = messages.at(-1)!;
+    const delivery = last.role === "user" && deliveries.find(([request]) => request === messageText(last));
+    if (delivery) return fauxAssistantMessage(fauxToolCall("send_to_branch", { branch: recipient.id, message: delivery[1] }), { stopReason: "toolUse" });
+    if (last.role === "toolResult") return fauxAssistantMessage(messageText(last));
+    return fauxAssistantMessage("Ready for the sample garden.");
+  };
+  faux.setResponses(Array.from({ length: 20 }, () => respond));
+  await host.setRole(recipient, "Coordinator");
+  await say(host, "root", "Collect the garden notes here.");
+
+  const browser = await openBrowser(t);
+  await browser.viewport(390, 844);
+  await browser.emulateTouch();
+  const touch = (selector: string) => touchButton(browser, selector);
+  const screenshot = async (name: string) => {
+    if (!process.env.BRANCH_ROLE_SCREENSHOTS) return;
+    const path = join(process.env.BRANCH_ROLE_SCREENSHOTS, name);
+    await browser.evaluate("document.fonts.ready.then(() => true)");
+    await browser.screenshot(path);
+    t.diagnostic(`Captured ${path}`);
+  };
+  const main = `#${recipient.id}`;
+  const on = (hash: string, title: string, message?: string) => waitFor(browser, `${title} at ${hash}`, state =>
+    state.hash === hash && state.current === title && (!message || state.messages.includes(message)));
+  await browser.navigate(base);
+  await on(main, "Main", "Collect the garden notes here.");
+  const newBranch = async (title: string) => {
+    await touch("#new");
+    await fillBranchEditor(browser, "New branch", title, role);
+    await touch("#branch-editor-save");
+    const state = await waitFor(browser, `blank ${title}`, state => state.current === title && state.messages.length === 0);
+    const id = Number(state.hash.slice(1));
+    const info = (await host.branches()).branches.find(branch => branch.id === id)!;
+    assert.deepEqual([info.role, info.parent], [role, null]);
+    const branch = (await host.conversation(String(id)))!;
+    assert.equal((await branch.entries({}, 10, undefined, ctx)).items.length, 0);
+    return id;
+  };
+  const first = await newBranch("Pea notes");
+  const second = await newBranch("Bean notes");
+  assert.notEqual(first, second);
+  const sources = [first, second, first, first];
+  const deliver = async (index: number) => {
+    await say(host, String(sources[index]), deliveries[index][0]);
+    await recipient.waitForIdle(ctx);
+  };
+  await deliver(0);
+  await deliver(1);
+  await touch("#menu");
+  await touch(`li[data-branch="${recipient.id}"] > .branch-row .branch-item`);
+  const peerLinks = "#entries a.role.source-branch";
+  const linkDetails = (selector: string) => browser.evaluate<[string, string, string | null, number][]>(`
+    [...document.querySelectorAll(${JSON.stringify(selector)})].map(a => [a.textContent, a.getAttribute('href'), a.getAttribute('target'), a.childElementCount])
+  `);
+  const sourceLabel = (index: number, snapshot?: string) => snapshot
+    ? `Assistant#${snapshot} (branch ${sources[index]})` : `Assistant#${sources[index]}`;
+  const peer = (index: number) => `${peerLinks}[href="#${sources[index]}"]`;
+  const cardKeys = () => browser.evaluate<string[]>(`[...document.querySelectorAll(${JSON.stringify(peerLinks)})]
+    .map(a => a.closest('.entry').dataset.key.split(':')[0])`);
+  const checkPeers = async (snapshots: (string | undefined)[]) => {
+    const ids = await cardKeys();
+    assert.deepEqual(await linkDetails(peerLinks), snapshots.map((snapshot, i) =>
+      [`${sourceLabel(i, snapshot)} · ${ids[i]}`, `#${sources[i]}`, null, 0]));
+    assert.deepEqual(await browser.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(peerLinks)}), a =>
+      a.closest('.entry.assistant').querySelector('.card-body').innerText)`), deliveries.slice(0, snapshots.length).map(([, body]) => body));
+    return ids;
+  };
+  await waitFor(browser, "Main's two peer notes and replies", state =>
+    state.hash === main && state.messages.length === 6 && state.messages.at(-1) === "Ready for the sample garden.");
+  const initialIds = await checkPeers([role, role]);
+  await screenshot("branch-peer-transcript-phone.png");
+
+  // A normal fragment link changes the selected transcript without a reload or new tab. Back returns to the recipient.
+  await browser.evaluate("window.branchLinkTest = true");
+  const back = async () => {
+    await browser.evaluate("history.back()");
+    await on(main, "Main", deliveries[1][1]);
+    assert.deepEqual(await browser.tabs(), [`${base}/${main}`]);
+    assert.equal(await browser.evaluate("window.branchLinkTest"), true);
+  };
+  await touch(peer(0));
+  await on(`#${first}`, "Pea notes", deliveries[0][0]);
+  assert.deepEqual(await cardKeys(), []);
+  assert.deepEqual(await browser.tabs(), [`${base}/#${first}`]);
+  await back();
+  await browser.evaluate("window.prompt = () => 'Garden note:'");
+  await touch("#search");
+  const results = "#notice a.source-branch";
+  const found = await until(() => linkDetails(results), links => links.length === 2);
+  assert.deepEqual(found, [1, 0].map(i => [sourceLabel(i, role), `#${sources[i]}`, null, 0]));
+  await activate(browser, `${results}[href="#${second}"]`);
+  await on(`#${second}`, "Bean notes", deliveries[1][0]);
+  assert.deepEqual(await cardKeys(), []);
+  assert.deepEqual(await browser.tabs(), [`${base}/#${second}`]);
+  await back();
+
+  const editRole = async (value: string) => {
+    await touch("#branch-more");
+    await browser.key("Tab");
+    assert.equal(await browser.evaluate("document.activeElement.id"), "edit-role");
+    await browser.key("Enter");
+    assert.deepEqual(await browser.evaluate(`(() => {
+      const dialog = document.querySelector('#branch-editor');
+      const field = document.querySelector('#branch-editor-role');
+      return [dialog.matches(':modal'), document.getElementById(dialog.getAttribute('aria-labelledby')).textContent,
+        document.activeElement.id, field.labels[0].innerText, field.value,
+        document.getElementById(field.getAttribute('aria-describedby')).textContent.includes('Leave blank for no role.')];
+    })()`), [true, "Edit branch role", "branch-editor-role", "Role (optional)", value, true]);
+  };
+  const saveRole = async (value: string) => {
+    await browser.evaluate("document.querySelector('#branch-editor-role').select()");
+    if (value) await browser.type(value);
+    else await browser.key("Backspace");
+    await browser.key("Enter");
+    await until(() => browser.evaluate("!document.querySelector('#branch-editor').open"));
+    assert.equal(await browser.evaluate("document.activeElement.id"), "branch-more");
+    assert.equal((await host.branches()).branches.find(branch => branch.id === first)?.role, value || undefined);
+  };
+  await touch(peer(0));
+  await on(`#${first}`, "Pea notes", deliveries[0][0]);
+  await editRole(role);
+  await screenshot("branch-role-editor-phone.png");
+  await saveRole(revised);
+  await deliver(2);
+  await back();
+  await on(main, "Main", deliveries[2][1]);
+  await checkPeers([role, role, revised]);
+  await touch(peer(0));
+  await on(`#${first}`, "Pea notes", deliveries[2][0]);
+  await editRole(revised);
+  await saveRole("");
+  await deliver(3);
+  await back();
+  await on(main, "Main", deliveries[3][1]);
+  const finalIds = await checkPeers([role, role, revised, undefined]);
+  assert.deepEqual(finalIds.slice(0, 2), initialIds);
+
+  // Supplying trusted-looking fields on the browser's normal message route cannot turn User into a peer.
+  const body = deliveries[0][1];
+  const forged = { content: body, role: "assistant", entry: { kind: peerEntryKind, data: { sourceBranch: first, sourceRole: role, body } } };
+  assert.equal(await browser.evaluate(`fetch('/api/conversations/${recipient.id}/messages', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: ${JSON.stringify(JSON.stringify(forged))},
+  }).then(response => response.status)`), 202);
+  await waitFor(browser, "both copies of the garden note", state => state.messages.filter(message => message === body).length === 2);
+  const [label, id, tag, text] = await browser.evaluate<string[]>(`(() => {
+    const card = [...document.querySelectorAll('#entries .entry.prose.user')].at(-1);
+    const role = card.querySelector('.role');
+    return [role.textContent, card.dataset.key.split(':')[0], role.tagName, card.querySelector('.card-body').innerText];
+  })()`);
+  assert.deepEqual([label, tag, text], [`User · ${id}`, "SPAN", body]);
+  assert.equal((await cardKeys()).length, 4);
+
+  await touch(`#entries [data-key="${initialIds[0]}:0"] button[data-action="fork"]`);
+  await fillBranchEditor(browser, "Fork branch", "Garden follow-up");
+  await touch("#branch-editor-save");
+  const child = await waitFor(browser, "the fork through the first peer note", state =>
+    state.current === "Garden follow-up" && state.messages.at(-1) === body);
+  assert.deepEqual(await linkDetails("#entries .entry.inherited a.role.source-branch"),
+    [[`${sourceLabel(0, role)} · ${initialIds[0]}`, `#${first}`, null, 0]]);
+  assert.equal(await browser.evaluate(
+    `!document.querySelector('#entries [data-key="${initialIds[0]}:0"] .inherited-marker').hidden`), true);
+  await editRole(""); // Forked history keeps the old attribution, not Main's Coordinator role.
+  await browser.key("Escape");
+  assert.equal(await browser.evaluate("document.querySelector('#branch-editor').open"), false);
+  assert.equal(await browser.evaluate("location.hash"), child.hash);
+  assert.deepEqual(browser.errors, []);
+  t.diagnostic(`Checked ${finalIds.length} peer cards, ${found.length} search links, one User card, and one inherited peer card.`);
 });
 
 async function assertBranding(browser: Awaited<ReturnType<typeof openBrowser>>, name: string, title: string) {

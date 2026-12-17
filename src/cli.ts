@@ -4,7 +4,7 @@ import { on } from "node:events";
 import WebSocket, { type RawData } from "ws";
 import { LOOPBACK, readFaux, readPort } from "./config.ts";
 import type { BranchInfo, SearchMatch } from "./branches.ts";
-import { failureText, messageText, operatorNotice, promptAttribution, shutdownHeader, upgradeCommand,
+import { failureText, messageText, operatorNotice, promptAttribution, shutdownHeader, transcriptText, upgradeCommand,
   type ConversationPage, type StreamFrame } from "./protocol.ts";
 import { branchLine } from "./tools.ts";
 
@@ -96,10 +96,18 @@ async function log(base: URL, root: string, limit?: number): Promise<void> {
     const notice = operatorNotice(entry);
     if (notice) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${notice.label}: ${notice.text}`);
     for (const message of entry.model ?? []) {
-      const text = messageText(message);
-      if (text) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${promptAttribution(entry, message.role)?.label ?? message.role}: ${text}`);
+      const attribution = promptAttribution(entry, message.role);
+      const text = terminalProse(transcriptText(entry, message), attribution?.sourceBranch);
+      if (text) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${attribution?.label ?? message.role}: ${text}`);
     }
   }
+}
+
+/** A peer's body is untrusted terminal text, not escape sequences or cursor/direction controls. */
+function terminalProse(text: string, sourceBranch?: number): string {
+  if (sourceBranch === undefined) return text;
+  return text.replace(/\r\n/g, "\n").replace(/[\p{Cc}\p{Bidi_Control}]/gu, char => char === "\n" || char === "\t"
+    ? char : `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 const usage = `Usage: aipatty [--port <n>] [--branch <id>] <command>
@@ -177,7 +185,7 @@ async function main(): Promise<void> {
     const query = new URLSearchParams({ q: rest[2], ...(limit ? { limit: String(limit) } : {}) });
     const { matches } = await request<{ matches: SearchMatch[] }>(base, `${conversationPath(rest[1])}/search?${query}`);
     if (!matches.length) console.log("No matches");
-    for (const match of matches) console.log(`[${match.entryId}] ${match.label ?? match.role}: ${match.excerpt}`);
+    for (const match of matches) console.log(`[${match.entryId}] ${match.label ?? match.role}: ${terminalProse(match.excerpt, match.sourceBranch)}`);
   } else {
     throw new Error(usage);
   }

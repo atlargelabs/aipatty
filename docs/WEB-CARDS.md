@@ -35,7 +35,7 @@ the conversation:
 
 | `kind` | Made from | Extra data on the precard |
 | --- | --- | --- |
-| `prose` | The text of a user or system message, or a run of text in an assistant message | `entry`, `message`, `displayRole` |
+| `prose` | The text of a user or system message, or a run of text in an assistant message | `entry`, `message`, `displayRole`, `sourceBranch` for peer input |
 | `toolCall` | One tool call of an assistant message | `entry`, `message`, `call` |
 | `toolResult` | A tool's result | `entry`, `message`, and `call` when it is known |
 | `notice` | An entry for people and not the model, such as an upgrade's report | `entry` |
@@ -44,8 +44,11 @@ the conversation:
 | `runFailure` | Why the newest run ended without an answer | `failure` |
 
 An assistant message that says something, calls two tools and says something more is four cards, in that order.
-Thinking is not shown. A tool-authored fork prompt is a user input to the model, but its saved entry kind gives
-it the Assistant heading and `displayRole` for styling. It is still one prose card.
+Thinking is not shown. A peer input (including a tool's first message to a new branch or fork) is a user message
+for the model. The host-owned entry kind and data provide its original body, sender ID and role snapshot for display,
+independent of the model-facing envelope. It is one prose card, styled as Assistant. Its heading links to the exact
+sender via the regular branch fragment (`#id`). A legacy tool-seeded fork prompt still gets the Assistant heading
+without a source link, and a scheduled input still gets the Scheduled prompt heading.
 
 The first four kinds are **settled**: they have an `entry`, come from the saved transcript, and never change. The
 last three are **live**: they come from the live state, are always after the settled ones, and come and go with
@@ -91,7 +94,7 @@ A button names one of four actions, which the page carries out on the selected b
 | --- | --- |
 | `{ type: "send", content }` | Sends `content` as a message, queued as a follow-up if the branch is busy |
 | `{ type: "abort" }` | Stops the branch's current run |
-| `{ type: "fork", at }` | Asks for a title, then forks the branch with its history through entry `at` |
+| `{ type: "fork", at }` | Asks for a title and optional role, then forks the branch with its history through entry `at` |
 | `{ type: "openPane", pane }` | Shows `pane` beside the transcript, replacing any pane that is open |
 
 A step chooses an action; it does not supply code to run. That keeps a step a pure function and the cards plain

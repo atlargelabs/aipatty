@@ -1,14 +1,15 @@
 import { awaitWithContext, type Context } from "@earendil-works/chord/context";
 import {
   defineExtension, defineTool, ROOT_CONVERSATION_ID,
-  type Conversation, type Cursor, type EntryId, type EntryRecord, type Page,
+  type Conversation, type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
-import { arr, compile, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, compile, int, obj, oneOf, opt, str, type Schema } from "@earendil-works/pi-schema";
 import { thinkingLevels, type ArchiveOutcome, type BranchInfo } from "./branches.ts";
 import type { AgentHost } from "./host.ts";
-import { forkPromptEntryKind, messageText, promptAttribution } from "./protocol.ts";
+import { maxPeerBytes, peerMessage } from "./peers.ts";
+import { promptAttribution, transcriptText } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
-import { entryAttachments } from "./web/shared.ts";
+import { entryAttachments, maxBranchRole } from "./web/shared.ts";
 
 const maxReadEntries = 50;
 const maxEntryText = 4_000;
@@ -16,6 +17,22 @@ const maxArchiveIds = 20;
 const archiveId = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Numeric conversation ID" });
 const archiveParameters = obj({ ids: arr(archiveId, { minItems: 1, maxItems: maxArchiveIds, description: `1 to ${maxArchiveIds} explicit branch IDs` }) });
 const archiveArguments = compile(archiveParameters);
+const branchId = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Immutable numeric branch ID" });
+const peerText = str({ minLength: 1, maxLength: maxPeerBytes, description: `Plain text, at most ${maxPeerBytes} UTF-8 bytes` });
+const birthFields = {
+  title: str({ minLength: 1, maxLength: 100, description: "A short title for the branch list" }),
+  role: opt(str({ maxLength: maxBranchRole, description: "Optional single-line free-text role; descriptive, not an address or credential" })),
+  message: opt(peerText),
+};
+const birthResult = obj({ branch: branchId, submissionId: opt(branchId) });
+
+function strictArguments<S extends Schema>(schema: S) {
+  const validator = compile(schema);
+  return (args: unknown) => {
+    if (!validator.check(args)) throw new Error("Expected the documented argument fields and types, without extra fields");
+    return args;
+  };
+}
 
 function text(value: string) {
   return { output: [{ type: "text" as const, text: value }] };
@@ -30,13 +47,14 @@ export function branchLine(branch: BranchInfo): string {
   const model = branch.model ? `${branch.model.provider}/${branch.model.modelId}` : "(no model)";
   const from = branch.parent ? `, forked from ${branch.parent.id} at entry ${branch.parent.at}` : "";
   const flags = [branch.busy ? "busy" : "", branch.modelStatus === "unavailable" ? "model unavailable" : ""].filter(Boolean);
-  return `${branch.id}: ${branch.title} (${model}, ${money(branch.cost)}${from}${flags.length ? `, ${flags.join(", ")}` : ""})`;
+  const role = branch.role ? `, role ${JSON.stringify(branch.role)}` : "";
+  return `${branch.id}: ${branch.title} (${model}, ${money(branch.cost)}${from}${role}${flags.length ? `, ${flags.join(", ")}` : ""})`;
 }
 
 /**
- * Wait for a host call that queues on the admission line. An abort holds that line while it waits for this very tool
- * call to end, and cancels `context`: that ends the wait here, and the host, given the same context, then drops the
- * queued call instead of running it after the abort.
+ * Wait for a host call that queues for admission. A branch abort can hold that branch's line while it waits for this
+ * tool call to end. Cancelling `context` ends the wait here; the host, given the same context, then drops the queued
+ * call instead of running it after the abort.
  */
 export function queued<T>(call: Promise<T>, context: Context): Promise<T> {
   // awaitWithContext() does not observe the call when the context is already cancelled; its rejection is expected.
@@ -44,17 +62,22 @@ export function queued<T>(call: Promise<T>, context: Context): Promise<T> {
   return awaitWithContext(call, context);
 }
 
-/** The ID of the entry holding the assistant message that made tool call `callId`, searched newest first. */
-async function callEntry(conversation: Conversation, callId: string, context: Context): Promise<EntryId | undefined> {
-  let cursor: Cursor | undefined;
-  do {
-    const page: Page<EntryRecord, Cursor> = await conversation.entries({}, maxReadEntries, cursor, context);
-    const found = page.items.find(entry => entry.model?.some(message => message.role === "assistant"
-      && message.content.some(content => content.type === "toolCall" && content.id === callId)));
-    if (found) return found.id;
-    cursor = page.next;
-  } while (cursor);
-  return undefined;
+async function createAndSeed(host: AgentHost, call: ToolExecutionApi, context: Context,
+  { message, ...branch }: { title: string; role?: string; message?: string; fork?: { from?: number; at?: number } }) {
+  const body = message === undefined ? undefined : peerMessage(message);
+  const created = await queued(host.createToolBranch(call, branch, context), context);
+  const summary = `Created branch ${created.id}, ${JSON.stringify(created.title)}.`;
+  const structuredOutput = { branch: created.id };
+  if (body === undefined) return { ...text(summary), structuredOutput };
+  try {
+    const delivery = await queued(host.sendPeer(call, created.id, body, context), context);
+    if ("failure" in delivery) return { ...text(`${summary} First message admission failed: ${delivery.failure}`), isError: true };
+    return { ...text(`${summary} First message accepted (submission ${delivery.submissionId}).`),
+      structuredOutput: { ...structuredOutput, submissionId: delivery.submissionId } };
+  } catch (error) {
+    context.abortSignal?.throwIfAborted();
+    return { ...text(`${summary} First message admission failed: ${error instanceof Error ? error.message : String(error)}`), isError: true };
+  }
 }
 
 /** The tree tools. They take the host lazily: the Harness that runs them must be open before the host exists. */
@@ -67,7 +90,7 @@ export function treeExtension(getHost: () => AgentHost) {
 
   const listBranches = defineTool({
     name: "list_branches",
-    description: "List unarchived conversation branches: ID, title, model, own cost, where each was forked from, and whether it is busy.",
+    description: "List unarchived conversation branches: ID, title, optional role, model, own cost, where each was forked from, and whether it is busy.",
     parameters: obj({}),
     replay: "safe",
     async execute(_args, api, context) {
@@ -132,7 +155,7 @@ export function treeExtension(getHost: () => AgentHost) {
       if (before !== null) lines.push(`Older entries exist: continue with before=${before}.`);
       for (const entry of entries) {
         for (const message of entry.model ?? []) {
-          let body = messageText(message);
+          let body = transcriptText(entry, message);
           const files = message.role === "user" ? entryAttachments(entry).length : 0;
           if (!body && !files) continue;
           if (body.length > maxEntryText) body = `${body.slice(0, maxEntryText)}… (${body.length - maxEntryText} more characters)`;
@@ -144,43 +167,54 @@ export function treeExtension(getHost: () => AgentHost) {
     },
   });
 
+  const sendParameters = obj({ branch: branchId, message: peerText });
+  const sendToBranch = defineTool({
+    name: "send_to_branch",
+    description: "Send plain text from this branch to another by numeric ID, not by name or role. Use list_branches for IDs. "
+      + "Starts a turn if idle or queues a follow-up if busy. Returns an admission receipt, not the answer. "
+      + "Cannot send to this branch or to an archived branch. No automatic replies or acknowledgments.",
+    parameters: sendParameters,
+    prepareArguments: strictArguments(sendParameters),
+    structuredOutputSchema: obj({ branch: branchId, submissionId: branchId }),
+    replay: "safe",
+    async execute({ branch, message }, api, context) {
+      const delivery = await queued(getHost().sendPeer(api, branch, peerMessage(message), context), context);
+      if ("failure" in delivery) return { ...text(delivery.failure), isError: true };
+      return { ...text(`Accepted by branch ${branch} (submission ${delivery.submissionId}).`),
+        structuredOutput: { branch, submissionId: delivery.submissionId } };
+    },
+  });
+
+  const newParameters = obj(birthFields);
+  const newBranch = defineTool({
+    name: "new_branch",
+    description: "Create a blank independent branch with default settings, no inherited history, apps or schedules. "
+      + "Optionally give it a free-text role and send its first message from this branch. "
+      + "If a first message cannot be admitted, the new branch still exists; do not repeat creation to retry the message. Does not wait for a reply.",
+    parameters: newParameters,
+    prepareArguments: strictArguments(newParameters),
+    structuredOutputSchema: birthResult,
+    replay: "safe",
+    execute: (args, api, context) => createAndSeed(getHost(), api, context, args),
+  });
+
+  const forkParameters = obj({
+    ...birthFields,
+    from: opt(branchId),
+    at: opt(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Last inherited entry; defaults to the available history before this call (self) or the latest entry (other)" })),
+  });
   const forkBranch = defineTool({
     name: "fork_branch",
-    description: "Start an independent branch that shares the source branch's history up to the fork point and inherits its model. "
-      + "By default, fork this branch just before this call. "
-      + "Use a fork to delegate independent work that can run in parallel; stay on this branch for sequential work. "
-      + "Optionally send a first message for the fork to work on at once. For delegated work, make it a self-contained task "
-      + "with a clear expected result. Forks don't report back automatically; use `read_branch` to check progress or retrieve the result.",
-    parameters: obj({
-      title: str({ minLength: 1, maxLength: 100, description: "A short title for the branch list" }),
-      message: opt(str({ minLength: 1, description: "First message for the new branch" })),
-      from: opt(int({ minimum: 1, description: "Branch to fork; default this branch" })),
-      at: opt(int({ minimum: 1, description: "Last entry the fork inherits; default all of them" })),
-    }),
-    async execute(args, api, context) {
-      const host = getHost();
-      const from = await target(args.from, api.conversationId, context);
-      // This call has no result yet. A fork that inherited the message making it would show the new branch a call
-      // that never completed, which reads as a failed fork: by default this branch is forked just before that message.
-      const before = args.at === undefined && from.id === api.conversationId
-        ? await callEntry(from, api.callId, context) : undefined;
-      if (args.at === undefined && from.id === api.conversationId && before === undefined) {
-        throw new Error("Cannot find this tool call's entry; refusing an unsafe self-fork.");
-      }
-      const created = await host.fork(from, { title: args.title, at: args.at, before }, context);
-      const summary = `Created branch ${created.id}, "${created.title}".`;
-      if (args.message === undefined) return text(summary);
-      try {
-        const conversation = (await host.conversation(String(created.id)))!;
-        await queued(host.submit(conversation, {
-          type: "input", content: args.message, entry: { kind: forkPromptEntryKind },
-        }, context), context);
-      } catch (error) {
-        context.abortSignal?.throwIfAborted();
-        throw new Error(`${summary} First message admission failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
-      }
-      return text(`${summary} It is working on the message.`);
-    },
+    description: "Start an independent branch sharing the source history up to the fork point and inheriting its model. "
+      + "By default, fork this branch just before this call. The new branch has no role unless explicitly assigned. "
+      + "An optional first message comes from this branch even when forking another branch's history. "
+      + "If admission fails, the new branch still exists; do not repeat creation to retry the message. "
+      + "Forks do not report back automatically; use read_branch to check progress.",
+    parameters: forkParameters,
+    prepareArguments: strictArguments(forkParameters),
+    structuredOutputSchema: birthResult,
+    replay: "safe",
+    execute: ({ from, at, ...args }, api, context) => createAndSeed(getHost(), api, context, { ...args, fork: { from, at } }),
   });
 
   const setModel = defineTool({
@@ -215,5 +249,5 @@ export function treeExtension(getHost: () => AgentHost) {
     },
   });
 
-  return defineExtension({ name: "aipatty-tree", tools: [listBranches, archiveBranches, readBranch, forkBranch, setModel] });
+  return defineExtension({ name: "aipatty-tree", tools: [listBranches, archiveBranches, readBranch, sendToBranch, newBranch, forkBranch, setModel] });
 }

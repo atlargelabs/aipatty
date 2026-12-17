@@ -10,6 +10,9 @@ export const upgradeEntryKind = "aipatty.upgrade";
 export const appEntryKind = "aipatty.app";
 export const attachmentEntryKind = "aipatty.attachments";
 export const forkPromptEntryKind = "aipatty.fork-prompt";
+export const peerEntryKind = "aipatty.peer-input";
+export const maxBranchRole = 80;
+export const branchRoleHelp = `Use up to ${maxBranchRole} characters on one line, without control or directional formatting characters. Leave blank for no role.`;
 export const scheduledEntryKind = "aipatty.scheduled-prompt";
 export const scheduledPromptBytes = 8 * 1024;
 export const scheduleHorizonMs = 366 * 24 * 60 * 60 * 1000;
@@ -47,10 +50,32 @@ export type Schedule = {
 
 export type ScheduleSummary = { id: number; title: string; count: number; dueAt: number; late: boolean };
 
+/** Undefined means invalid; the empty string explicitly clears the role. Allow joiners used in scripts and emoji. */
+export function validBranchRole(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.isWellFormed() || value.length > maxBranchRole
+    || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value.replace(/[\u200c\u200d]/g, ""))) return;
+  return value.trim();
+}
+
+export type PeerInput = { sourceBranch: number; sourceRole?: string; body: string };
+
+/** Only a host-created entry can supply these fields. Never infer provenance from the message text. */
+export function peerInput(entry: Pick<EntryRecord, "kind" | "data">, role: string): PeerInput | undefined {
+  const { kind, data } = entry;
+  if (role !== "user" || kind !== peerEntryKind || !data || typeof data !== "object" || Array.isArray(data)) return;
+  const { sourceBranch, sourceRole, body } = data;
+  if (typeof sourceBranch !== "number" || !Number.isSafeInteger(sourceBranch) || sourceBranch < 1 || typeof body !== "string") return;
+  return { sourceBranch, sourceRole: validBranchRole(sourceRole) || undefined, body };
+}
+
 /** Attribute trusted inputs in the transcript without replacing their model-facing user role. */
-export function promptAttribution(entry: Pick<EntryRecord, "kind">, role: string):
-  { label: string; displayRole?: "assistant" } | undefined {
+export function promptAttribution(entry: Pick<EntryRecord, "kind" | "data">, role: string):
+  { label: string; displayRole?: "assistant"; sourceBranch?: number } | undefined {
   if (role !== "user") return;
+  const peer = peerInput(entry, role);
+  if (peer) return { label: peer.sourceRole
+    ? `Assistant#${peer.sourceRole} (branch ${peer.sourceBranch})` : `Assistant#${peer.sourceBranch}`,
+  displayRole: "assistant", sourceBranch: peer.sourceBranch };
   if (entry.kind === forkPromptEntryKind) return { label: "Assistant", displayRole: "assistant" };
   if (entry.kind === scheduledEntryKind) return { label: "Scheduled prompt" };
 }

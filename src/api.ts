@@ -14,6 +14,7 @@ import { isPagesPath } from "./pages/index.ts";
 import { pagesLibraryApi } from "./pages/shared.ts";
 import { appCommand, appEntryKind, isUpgradeCommand, messageText, piRunApiPath, piRunId, piRunInspectionHeader, shutdownHeader, streamState, streamUpdate, type StreamFrame } from "./protocol.ts";
 import { schedulePatch, scheduleRequestPrefix } from "./schedules.ts";
+import { peerRequestPrefix } from "./peers.ts";
 import { transcriptPage } from "./transcript.ts";
 import { attachmentEntry, uploadIds, uploadName } from "./uploads.ts";
 import { brandAssets, brandFontPaths, brandHeaders } from "./web/brand.ts";
@@ -79,6 +80,7 @@ function messageDraft({ content, requestId, whenBusy }: Record<string, unknown>,
     throw new HttpError(400, "requestId must be well-formed Unicode without NUL characters");
   }
   if (requestId?.startsWith(scheduleRequestPrefix)) throw new HttpError(400, "That requestId is reserved for scheduled prompts");
+  if (requestId?.startsWith(peerRequestPrefix)) throw new HttpError(400, "That requestId is reserved for branch peer messages");
   if (whenBusy !== undefined && whenBusy !== "followUp" && whenBusy !== "steer") {
     throw new HttpError(400, 'whenBusy must be "followUp" or "steer"');
   }
@@ -247,8 +249,8 @@ async function handleHttp(
   if (pathname === "/api/branches") {
     requireMethod(req, res, "GET", "POST");
     if (req.method === "POST") {
-      const { title } = await jsonBody(req);
-      sendJson(res, 201, await agent.newBranch(title));
+      const { title, role } = await jsonBody(req);
+      sendJson(res, 201, await agent.newBranch(title, role));
     } else {
       sendJson(res, 200, await agent.branches({ includeLatestMessage: true }));
     }
@@ -330,11 +332,11 @@ async function handleHttp(
     }
     return;
   }
-  const route = /^\/api\/conversations\/([^/]+)(?:\/(messages|abort|fork|archive|title|model|thinking|search))?$/.exec(pathname);
+  const route = /^\/api\/conversations\/([^/]+)(?:\/(messages|abort|fork|archive|title|role|model|thinking|search))?$/.exec(pathname);
   if (!route) throw new HttpError(404, "Not found");
   const [, id, action] = route;
   const method = !action || action === "search" ? "GET"
-    : action === "title" || action === "model" || action === "thinking" ? "PUT" : "POST";
+    : ["title", "role", "model", "thinking"].includes(action) ? "PUT" : "POST";
   requireMethod(req, res, method);
   const conversation = await agent.conversation(id);
   if (!conversation) throw new HttpError(404, "Conversation not found");
@@ -363,12 +365,12 @@ async function handleHttp(
     await agent.abort(conversation);
     sendJson(res, 200, { ok: true });
   } else if (action === "fork") {
-    const { title, at } = await jsonBody(req);
+    const { title, role, at } = await jsonBody(req);
     if (typeof title !== "string") throw new HttpError(400, "Expected title");
     if (at !== undefined && (typeof at !== "number" || !Number.isSafeInteger(at) || at < 1)) {
       throw new HttpError(400, "at must be an entry ID");
     }
-    sendJson(res, 201, await agent.fork(conversation, { title, at }));
+    sendJson(res, 201, await agent.fork(conversation, { title, role, at }));
   } else if (action === "archive") {
     await agent.archive(conversation);
     sendJson(res, 200, { ok: true });
@@ -376,6 +378,10 @@ async function handleHttp(
     const { title } = await jsonBody(req);
     if (typeof title !== "string") throw new HttpError(400, "Expected title");
     await agent.rename(conversation, title);
+    sendJson(res, 200, await agent.branch(conversation));
+  } else if (action === "role") {
+    const { role } = await jsonBody(req);
+    await agent.setRole(conversation, role);
     sendJson(res, 200, await agent.branch(conversation));
   } else if (action === "model") {
     await setModel(agent, conversation, req);
