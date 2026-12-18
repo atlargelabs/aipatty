@@ -50,8 +50,9 @@ from the start, and email-like `@someone@example.org` handles stay ordinary text
 to send a literal leading `@` in this branch.
 
 Type `@` and part of a title or ID to open the picker. Use ↑/↓ and **Tab** to choose the highlighted row, or
-click/tap a row. **Escape** dismisses the picker; Enter doesn't send while it is open. For names with spaces,
-start with a double quote if the first word is itself a complete address. The picker shows title, ID, and
+click/tap a row. **Escape** dismisses the picker. Enter doesn't send while it is open; on touch-first devices,
+plain Enter still inserts a newline. For names with spaces, start with a double quote if the first word is itself
+an exact address. The picker shows title, ID, and
 optional role; role is not an address. Duplicate titles require choosing a row or using an ID. A choice writes
 `@ID` into the branch's draft, so renames and new duplicates can't redirect that draft. Check **Send to … · #ID**
 before sending. An unresolved or unavailable address does not send to the current branch.

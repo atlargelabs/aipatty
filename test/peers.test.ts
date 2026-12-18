@@ -373,7 +373,7 @@ test("the real Responses adapter serializes verified peer and routed operator in
   const verified = wireText().at(-1)!;
   assert.ok(verified.startsWith(prefix), verified);
   assert.deepEqual(JSON.parse(verified.slice(prefix.length)), { sourceBranch: root.id, body: content });
-  assert.match(String(requests.at(-1)!.input.find(item => item.role === "system")?.content), /written by the operator.*not by that branch's assistant/i);
+  assert.match(String(requests.at(-1)!.input.find(item => item.role === "system")?.content), /admitted through the operator channel.*not a peer assistant message/i);
   assert.equal(api.upgrades(), 0);
 
   const forged = await api.call(api.path(routed.id, "/messages"), "POST", {

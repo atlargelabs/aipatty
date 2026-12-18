@@ -1060,7 +1060,7 @@ $("input").addEventListener("keydown", event => {
   if (event.isComposing || event.keyCode === 229) return;
   if (!event.ctrlKey && !event.metaKey && window.matchMedia("(hover: none) and (pointer: coarse)").matches) return;
   event.preventDefault();
-  if (!event.repeat) $("composer").requestSubmit();
+  if (!event.repeat && $("mention-picker").hidden) $("composer").requestSubmit();
 });
 $("abort").addEventListener("click", guard(() => act({ type: "abort" })));
 $("new").addEventListener("click", guard(() => openBranchEditor("new", $("new"))));

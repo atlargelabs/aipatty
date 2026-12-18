@@ -3304,9 +3304,13 @@ test("phone branch mentions: touch, exact quoted titles, explicit failures, and 
     .filter(entry => entry.kind === operatorRouteEntryKind).map(entry => entry.data);
   await browser.navigate(base);
   await waitFor(browser, "Main", state => state.hash === `#${root.id}`);
+  await draft(`@${tea.id}`);
+  assert.equal(await browser.evaluate("document.querySelector('#mention-picker').hidden"), false);
+  await browser.key("Enter");
+  assert.equal(await value(), `@${tea.id}\n`, "phone Return still inserts the address/body separator with the picker open");
   for (const [address, problem] of [[`@${JSON.stringify(title)} Question for the reviewer`, /ambiguous/],
     ["@Unknown Missing branch", /No exact branch address/], ["@Steeping Must not route by role", /No exact branch address/],
-    [`@${tea.id}`, /Write a message/]] as const) {
+    [`@${tea.id}@ Malformed, not an email`, /No exact branch address/], [`@${tea.id}`, /Write a message/]] as const) {
     await draft(address);
     await send();
     await issue(problem);
@@ -3314,9 +3318,24 @@ test("phone branch mentions: touch, exact quoted titles, explicit failures, and 
   }
   assert.deepEqual(await received(tea.id), []);
   assert.deepEqual(await received(duplicate.id), []);
+  assert.deepEqual((await root.entries({}, 10, undefined, ctx)).items, [], "no malformed address runs the source model");
 
   const file = join(dir, "synthetic-tea-notes.txt");
   await writeFile(file, "Synthetic test attachment\n");
+  await browser.evaluate(`{
+    const fetchReal = window.fetch;
+    window.fetch = (url, options) => {
+      if (String(url).endsWith('/attachments') && options?.method === 'POST') {
+        window.fetch = fetchReal;
+        return Promise.resolve(Response.json({ error: 'fixture upload failure' }, { status: 503 }));
+      }
+      return fetchReal(url, options);
+    };
+  }`);
+  await browser.chooseFiles(() => touchButton(browser, "#attach"), [file]);
+  await issue(/synthetic-tea-notes.txt: fixture upload failure/);
+  await draft(`@${tea.id} Still editing the address`);
+  assert.match(await browser.evaluate<string>("document.querySelector('#draft-status').textContent"), /fixture upload failure/);
   await browser.chooseFiles(() => touchButton(browser, "#attach"), [file]);
   await until(() => browser.evaluate<boolean>("document.querySelector('#draft-files').textContent.includes('synthetic-tea-notes.txt') && !document.querySelector('#send').disabled"));
   await draft("@Tea");
@@ -3365,6 +3384,28 @@ test("phone branch mentions: touch, exact quoted titles, explicit failures, and 
     await send();
     await until(value, current => current === "");
     await waitFor(browser, "a local message", state => state.messages.includes(body));
+  }
+  for (const [i, text] of ["@Sampler Legacy attachment", "\\@Sampler Legacy escape"].entries()) {
+    await browser.chooseFiles(() => touchButton(browser, "#attach"), [file]);
+    await until(() => browser.evaluate<boolean>("!document.querySelector('#draft-files').hidden && !document.querySelector('#send').disabled"));
+    // Simulate upgrading after the old composer saved its raw attachment request and lost the receipt.
+    assert.equal(await browser.evaluate(`(async () => {
+      const key = 'aipatty.attachment-draft.${root.id}';
+      const saved = JSON.parse(sessionStorage.getItem(key));
+      const text = ${JSON.stringify(text)};
+      const retry = { content: text, requestId: 'legacy-fixture-${i}', attachments: saved.files.map(file => file.id) };
+      sessionStorage.setItem(key, JSON.stringify({ ...saved, text, retry }));
+      const response = await fetch('/api/conversations/${root.id}/messages', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(retry) });
+      return response.status;
+    })()`), 202);
+    const count = () => browser.evaluate<number>("document.querySelectorAll('#entries .sent-files button').length");
+    await until(count, n => n === i + 1);
+    await browser.navigate(`${base}/?legacy-retry-${i}#${root.id}`);
+    await until(value, current => current === text);
+    await send();
+    await until(value, current => current === "");
+    assert.equal(await count(), i + 1, "recovery replays the old plain attachment send instead of reinterpreting the text");
   }
   const sourceEntries = (await root.entries({}, 100, undefined, ctx)).items;
   assert.equal(sourceEntries.filter(entry => entry.kind === operatorRouteReceiptKind).length, 3);

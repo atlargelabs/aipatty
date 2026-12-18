@@ -8,9 +8,10 @@ export function mentionAddress(text: string): Address | undefined {
   if (!text.startsWith("@")) return;
   if (text[1] !== '"') {
     const value = /^@([^\s]*)/.exec(text)![1];
-    // Leave email-like handles alone. Titles containing @ can always be quoted.
-    if (value.includes("@")) return;
-    return { kind: /^\d+$/.test(value) ? "id" : value ? "title" : "partial", value, end: value.length + 1 };
+    // Leave email-like handles alone, but never turn a malformed branch address into a local send.
+    if (/^[^@]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+$/u.test(value)) return;
+    const kind = /^\d+$/.test(value) ? "id" : value && !value.includes("@") ? "title" : "partial";
+    return { kind, value, end: value.length + 1 };
   }
   let value = "";
   for (let end = 2; end < text.length; end++) {
@@ -93,6 +94,7 @@ export function mentionComposer({ input, list, status, send, branches, reflow }:
   let source: number | null = null;
   let files = false;
   let retry: OperatorRoute | undefined;
+  let localRetryText: string | undefined;
   let sending = false;
   let escaped: string | undefined;
   let lastText: string | undefined;
@@ -114,15 +116,16 @@ export function mentionComposer({ input, list, status, send, branches, reflow }:
   function draw() {
     const text = input.value;
     const catalog = branches();
-    const result = source === null ? undefined : resolveMention(text, source, catalog);
+    const localRetry = text === localRetryText;
+    const result = source === null || localRetry ? undefined : resolveMention(text, source, catalog);
     const retryDestination = retry?.destination;
     const target = retryDestination !== undefined ? catalog.find(branch => branch.id === retryDestination)
       : result && "target" in result ? result.target : undefined;
     const label = target ? branchLabel(target) : retry ? `branch #${retry.destination}` : undefined;
     const action = retry ? sending ? "Sending to " : "Retry send to " : "Send to ";
-    const routeLabel = label ? action + label : "";
+    const routeLabel = label ? action + label : localRetry && mentionAddress(text) ? "Retry saved send in this branch" : "";
     const problem = !retry && result && !("plain" in result) && (files ? attachmentHelp : "problem" in result && result.problem);
-    const next = source !== null && !retry && document.activeElement === input && escaped !== text
+    const next = source !== null && !retry && !localRetry && document.activeElement === input && escaped !== text
       && input.selectionStart === input.selectionEnd ? choices(text, input.selectionStart, source, catalog) : undefined;
     const choosing = !!next?.rows.length && !label && !files;
     const guidance = choosing ? "Choose a branch with Tab, click, or tap." : problem;
@@ -200,16 +203,17 @@ export function mentionComposer({ input, list, status, send, branches, reflow }:
     } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
       highlight = (highlight + (event.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
       mark(true);
-    } else if (event.key !== "Enter" || event.shiftKey) return;
+    } else return;
     event.preventDefault();
   });
   return {
     draw,
-    update(id: number | null, hasFiles: boolean, pending: OperatorRoute | undefined, inFlight: boolean) {
+    update(id: number | null, hasFiles: boolean, pending: OperatorRoute | undefined, inFlight: boolean, savedLocalText?: string) {
       if (source !== id) escaped = undefined;
       source = id;
       files = hasFiles;
       retry = pending;
+      localRetryText = savedLocalText;
       sending = inFlight;
       draw();
     },

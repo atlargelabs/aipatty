@@ -37,10 +37,12 @@ export async function downloadAttachment(branch: number, entry: number, file: At
 
 type Pending = { name: string; size: number; cancel: AbortController } | Attachment;
 type Send = { content: string; requestId: string; attachments?: string[] };
+// Older drafts stored the actual local request with no separate draft text. Only the literal @ escape needs both.
+type AttachmentRetry = Send & { draftText?: string };
 type Draft = {
   files: Pending[];
   text: string;
-  retry?: Send;
+  retry?: AttachmentRetry;
   /** While confirmation is uncertain, repeat exactly this addressed request, never resolve the title again. */
   routeRetry?: OperatorRoute;
   /** Text written while leaving or sending an attachment draft must not move to another branch. */
@@ -48,6 +50,7 @@ type Draft = {
   revision: number;
   sending?: boolean;
   error?: string;
+  routeError?: string;
   unsaved?: boolean;
   restoreFailed?: boolean;
 };
@@ -63,7 +66,8 @@ function restore(id: number): SavedDraft | undefined {
   }
   const { retry } = saved;
   if (retry !== undefined && (!retry || typeof retry.content !== "string" || typeof retry.requestId !== "string"
-    || !Array.isArray(retry.attachments) || !retry.attachments.every(id => typeof id === "string" && attachmentId.test(id)))) {
+    || !Array.isArray(retry.attachments) || !retry.attachments.every(id => typeof id === "string" && attachmentId.test(id))
+    || (retry.draftText !== undefined && retry.draftText !== `\\${retry.content}`))) {
     throw new Error("Invalid attachment retry");
   }
   const { routeRetry } = saved;
@@ -78,6 +82,10 @@ function restore(id: number): SavedDraft | undefined {
 
 function ready(files: Pending[]): Attachment[] {
   return files.filter(file => "id" in file);
+}
+
+function attachmentRetry(draft: Draft, ids: string[]) {
+  return draft.retry?.attachments?.join() === ids.join() ? draft.retry : undefined;
 }
 
 const scoped = (draft: Draft) => draft.files.length > 0 || draft.keepText || draft.routeRetry || mentionAddress(draft.text);
@@ -131,7 +139,8 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
   }
 
   function showStatus(draft?: Draft) {
-    const notice = [draft?.error ?? (draft?.routeRetry && !draft.sending && "No send confirmation. Use Send to retry the same message safely."),
+    const notice = [draft?.routeError ?? (draft?.routeRetry && !draft.sending && "No send confirmation. Use Send to retry the same message safely."),
+      draft?.error,
       draft?.unsaved && "This tab could not save the draft. Keep it open to avoid losing the draft or its retry ID.",
       draft?.restoreFailed && "This tab could not restore its saved draft. Check the transcript before sending it again.",
     ].filter(Boolean).join("\n");
@@ -167,7 +176,7 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
             if (draft.sending) return;
             draft.files = draft.files.filter(candidate => candidate !== file);
             draft.retry = undefined;
-            draft.error = undefined;
+            draft.error = draft.routeError = undefined;
             if (branch === id) draft.text = input.value;
             save(id, draft);
             render();
@@ -187,7 +196,8 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
       chips.hidden = !files.length;
       showStatus(draft);
     });
-    mentions.update(branch, files.length > 0, draft?.routeRetry, !!draft?.sending);
+    const retry = draft && attachmentRetry(draft, ready(files).map(file => file.id));
+    mentions.update(branch, files.length > 0, draft?.routeRetry, !!draft?.sending, retry?.draftText ?? retry?.content);
   }
   const chipNodes = new WeakMap<Pending, HTMLLIElement>();
 
@@ -264,8 +274,8 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
     if (branch === null) return;
     const draft = forBranch(branch);
     draft.revision++;
-    if (draft.error && !draft.routeRetry && (mentionAddress(draft.text) || mentionAddress(input.value))) {
-      draft.error = undefined;
+    if (draft.routeError && !draft.routeRetry) {
+      draft.routeError = undefined;
       reflow(() => showStatus(draft));
     }
     draft.text = input.value;
@@ -278,12 +288,12 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
     save(id, draft); // Persist before sending, not just when the fetch fails or the tab closes.
     if (draft.unsaved && !wasRetry) {
       draft.routeRetry = undefined;
-      draft.error = "Cannot send a branch mention until this tab can save its retry ID. Check browser storage and try again.";
+      draft.routeError = "Cannot send a branch mention until this tab can save its retry ID. Check browser storage and try again.";
       render();
       return;
     }
     draft.sending = true;
-    draft.error = undefined;
+    draft.routeError = undefined;
     render();
     try {
       await postRoute(id, value, AbortSignal.timeout(10_000));
@@ -294,9 +304,9 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
     } catch (error) {
       if (error && typeof error === "object" && "notAccepted" in error && error.notAccepted === true) {
         draft.routeRetry = undefined;
-        draft.error = error instanceof Error ? error.message : "Branch mention was not accepted";
+        draft.routeError = error instanceof Error ? error.message : "Branch mention was not accepted";
       } else {
-        draft.error = "No send confirmation. Use Send to retry the same message safely.";
+        draft.routeError = "No send confirmation. Use Send to retry the same message safely.";
       }
     } finally {
       draft.sending = false;
@@ -356,9 +366,12 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
       const text = input.value;
       if (!text.trim() && !files.length) return;
       draft.text = text;
-      const prepared = mentions.prepare(text, id, !!files.length);
+      const retry = attachmentRetry(draft, files);
+      const replay = retry && (retry.draftText ?? retry.content) === text ? retry : undefined;
+      // A saved local send already has a meaning (including retries created before mentions existed).
+      const prepared = replay ? { plain: replay.content } : mentions.prepare(text, id, !!files.length);
       if ("problem" in prepared) {
-        draft.error = prepared.problem;
+        draft.routeError = prepared.problem;
         save(id, draft);
         render();
         return;
@@ -367,12 +380,10 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
         expectedTitle: prepared.expectedTitle, requestId: requestId() });
       const content = prepared.plain;
       const revision = draft.revision;
-      const retry = draft.retry;
-      const value = retry && retry.content === content && retry.attachments?.join() === files.join()
-        ? retry : { content, requestId: requestId(), ...(files.length && { attachments: files }) };
+      const value = { content, requestId: replay?.requestId ?? requestId(), ...(files.length && { attachments: files }) };
       draft.sending = true;
-      draft.error = undefined;
-      draft.retry = files.length ? value : undefined;
+      draft.error = draft.routeError = undefined;
+      draft.retry = files.length ? { ...value, ...(text !== content && { draftText: text }) } : undefined;
       save(id, draft); // If the response is lost or the tab reloads, the same payload retries the same request ID.
       render();
       try {
