@@ -2,7 +2,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { contentText, type Message } from "@earendil-works/pi-ai";
 import type { ConversationView, EntryRecord, LiveState, ModelRef, UsageState } from "@earendil-works/pi-durable";
 import type { RunOutcome } from "./pi-run.ts";
-import { originalInput } from "./web/shared.ts";
+import { originalInput, type Delegation } from "./web/shared.ts";
 
 // Shared with the page's own modules, which cannot import this file.
 export { appEntryKind, forkPromptEntryKind, isOwnMessage, operatorNotice, piChildLog, piChildLogs, piRunApiPath, piRunId,
@@ -114,6 +114,7 @@ export interface ConversationPage {
 export type StreamFrame =
   | ({ type: "state"; live: LiveState; apps?: string[] } & ConversationPage)
   | ({ type: "update"; live: LiveState; appended: readonly EntryRecord[]; apps?: string[] } & Omit<ConversationPage, "entries" | "before">)
+  | { type: "delegations"; tasks: Delegation[] }
   | { type: "settled"; submissionId: number; status: "done"; answer: string }
   | { type: "settled"; submissionId: number; status: "unanswered"; reason: string; detail?: JsonValue };
 
@@ -151,7 +152,7 @@ export function streamState(view: ConversationView): Extract<StreamFrame, { type
  * The frame that takes a client from `previous` to `view`: only the changes when the transcript merely grew, else the
  * whole snapshot. Views are immutable revisions, so an entry is unchanged exactly when it is the same object.
  */
-export function streamUpdate(previous: ConversationView, view: ConversationView): Exclude<StreamFrame, { type: "settled" }> {
+export function streamUpdate(previous: ConversationView, view: ConversationView): Extract<StreamFrame, { type: "state" | "update" }> {
   const state = streamState(view);
   const last = previous.entries.at(-1)?.id ?? 0;
   // The watch can fold more than a window of commits while the client is busy.

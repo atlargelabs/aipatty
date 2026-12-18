@@ -139,6 +139,12 @@ main {
 #branch-more-actions button { border-color: transparent; }
 #notice, #card-notice { padding: 8px var(--chat-gutter); background: var(--danger-fill); color: var(--danger); white-space: pre-line; overflow-wrap: anywhere; }
 #notice.copy-draft { max-height: min(24dvh, 10rem); overflow: auto; white-space: pre-wrap; }
+#delegations { padding: 6px var(--chat-gutter); border-block-end: 1px solid var(--line); }
+#delegations summary { cursor: pointer; font-weight: 600; }
+#delegation-tasks { margin: 6px 0 0; padding: 0; max-height: min(26dvh, 16rem); overflow: auto; list-style: none; }
+#delegation-tasks > li { padding: 6px 10px; margin-block-end: 4px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+#delegation-tasks p { margin: 4px 0; white-space: pre-wrap; }
+#delegation-tasks > li > a[target] { display: block; }
 #transcript { flex: 1; overflow: auto; padding: 16px var(--chat-gutter); }
 #older { margin-block-end: 12px; }
 .entry {

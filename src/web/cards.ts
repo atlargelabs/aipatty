@@ -10,7 +10,7 @@
  */
 import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { EntryRecord, LiveState, RunFailure, ToolSlot } from "@earendil-works/pi-durable";
-import { entryAttachments, operatorNotice, originalInput, promptAttribution } from "./shared.ts";
+import { entryAttachments, operatorNotice, originalInput, promptAttribution, webSearchTool, webSearchWaitingField } from "./shared.ts";
 
 /** What the pipeline reads: the selected branch's loaded entries, oldest first, and its live state. */
 export interface AgentData {
@@ -259,7 +259,7 @@ export function initial(data: AgentData, pane?: PaneRef): Derived {
     });
   }
 
-  const { generation, tools, runFailure } = data.live;
+  const { generation, tools, nestedTools, runFailure } = data.live;
   if (generation?.message) {
     // A call the model has not finished writing is still text here: it is a call once its message is saved.
     const text = generation.message.content
@@ -267,10 +267,15 @@ export function initial(data: AgentData, pane?: PaneRef): Derived {
       .filter(Boolean).join("\n");
     if (text) precards.push({ ...display, kind: "liveText", key: "live:text", label: "Assistant · writing", text, message: generation.message });
   }
+  const waitingForSearch = (slot: Pick<ToolSlot, "name" | "status" | "details">) => slot.name === webSearchTool
+    && slot.status === "running" && (slot.details as { [webSearchWaitingField]?: unknown } | null)?.[webSearchWaitingField] === true;
+  const waitingParents = new Set(nestedTools?.filter(waitingForSearch).map(slot => slot.parentTaskId));
   (tools ?? []).forEach((slot, index) => {
     if (slot.status === "done") return;
+    const status = waitingForSearch(slot) ? "waiting" : slot.status;
+    const nestedStatus = slot.taskId !== undefined && waitingParents.has(slot.taskId) ? " · web search waiting" : "";
     precards.push({
-      ...display, kind: "liveTool", key: `live:tool:${index}`, label: `Tool · ${slot.status}`, text: "→ " + slot.name,
+      ...display, kind: "liveTool", key: `live:tool:${index}`, label: `Tool · ${status}`, text: "→ " + slot.name + nestedStatus,
       slot, call: calls.get(slot.callId) ?? undefined,
     });
   });

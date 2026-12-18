@@ -12,6 +12,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { accountsApp } from "./apps/accounts/index.ts";
@@ -19,18 +20,20 @@ import { appId, type ConnectedApp, type OpenApp } from "./apps/app.ts";
 import { gymApp } from "./apps/gym/index.ts";
 import { BranchDoc, ROOT_TITLE, thinkingLevels, validTitle, type ArchiveOutcome, type BranchInfo, type BranchState, type SearchMatch } from "./branches.ts";
 import type { Config } from "./config.ts";
+import { cancelDelegation, DelegationDoc, delegationId, delegationRecord, delegationRequestPrefix, delegationView,
+  finishDelegation, listDelegations, observeDelegations, reportDelegation } from "./delegations.ts";
 import { HttpError } from "./http.ts";
 import { ownDataDir } from "./ownership.ts";
 import { openModels } from "./models.ts";
 import { openPages, type Pages } from "./pages/index.ts";
-import { branchIdentity, branchRole, peerDraft, PeerCallDoc, peerRequestPrefix, quoteNonPeerDraft, type PeerBirth, type PeerDelivery } from "./peers.ts";
+import { branchIdentity, branchInput, branchRole, peerDraft, PeerCallDoc, peerMessage, peerRequestPrefix, quoteNonPeerDraft, type PeerBirth, type PeerDelivery } from "./peers.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, promptAttribution, transcriptText, usageCost, type AppCommand } from "./protocol.ts";
 import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, hasPendingBranchSchedules, listSchedules, scheduleChatList, scheduleRequestPrefix,
   scheduleSummary, scheduleTaskKind, scheduling, type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
 } from "./schedules.ts";
-import type { Schedule } from "./web/shared.ts";
+import type { Delegation, DelegationReport, Schedule } from "./web/shared.ts";
 import { queued, treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
 import { Uploads, uploadsExtension } from "./uploads.ts";
@@ -90,8 +93,14 @@ export interface AgentHost {
   branches(options?: { includeArchived?: boolean; includeLatestMessage?: boolean }): Promise<{ branches: BranchInfo[]; totalCost: number }>;
   branch(conversation: Conversation): Promise<BranchInfo>;
   newBranch(title: unknown, role?: unknown): Promise<BranchInfo>;
-  createToolBranch(call: ToolExecutionApi, options: { title: string; role?: string; fork?: { from?: number; at?: number } }, context: Context): Promise<PeerBirth>;
+  createToolBranch(call: ToolExecutionApi, options: { title: string; role?: string; fork?: { from?: number; at?: number }; delegateMessage?: string }, context: Context): Promise<PeerBirth>;
   sendPeer(call: ToolExecutionApi, destination: number, body: string, context: Context): Promise<PeerDelivery>;
+  delegate(parent: ConversationId, destination: number, message: unknown,
+    options?: { context?: Context; call?: ToolExecutionApi; requestId?: string }): Promise<Delegation>;
+  reportDelegation(call: ToolExecutionApi, id: string, result: DelegationReport, context: Context): Promise<Delegation>;
+  cancelDelegation(parent: ConversationId, id: string, context?: Context): Promise<Delegation>;
+  listDelegations(target: Conversation, context?: Context, id?: string): Promise<Delegation[]>;
+  onDelegations(parent: ConversationId, changed: () => void): { detach(): void; ready: Promise<void> };
   archive(conversation: Conversation): Promise<void>;
   /** The narrower chat policy: protect the caller, and never cancel schedules or hide active work. */
   archiveForTool(id: number, caller: ConversationId, context: Context): Promise<ArchiveOutcome>;
@@ -436,20 +445,21 @@ async function openOwnedHost(config: Config, {
         console.error(`Run failed (submission ${result.id}): ${failureText(result.reason, result.detail)}`);
       }, () => {});
     };
-    const findSubmission = (id: SubmissionId, origin: "scheduled" | "peer") => harness.submission(id, ctx).then(submission => {
+    const findSubmission = (id: SubmissionId, origin: "scheduled" | "peer" | "delegation") => harness.submission(id, ctx).then(submission => {
       if (!submission && !harnessClosing) console.error(`Could not observe ${origin} submission ${id}: not found`);
       return submission;
     }, (error: unknown) => {
       // Log the error type, not its message, stack or cause, which can include local data.
       if (!harnessClosing) console.error(`Could not observe ${origin} submission ${id}: ${error instanceof Error ? error.name : typeof error}`);
     });
-    const observeAdmission = (id: SubmissionId, origin: "scheduled" | "peer") => {
+    const observeAdmission = (id: SubmissionId, origin: "scheduled" | "peer" | "delegation") => {
       void findSubmission(id, origin).then(submission => { if (submission) logFailure(submission); });
     };
     const startupAdmitted = await Promise.all(startupSubmissions.flatMap(({ conversationId, id, requestId }) => {
       if (!startupBranches.has(conversationId)) return [];
       if (requestId?.startsWith(scheduleRequestPrefix)) return [findSubmission(id, "scheduled")];
       if (requestId?.startsWith(peerRequestPrefix)) return [findSubmission(id, "peer")];
+      if (requestId?.startsWith(delegationRequestPrefix)) return [findSubmission(id, "delegation")];
       return [];
     }));
     const resumeStartupWork = () => {
@@ -465,6 +475,32 @@ async function openOwnedHost(config: Config, {
       if (!record || record.owner) return undefined;
       return harness.conversation(number as ConversationId, context);
     };
+    // Same admission lines and guardrails as an ordinary peer message. Never hold the host-wide line while
+    // waiting behind the destination's branch abort.
+    async function deliverTo<T>(sender: ConversationId, destination: number, context: Context,
+      deliver: (target: Conversation | undefined, failure: string | undefined) => Promise<T>): Promise<T> {
+      const target = await conversation(String(destination), context);
+      const admit = () => exclusive(async () => {
+        let failure = harnessClosing ? "Server is shutting down; try again after restart"
+          : upgrading ? "An upgrade is in progress; send again when it has finished" : undefined;
+        if (!failure && target && destination !== sender) {
+          try { await assertAvailable(target); }
+          catch (error) {
+            if (!(error instanceof HttpError)) throw error;
+            failure = error.message;
+          }
+        }
+        return deliver(target, failure);
+      }, context);
+      return target ? onBranch(target, admit) : admit();
+    }
+    async function peerRefusal(tx: Tx, sender: ConversationId, destination: number, target: Conversation | undefined, failure?: string) {
+      if (destination === sender) return "Cannot send to the calling branch";
+      if (!target) return `No branch ${destination}. Call list_branches for the IDs.`;
+      if ((await tx.doc(BranchDoc, target.id)).archived) return `Branch ${target.id} is archived`;
+      return failure;
+    }
+    const recoveryListeners = new Set<() => void>();
     const branchInfo = async (target: Conversation, record: ConversationRecord | undefined, doc: BranchState | undefined): Promise<BranchInfo> => {
       const [live, usage, model] = await Promise.all([
         harness.snapshot(LiveDoc, target.id, ctx), harness.snapshot(UsageDoc, target.id, ctx), status(target),
@@ -713,6 +749,7 @@ async function openOwnedHost(config: Config, {
           uploads.kick();
           recovered.push(target);
           if (blocked.size) return;
+          recoveryListeners.forEach(changed => changed());
           resumeStartupWork();
           // An input admitted while the aborted tasks are still settling would never start.
           for (const done of recovered.splice(0)) await done.waitForIdle(ctx);
@@ -745,7 +782,7 @@ async function openOwnedHost(config: Config, {
         const { id } = await harness.commit(await prepareBranch(title, role, ctx), ctx);
         return branch((await harness.conversation(id, ctx))!);
       },
-      async createToolBranch(call, { title, role, fork }, context) {
+      async createToolBranch(call, { title, role, fork, delegateMessage }, context) {
         const prior = await call.snapshot(PeerCallDoc, call.taskId, context);
         if (prior?.created) return prior.created;
         let source;
@@ -761,30 +798,32 @@ async function openOwnedHost(config: Config, {
         // so a recovered call resumes at the seed (if any) instead of creating another branch.
         return call.commit(async tx => {
           const receipt = await tx.doc(PeerCallDoc, call.taskId);
-          return receipt.created ??= await create(tx);
+          if (receipt.created) return receipt.created;
+          const parent = call.conversationId;
+          const doc = delegateMessage === undefined ? undefined : await tx.doc(DelegationDoc, parent);
+          if (doc) {
+            const sender = await tx.conversation(parent);
+            if (!sender || sender.owner || (await tx.doc(BranchDoc, parent)).archived) {
+              throw new HttpError(409, "Only an unarchived conversation branch can delegate work");
+            }
+          }
+          const created = await create(tx);
+          if (doc && delegateMessage !== undefined) {
+            const id = delegationId(parent, call.taskId);
+            doc.tasks[id] = delegationRecord(id, created.id, delegateMessage, call.taskId);
+          }
+          return receipt.created = created;
         }, context);
       },
       async sendPeer(call, destination, body, context) {
         const prior = await call.snapshot(PeerCallDoc, call.taskId, context);
         if (prior?.delivery) return prior.delivery;
-        const target = await conversation(String(destination), context);
-        const admit = () => exclusive(async () => {
-          let failure = harnessClosing ? "Server is shutting down; try again after restart"
-            : upgrading ? "An upgrade is in progress; send again when it has finished" : undefined;
-          if (!failure && target && destination !== call.conversationId) {
-            try { await assertAvailable(target); }
-            catch (error) {
-              if (!(error instanceof HttpError)) throw error;
-              failure = error.message;
-            }
-          }
+        return deliverTo(call.conversationId, destination, context, async (target, gate) => {
           const delivery = await call.commit(async tx => {
             const receipt = await tx.doc(PeerCallDoc, call.taskId);
             if (receipt.delivery) return receipt.delivery;
-            if (destination === call.conversationId) return receipt.delivery = { failure: "Cannot send to the calling branch" };
-            if (!target) return receipt.delivery = { failure: `No branch ${destination}. Call list_branches for the IDs.` };
-            if ((await tx.doc(BranchDoc, target.id)).archived) return receipt.delivery = { failure: `Branch ${target.id} is archived` };
-            if (failure) return receipt.delivery = { failure };
+            const failure = await peerRefusal(tx, call.conversationId, destination, target, gate);
+            if (failure || !target) return receipt.delivery = { failure: failure! };
             const sender = await tx.conversation(call.conversationId);
             if (!sender || sender.owner) return receipt.delivery = { failure: "Only a conversation branch can send a peer message" };
             const { role: sourceRole } = await tx.doc(BranchDoc, sender.id);
@@ -795,9 +834,59 @@ async function openOwnedHost(config: Config, {
           }, context);
           if ("submissionId" in delivery) observeAdmission(delivery.submissionId, "peer");
           return delivery;
-        }, context);
-        // Same ordering as operator and schedule inputs. Archive uses the host line without joining branch aborts.
-        return target ? onBranch(target, admit) : admit();
+        });
+      },
+      delegate(parent, destination, message, { context = ctx, call, requestId } = {}) {
+        if (call && call.conversationId !== parent) throw new HttpError(403, "Only the calling branch can delegate work");
+        if (!Number.isSafeInteger(destination) || destination < 1) throw new HttpError(400, "Expected a numeric delegate branch ID");
+        const body = peerMessage(message);
+        const id = delegationId(parent, call?.taskId ?? requestId ?? randomUUID());
+        return deliverTo(parent, destination, context, async (target, gate) => {
+          const result = await (call ?? harness).commit(async tx => {
+            const sender = await tx.conversation(parent);
+            if (!sender || sender.owner) throw new HttpError(404, "No parent conversation branch");
+            const parentDoc = await tx.doc(BranchDoc, parent);
+            const doc = await tx.doc(DelegationDoc, parent);
+            const existing = doc.tasks[id];
+            if (existing?.outcome) return { view: await delegationView(tx, existing) } as const;
+            if (existing?.submissionId !== undefined) {
+              return { admitted: existing.submissionId, prompt: existing.prompt, delegate: existing.delegate, fresh: false } as const;
+            }
+            const failure = parentDoc.archived ? "The parent branch is archived" : await peerRefusal(tx, parent, destination, target, gate);
+            doc.tasks[id] ??= delegationRecord(id, destination as ConversationId, body);
+            const job = doc.tasks[id];
+            if (failure || !target) {
+              finishDelegation(job, { status: "failed", reason: `Could not admit delegated work: ${failure}` });
+              return { view: await delegationView(tx, job) } as const;
+            }
+            context.abortSignal?.throwIfAborted();
+            // The tracking record and the actual admission share the same commit; replay never resubmits it.
+            const admitted = await target.admit(tx, branchInput(delegationRequestPrefix + id,
+              { sourceBranch: parent, sourceRole: parentDoc.role, body, delegationId: id }));
+            job.submissionId = admitted;
+            delete job.pendingTask;
+            // Reads after the admission writes are not allowed. Project the committed submission below.
+            return { admitted, prompt: job.prompt, delegate: target.id, fresh: true } as const;
+          }, context);
+          if (result.view) return result.view;
+          if (result.fresh) observeAdmission(result.admitted, "delegation");
+          try {
+            return await harness.commit(async tx => delegationView(tx, (await tx.doc(DelegationDoc, parent)).tasks[id], blocked.size > 0), context);
+          } catch {
+            context.abortSignal?.throwIfAborted();
+            // Admission already committed. Never tell the caller to send the task again because its status read failed.
+            return { id, delegate: result.delegate, prompt: result.prompt, submissionId: result.admitted,
+              status: "pending", reason: "The input was admitted, but its current status could not be read. Check Delegated tasks; do not resend." };
+          }
+        });
+      },
+      reportDelegation: (call, id, report, context) => call.commit(tx => reportDelegation(tx, call.conversationId, id, report), context),
+      cancelDelegation: (parent, id, context = ctx) => harness.commit(tx => cancelDelegation(tx, parent, id), context),
+      listDelegations: (target, context = ctx, id) => listDelegations(target, () => blocked.size > 0, context, id),
+      onDelegations(parent, changed) {
+        const observer = observeDelegations(harness, parent, changed);
+        recoveryListeners.add(changed);
+        return { ready: observer.ready, detach() { observer.detach(); recoveryListeners.delete(changed); } };
       },
       async archive(target) { await archiveBranch(target.id); },
       archiveForTool: (id, caller, context) => archiveBranch(id as ConversationId, caller, context),

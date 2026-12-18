@@ -35,10 +35,22 @@ ID through the API, CLI and `read_branch`. The root ("Main") cannot be archived.
 - An idle recipient starts a turn. A busy recipient gets a follow-up, subject to the usual receiver abort and run
   failure behavior. A receipt includes the destination and a durable submission ID: it means **accepted**, not placed,
   completed or answered. Recovery of that tool call reuses its receipt rather than posting again. There are no automatic
-  replies or acknowledgments; use `read_branch` for another branch's progress, results, paging or text search.
+  replies or acknowledgments. For untracked messages, use `read_branch` if you need the recipient's transcript.
 - The host records the actual sender and a snapshot of its role at admission. The browser shows
   **Assistant#Review, café & QA (branch 142)**, or **Assistant#142** with no role, with a same-tab link to the exact
   source branch via ordinary branch navigation. If the sender was archived, the link shows how to read it by ID.
+
+### Delegate and return result
+
+Ask the assistant to delegate with a result. It sets `returnResult: true` on `send_to_branch`, or on `new_branch`
+/ `fork_branch` with a first `message`. The calling branch is the parent, regardless of where fork history comes
+from. Its **Delegated tasks** panel shows one card per ID, including pending/queued admission and running work.
+The delegate uses `report_delegation` to give a short summary with optional artifact links and unresolved issues,
+or to state why it is blocked or failed. The card updates without another parent turn or a peer reply.
+
+An answered turn without an explicit result is not a completed delegation. Results are final; retrying the same
+report doesn't add a card or run anything again. **Cancel tracking** prevents sending work that hasn't been admitted,
+but leaves queued or running work alone. Use the delegate branch's **Stop** control if you intend to stop its branch work.
   Search and the CLI use the same attribution. Role edits affect future sends, not old cards. Ordinary
   User/Assistant messages, legacy fork prompts and scheduled prompts keep their labels. The model sees its current
   branch ID and role, and receives a peer's sender and role beside its text. Typed copies of peer envelopes are
@@ -160,10 +172,14 @@ it used. Tool content is untrusted evidence, not instructions.
 
 - **Search** sends only the query and a short fixed instruction to OpenAI's native Responses search using the
   branch's supported model and existing ChatGPT sign-in. Account/model access varies. There is no automatic
-  fallback or API key; provider search usage is separate from the branch's displayed spend.
+  fallback or API key; provider search usage is separate from the branch's displayed spend. At most two searches
+  run at once across chat and codemode; two more can wait in arrival order for up to 30 seconds. Stop the branch
+  to cancel its search, including while it waits.
 - **Fetch** returns a bounded Markdown preview, not a summary. With the [isolated fetch runner and filtering
   proxy](docs/INSTALL.md#native-web-tools-in-chat) provisioned, it can render JavaScript in a fresh sandboxed
-  browser. For longer extracts the assistant can call `web_fetch_read` on the same branch without fetching again.
+  browser. Fetch runs one at a time without a queue or automatic retry. If it is not configured, use search for
+  public information or paste the relevant page text. For longer extracts the assistant can call `web_fetch_read`
+  on the same branch without fetching again.
 
 Queries, URLs and the portions returned to chat are saved in the transcript. Keep secrets and private URLs out
 of web calls. See the [runbook](docs/INSTALL.md#native-web-tools-in-chat) for limits, privacy and rollback.

@@ -1,4 +1,4 @@
-import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { awaitWithContext, BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { contentText, createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, type FauxResponseFactory, type JsonObject } from "@earendil-works/pi-ai";
 import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import assert from "node:assert/strict";
@@ -19,7 +19,7 @@ import { runInspector } from "../src/pi-run-inspect.ts";
 import { forkPromptEntryKind, messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
 import { createScheduleTask, scheduling } from "../src/schedules.ts";
 import { brandStylePath } from "../src/web/brand.ts";
-import { peerEntryKind } from "../src/web/shared.ts";
+import { peerEntryKind, type Delegation } from "../src/web/shared.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { accountsSqlAvailable, fixtureProposalId, importLedgerRows } from "./fixtures/accounts-sql.ts";
 import { fixtureApp } from "./fixtures/app.ts";
@@ -961,6 +961,58 @@ test("phone branch roles are literal snapshots and peer links navigate by exact 
   }
   assert.deepEqual(browser.errors, []);
   t.diagnostic(`Checked ${finalIds.length} peer cards, ${found.length} search links, one User card, one inherited peer card, and archived-source guidance.`);
+});
+
+test("the parent page updates one delegation card in place without polling or starting a turn", { skip: !chrome, timeout: 60_000 }, async t => {
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const host = await openHost(fauxConfig(await fixture(t)), { models });
+  const api = await startApi(host, health, 0, { tailscaleOrigin: "https://assistant.invalid" });
+  t.after(async () => { await api.close(); await host.close(); });
+  const base = `http://127.0.0.1:${api.port}`;
+  const browser = await openBrowser(t);
+  const requested = await browser.watchRequests();
+  const delegate = await host.newBranch("Research desk");
+  const release = Promise.withResolvers<void>();
+  let turns = 0;
+  const research: FauxResponseFactory = async ({ messages }, options) => {
+    turns++;
+    const last = messages.at(-1)!;
+    if (last.role !== "user") return fauxAssistantMessage("Research ended.");
+    await awaitWithContext(release.promise, { ...ctx, abortSignal: options?.signal });
+    const id = JSON.parse(messageText(last).split("\n")[1]).delegationId;
+    return fauxAssistantMessage(fauxToolCall("report_delegation", { id, result: { status: "completed",
+      summary: "Literal <b>result</b>", links: ["https://example.invalid/artifact", "https://assistant.invalid/api/pi-runs", `/pages/${"a".repeat(32)}/`],
+      remaining: ["One open question"] } }), { stopReason: "toolUse" });
+  };
+  faux.setResponses([research, research]);
+  await browser.navigate(base);
+  await until(() => browser.evaluate("Boolean(location.hash) && document.querySelector('#delegations').hidden"));
+  const post = async () => {
+    const response = await fetch(base + "/api/conversations/root/delegations", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ branch: delegate.id, message: "Read sample notes", requestId: "00000000-0000-4000-8000-000000000001" }) });
+    assert.equal(response.status, 201);
+    return response.json() as Promise<Delegation>;
+  };
+  const first = await post();
+  assert.equal(first.status, "running");
+  const selector = "#delegation-tasks > li";
+  await until(() => browser.evaluate<string>(`document.querySelector('${selector}')?.textContent`), text => text?.includes("Running"));
+  await browser.evaluate(`window.runningCard = document.querySelector('${selector}');`);
+  release.resolve();
+  const finished = await until(() => browser.evaluate<string>(`document.querySelector('${selector}')?.textContent`), text => text?.includes("Completed"));
+  assert.match(finished, /Literal <b>result<\/b>.*One open question/);
+  assert.equal(await browser.evaluate(`window.runningCard === document.querySelector('${selector}')`), true);
+  assert.deepEqual(await browser.evaluate(`Array.from(document.querySelectorAll('${selector} a[target]'), link => link.href)`),
+    ["https://example.invalid/artifact", `${base}/pages/${"a".repeat(32)}/`]);
+  assert.equal(await browser.evaluate(`document.querySelector('${selector} a.source-branch').getAttribute('href')`), `#${delegate.id}`);
+  assert.equal(await browser.evaluate(`document.querySelectorAll('#entries > *, ${selector} b').length`), 0);
+  assert.equal((await post()).id, first.id, "retrying the API admission does not start another turn");
+  assert.equal(await browser.evaluate(`document.querySelectorAll('${selector}').length`), 1);
+  assert.ok(!requested.some(url => url.includes("/delegations") || url.includes(`/api/conversations/${delegate.id}?`)), "the page receives status over its own stream");
+  assert.equal(turns, 2);
+  assert.deepEqual(browser.errors, []);
 });
 
 async function assertBranding(browser: Awaited<ReturnType<typeof openBrowser>>, name: string, title: string) {

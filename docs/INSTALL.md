@@ -266,6 +266,31 @@ Archives commit one ID at a time. An interrupted batch may have archived some ID
 Recheck with `list_branches` and retry only the IDs still intended for archive. Repeating an archived ID reports
 `already_archived`.
 
+## Branch delegation results
+
+No setup is required. A delegation belongs to the branch that requested it, not the fork's history source. The
+record, input receipt and result survive in `aipatty.sqlite`. **Pending** means a newly created branch is waiting
+for admission or placed work is paused for startup recovery; **Queued** means admitted but not yet placed in a turn;
+**Running** means placed in a turn, not that progress has been made. The delegate must use `report_delegation` for
+**Completed**, **Blocked** (include what is needed), or **Failed**. A turn that ends without a report also shows
+as failed, with the admission/run reason when available. The parent is never prompted by the update.
+
+After a restart, Durable recovers the original tool call and submission; it does not start another delegation.
+If the creating call ends before it can send work, the pending card changes to failed. Resolve a paused model with
+the normal model recovery commands. Cancelling before admission prevents sending the work. Once admitted, the
+parent can cancel tracking, but that does not abort the delegate's branch or withdraw its queued message.
+A late submission cannot overwrite cancellation
+or another final outcome. There is no automatic retry, reassignment, expiry, or reopening of a blocked task. If
+more work is needed, start a new delegation after checking the original branch.
+
+Operator API: `GET /api/conversations/<parent>/delegations` lists `{ tasks }`, with all active tasks and up to 20
+recent outcomes. Older records remain available at `GET /api/conversations/<parent>/delegations/<id>` or through
+the `list_delegations` tool with an ID. `POST` to the collection with
+`{ "branch": <delegate>, "message": "…" }` creates a task; check its returned `status` for admission failures.
+Supply an optional lowercase UUID `requestId` to retry the same creation safely, scoped to the parent. `DELETE
+/api/conversations/<parent>/delegations/<id>` cancels tracking. The parent's `/stream` sends `delegations` frames
+with the current task list. Plain messages, branch creation and history forks remain unchanged unless opted in.
+
 ## Chat attachments
 
 No extra service or configuration is needed. The server writes file bytes under `--data-dir` (`$ROOT/data`
@@ -353,13 +378,20 @@ query and a fixed instruction, not the chat history. It does not use `web-search
 refresh endpoint and rejects redirects. Use the pinned Pi CLI's `auth login openai` in the configured Pi directory
 if sign-in expires. Access to hosted search depends on the model and account. Search may consume provider usage
 or incur charges not shown in chat spend. The provider's separate answer is labeled, with up to 20 source URLs
-(citations first, then other consulted sources); limits and missing sources are reported. The tool times out after
-45 seconds, and at most two searches run at once per server.
+(citations first, then other consulted sources); limits and missing sources are reported. Across all branches,
+direct and codemode calls share two running slots and two waiting slots. Waiting calls start in arrival order;
+the tool card shows when a search is waiting. A full queue reports busy immediately, and a waiting call that has
+not started after 30 seconds times out without a provider request. The separate 45-second request deadline starts
+on admission. Stop the branch to cancel its running or waiting search. A restart discards the queue; no search
+is retried automatically. Model compatibility is checked before joining the queue; sign-in is checked once a slot
+is available.
 
-**`web_fetch({url})`:** off by default (missing prerequisites only fail the call). One URL at a time per server,
-public HTTP(S) DNS hostnames on default ports only; no userinfo, sign-in, downloads, or caller headers. These
-settings are separate from managed Pi (`PI_WEB_FETCH_*` and `PUPPETEER_EXECUTABLE_PATH` are not read by native
-fetch). Provision both of these independently before enabling it:
+**`web_fetch({url})`:** off by default (missing prerequisites only fail the call). If it is not configured,
+use `web_search` for public information or paste the relevant page text; the tool does not fall back automatically.
+One URL at a time per server; overlap fails immediately and fetches are not queued or retried. Public HTTP(S) DNS
+hostnames on default ports only; no userinfo, sign-in, downloads, or caller headers. These settings are separate
+from managed Pi (`PI_WEB_FETCH_*` and `PUPPETEER_EXECUTABLE_PATH` are not read by native fetch). Provision both
+of these independently before enabling it:
 
 1. Set `PATTY_WEB_FETCH_PROXY` to a trusted filtering forward proxy's HTTP(S) origin. The proxy must check the
    address it actually dials for every target, including redirects, subresources and HTTPS CONNECT. It must reject

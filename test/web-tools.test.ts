@@ -1,5 +1,6 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, type JsonObject } from "@earendil-works/pi-ai";
+import { LiveDoc } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME, type CodemodeToolDetails } from "@earendil-works/pi-durable/codemode";
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
@@ -8,6 +9,7 @@ import { openHost, type AgentHost } from "../src/host.ts";
 import { openModels } from "../src/models.ts";
 import { messageText } from "../src/protocol.ts";
 import { FETCH_PREVIEW_BYTES } from "../src/web-fetch-contract.ts";
+import { initial } from "../src/web/cards.ts";
 import { readWebSources } from "../src/web/shared.ts";
 import { fauxPages } from "./fixtures/pages.ts";
 import { article, chrome, hanging, redirect, webFetchFixture } from "./fixtures/web-fetch.ts";
@@ -75,6 +77,92 @@ test("durable chat offers native web tools, codemode discovers and calls search,
   host = await open();
   assert.ok((await results(host)).some(result => result.toolCallId === direct.toolCallId && messageText(result) === messageText(direct)));
   assert.deepEqual(queries, ["direct public query", "nested public query"]);
+});
+
+test("four searches across branches and codemode share two slots and start waiting calls in FIFO order", { timeout: 20_000 }, async t => {
+  const config = realConfig(await fixture(t));
+  await writeFile(config.authFile, JSON.stringify({ openai: {
+    type: "oauth", access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 3_600_000,
+  } }));
+  const models = await openModels(config);
+  const faux = fauxProvider({ provider: "openai", api: "openai-responses" });
+  t.mock.method(models, "streamSimple", faux.provider.streamSimple);
+  const requests: string[] = [];
+  const finishes = new Map<string, () => void>();
+  let peak = 0;
+  t.mock.method(globalThis, "fetch", async (url: URL | Request | string, init: RequestInit) => {
+    assert.equal(url, "https://api.openai.com/v1/responses");
+    const query = JSON.parse(String(init.body)).input[0].content[0].text;
+    requests.push(query);
+    const gate = Promise.withResolvers<void>();
+    const abort = () => gate.reject(init.signal?.reason);
+    init.signal?.addEventListener("abort", abort, { once: true });
+    finishes.set(query, gate.resolve);
+    peak = Math.max(peak, finishes.size);
+    try {
+      await gate.promise;
+      return new Response('data: {"type":"response.web_search_call.completed"}\n\ndata: {"type":"response.completed","response":{"output_text":"Found it"}}\n\n');
+    } finally {
+      init.signal?.removeEventListener("abort", abort);
+      finishes.delete(query);
+    }
+  });
+  const host = await openHost(config, { models });
+  t.after(() => host.close());
+  const branch = async (name: string) => (await host.conversation(String((await host.newBranch(name)).id)))!;
+  const [first, second, third, fourth, extra] = await Promise.all(["First", "Second", "Third", "Fourth", "Extra"].map(branch));
+  const reply = fauxAssistantMessage("done");
+  const submit = (target: typeof first, id: string, name = "web_search", args: JsonObject = { query: id }, settles = false) => {
+    faux.appendResponses([fauxAssistantMessage(fauxToolCall(name, args, { id }), { stopReason: "toolUse" }), ...(settles ? [reply] : [])]);
+    return host.submit(target, { type: "input", content: "public lookup" });
+  };
+  const card = async (target: typeof first) => {
+    const live = (await host.harness.snapshot(LiveDoc, target.id, ctx))!;
+    return initial({ branch: target.id, entries: [], live }).precards.find(item => item.kind === "liveTool");
+  };
+  const a = await submit(first, "one");
+  await until(() => finishes.has("one"));
+  const b = await submit(second, "two");
+  await until(() => finishes.has("two"));
+  const cancelled = await submit(extra, "cancelled");
+  await until(() => card(extra), card => card?.label === "Tool · waiting");
+  await host.abort(extra);
+  assert.equal((await cancelled.wait(ctx)).status, "unanswered");
+  const c = await submit(third, "three", CODEMODE_TOOL_NAME, { code: "console.log((await tools.web_search({query: 'three'})).answer)" });
+  await until(() => card(third), card => card?.text === "→ codemode · web search waiting");
+  const d = await submit(fourth, "four");
+  await until(() => card(fourth), card => card?.label === "Tool · waiting");
+  assert.deepEqual(requests, ["one", "two"]);
+  assert.equal((await (await submit(extra, "overflow", undefined, undefined, true)).wait(ctx)).status, "done");
+  const overflow = (await results(host, String(extra.id))).find(result => result.toolCallId === "overflow");
+  assert.ok(overflow?.isError);
+  assert.match(messageText(overflow), /web search is busy.*queue is full/i);
+  const envKey = "PATTY_WEB_FETCH_RUNNER";
+  const before = process.env[envKey];
+  delete process.env[envKey];
+  t.after(() => { if (before !== undefined) process.env[envKey] = before; });
+  const noFetch = await submit(extra, "no-fetch", CODEMODE_TOOL_NAME, { code: `await tools.web_fetch({url: '${article}'})` }, true);
+  assert.equal((await noFetch.wait(ctx)).status, "done");
+  const unconfigured = (await results(host, String(extra.id))).find(result => result.toolCallId === "no-fetch");
+  assert.ok(unconfigured?.isError);
+  assert.match(messageText(unconfigured), /web fetch is not configured.*PATTY_WEB_FETCH_RUNNER.*docs\/INSTALL\.md.*web_search.*paste/i);
+  for (const [id, next] of [["two", "three"], ["one", "four"]]) {
+    faux.appendResponses([reply]);
+    finishes.get(id)!();
+    await until(() => finishes.has(next));
+  }
+  await until(() => card(fourth), card => card?.label === "Tool · running");
+  faux.appendResponses([reply, reply]);
+  finishes.get("three")!();
+  finishes.get("four")!();
+  assert.deepEqual((await Promise.all([a, b, c, d].map(run => run.wait(ctx)))).map(outcome => outcome.status), Array(4).fill("done"));
+  for (const [target, id] of [[first, "one"], [second, "two"], [third, "three"], [fourth, "four"]] as const) {
+    const result = (await results(host, String(target.id))).find(item => item.toolCallId === id);
+    assert.equal(result?.isError, false, id);
+    assert.match(messageText(result!), /Found it/);
+  }
+  assert.deepEqual(requests, ["one", "two", "three", "four"]);
+  assert.equal(peak, 2);
 });
 
 async function provisionFixture(t: Parameters<typeof webFetchFixture>[0]) {
@@ -145,6 +233,11 @@ test("Durable recovers an interrupted fetch without issuing another request", { 
   const other = (await host.conversation(String(side.id)))!;
   const independent = await host.submit(other, { type: "input", content: "unrelated turn" });
   assert.equal((await independent.wait(ctx)).status, "done");
+  const secondFetch = await host.submit(other, { type: "input", content: `call web_fetch ${JSON.stringify({ url: hanging })}` });
+  assert.equal((await secondFetch.wait(ctx)).status, "done");
+  const busy = (await results(host, String(side.id))).find(result => result.toolName === "web_fetch");
+  assert.ok(busy?.isError);
+  assert.match(messageText(busy), /web fetch is already running.*fetches do not queue/i);
   // Suspend the owner while the unsafe tool is in flight, leaving its intent for the new harness.
   await host.close();
   host = await openHost(config);

@@ -96,6 +96,10 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
     <div id="notice" role="status" hidden></div>
     <div id="card-notice" role="status" hidden></div>
     <div id="card-header" hidden></div>
+    <details id="delegations" open hidden>
+      <summary id="delegation-heading">Delegated tasks</summary>
+      <ul id="delegation-tasks" aria-label="Delegated tasks" aria-live="polite"></ul>
+    </details>
     <section id="transcript" aria-live="polite">
       <button id="older" type="button" hidden>Load older</button>
       <div id="entries"></div>
@@ -208,7 +212,7 @@ import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
 import { createRunInspector } from "/web/pi-run.ts";
 import { scheduleControls } from "/web/schedules.ts";
-import { branchRoleHelp, entryAttachments, isOwnMessage, validBranchRole } from "/web/shared.ts";
+import { branchRoleHelp, canCancelDelegation, entryAttachments, isOwnMessage, validBranchRole } from "/web/shared.ts";
 import { builtInSteps as baseSteps, runIdOf, webEvidenceStep } from "/web/steps.ts";
 ${pagesAvailable ? `import { pagePreviews } from "${pagesPreviewScript}";` : ""}
 
@@ -729,6 +733,75 @@ function newTranscript() {
   $("older").disabled = false;
 }
 
+function drawDelegations(tasks) {
+  const list = $("delegation-tasks");
+  const previous = new Map(Array.from(list.children, node => [node.dataset.id, node]));
+  let cursor = list.firstChild;
+  for (const task of tasks) {
+    const card = previous.get(task.id) || document.createElement("li");
+    card.dataset.id = task.id;
+    previous.delete(task.id);
+    const key = JSON.stringify(task);
+    if (key !== card.dataset.revision) {
+      card.dataset.revision = key;
+      const heading = document.createElement("strong");
+      heading.textContent = task.status[0].toUpperCase() + task.status.slice(1) + " · ";
+      const id = document.createElement("small");
+      id.textContent = " · " + task.id;
+      const prompt = document.createElement("p");
+      prompt.textContent = task.prompt;
+      card.replaceChildren(heading, sourceBranchLink(task.delegate, "Branch #" + task.delegate), id, prompt);
+      if (task.summary || task.reason) {
+        const detail = document.createElement("p");
+        detail.textContent = task.summary || task.reason;
+        card.append(detail);
+      }
+      for (const url of task.links || []) {
+        const path = sameOriginInternalPath(url);
+        const href = path && pagePathPattern.test(path) ? path : url;
+        if (!markdown.validateLink(href)) continue;
+        const link = document.createElement("a");
+        link.href = href;
+        link.textContent = url;
+        link.rel = "noopener noreferrer";
+        link.target = "_blank";
+        card.append(link);
+      }
+      if (task.remaining?.length) {
+        const items = document.createElement("ul");
+        for (const issue of task.remaining) {
+          const item = document.createElement("li");
+          item.textContent = issue;
+          items.append(item);
+        }
+        card.append("Unresolved:", items);
+      }
+      if (canCancelDelegation(task)) {
+        const parent = app.branch;
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.textContent = "Cancel tracking";
+        cancel.addEventListener("click", async () => {
+          const warning = task.submissionId === undefined ? "This prevents delivery only if the message has not already been admitted."
+            : "This does not stop work in the delegate branch.";
+          if (!confirm("Cancel tracking this task? " + warning)) return;
+          cancel.disabled = true;
+          try { await api("/api/conversations/" + parent + "/delegations/" + task.id, { method: "DELETE" }); }
+          catch (error) { if (app.branch === parent) notice(error.message); }
+          finally { cancel.disabled = false; }
+        });
+        card.append(cancel);
+      }
+    }
+    if (card !== cursor) list.insertBefore(card, cursor);
+    cursor = card.nextSibling;
+  }
+  for (const card of previous.values()) card.remove();
+  const active = tasks.filter(canCancelDelegation).length;
+  $("delegation-heading").textContent = "Delegated tasks · " + active + " active · " + (tasks.length - active) + " recent outcomes";
+  $("delegations").hidden = !tasks.length;
+}
+
 // Once the selected branch has supplied a frame, a list response must not replace its running state.
 let streamBusy;
 function connect(id) {
@@ -740,6 +813,10 @@ function connect(id) {
   socket.addEventListener("message", event => {
     if (app.socket !== socket) return;
     const frame = JSON.parse(event.data);
+    if (frame.type === "delegations") {
+      keepAtBottom(() => drawDelegations(frame.tasks));
+      return;
+    }
     let received;
     if (frame.type === "state") {
       received = app.entries = frame.entries;
@@ -829,6 +906,7 @@ async function selectBranch(id) {
   app.entries = [];
   app.before = null;
   app.live = {};
+  drawDelegations([]);
   app.pane = app.opener = undefined;
   history.replaceState(null, "", "#" + id);
   newTranscript();
