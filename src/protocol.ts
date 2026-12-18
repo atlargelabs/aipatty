@@ -185,5 +185,5 @@ export function transcriptText(entry: EntryRecord, message: Message): string {
 
 /** In a line-based transcript, only the renderer can put an entry heading at the start of a line. */
 export function transcriptContinuation(text: string): string {
-  return text.replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, "\n    ");
+  return text.replace(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/g, "\n    ");
 }
