@@ -55,10 +55,12 @@ There is no LaunchDaemon or before-login service.
 
 The Durable host registers `web_search`, `web_fetch` and the scoped `web_fetch_read` like other chat tools, so
 codemode gets the same registry and permission boundaries. Search uses single-request OpenAI Responses native
-search with existing Models OAuth. Fetch is a one-shot release worker in an externally provisioned, proxy-only
-isolated unit, with sandboxed Chrome and preinstalled extraction. The preview is durable; the rest is bounded,
-branch-local and in memory only. Interrupted network calls are not replayed. These are not Pi CLI extensions or
-new HTTP routes. See [INSTALL.md](INSTALL.md#native-web-tools-in-chat) for prerequisites, limits and privacy.
+search with existing Models OAuth. Direct and nested calls share two running slots and a bounded, cancellable
+FIFO queue in memory; waiting and provider deadlines are separate. Fetch is a one-shot release worker in an
+externally provisioned, proxy-only isolated unit, with sandboxed Chrome and preinstalled extraction. Fetch has no
+queue, retry or fallback. The preview is durable; the rest is bounded, branch-local and in memory only. Queued
+searches and interrupted network calls are not replayed. These are not Pi CLI extensions or new HTTP routes.
+See [INSTALL.md](INSTALL.md#native-web-tools-in-chat) for prerequisites, limits and privacy.
 
 ### Pi installation
 

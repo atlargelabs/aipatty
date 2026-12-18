@@ -11,7 +11,19 @@ const worker = fileURLToPath(new URL("./web-fetch-worker.ts", import.meta.url));
 const stdoutLimit = 6 * (MAX_MARKDOWN + (MAX_REDIRECTS + 1) * MAX_FETCH_URL) + 1024;
 const cleanupMs = 1_500;
 
-export class WebFetchError extends Error {}
+export class WebFetchError extends Error {
+  readonly code: FetchProblem | "unconfigured" | "url" | "cancelled";
+
+  constructor(message: string, code: WebFetchError["code"] = "worker") {
+    super(message);
+    this.code = code;
+  }
+}
+
+function unconfigured(action: string): WebFetchError {
+  return new WebFetchError(`Web fetch is not configured. ${action} See 'Native web tools in chat' in docs/INSTALL.md. `
+    + "For public information, use web_search if configured, or ask the user to paste the relevant page text.", "unconfigured");
+}
 
 function runWorker(runner: string, args: string[], url: string, signal: AbortSignal): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -60,7 +72,11 @@ function parseReply(payload: Buffer): FetchedPage {
   let reply: { page?: Partial<FetchedPage>; error?: FetchProblem };
   try { reply = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(payload)); }
   catch { throw failure; }
-  if (reply?.error && Object.hasOwn(fetchProblems, reply.error)) throw new WebFetchError(fetchProblems[reply.error]);
+  if (reply?.error && Object.hasOwn(fetchProblems, reply.error)) {
+    const problem = reply.error;
+    throw problem === "browser" || problem === "extractor"
+      ? unconfigured(fetchProblems[problem]) : new WebFetchError(fetchProblems[problem], problem);
+  }
   const page = reply?.page;
   const finalUrl = fetchUrl(page?.finalUrl);
   if (!finalUrl || !Array.isArray(page?.redirects) || page.redirects.length > MAX_REDIRECTS
@@ -80,26 +96,26 @@ export async function fetchWeb(
   timeoutMs = WORKER_TIMEOUT_MS + 4_000,
 ): Promise<FetchedPage> {
   const url = fetchUrl(requested);
-  if (!url) throw new WebFetchError("Enter a public HTTP(S) URL with a DNS hostname, default port and no credentials.");
-  if (signal?.aborted) throw new WebFetchError("Web fetch was cancelled.");
+  if (!url) throw new WebFetchError("Enter a public HTTP(S) URL with a DNS hostname, default port and no credentials.", "url");
+  if (signal?.aborted) throw new WebFetchError("Web fetch was cancelled.", "cancelled");
   const runner = env.PATTY_WEB_FETCH_RUNNER;
   if (!isExecutable(runner)) {
-    throw new WebFetchError("Set PATTY_WEB_FETCH_RUNNER to an absolute executable that runs Chrome in a proxy-only isolated environment. See docs/INSTALL.md.");
+    throw unconfigured("Set PATTY_WEB_FETCH_RUNNER to an absolute executable that runs Chrome in a proxy-only isolated environment.");
   }
   // Native runner paths may be inside a VM. Never read/export the managed Pi browser or proxy settings.
   const proxy = fetchProxy(env.PATTY_WEB_FETCH_PROXY);
-  if (!proxy) throw new WebFetchError("Set PATTY_WEB_FETCH_PROXY to the HTTP(S) origin of a trusted proxy that blocks private destinations at connection time.");
+  if (!proxy) throw unconfigured("Set PATTY_WEB_FETCH_PROXY to the HTTP(S) origin of a trusted proxy that blocks private destinations at connection time.");
   const extractor = env.PATTY_WEB_FETCH_TRAFILATURA;
-  if (!extractor || !isAbsolute(extractor)) throw new WebFetchError(fetchProblems.extractor);
+  if (!extractor || !isAbsolute(extractor)) throw unconfigured(fetchProblems.extractor);
   const browser = env.PATTY_WEB_FETCH_CHROME ?? "";
-  if (browser && !isAbsolute(browser)) throw new WebFetchError(fetchProblems.browser);
+  if (browser && !isAbsolute(browser)) throw unconfigured(fetchProblems.browser);
   const deadline = AbortSignal.timeout(timeoutMs);
   try {
     return parseReply(await runWorker(runner, [worker, proxy, browser, extractor], url,
       signal ? AbortSignal.any([signal, deadline]) : deadline));
   } catch (error) {
-    if (signal?.aborted) throw new WebFetchError("Web fetch was cancelled.");
-    if (deadline.aborted) throw new WebFetchError(fetchProblems.timeout);
+    if (signal?.aborted) throw new WebFetchError("Web fetch was cancelled.", "cancelled");
+    if (deadline.aborted) throw new WebFetchError(fetchProblems.timeout, "timeout");
     throw error instanceof WebFetchError ? error : new WebFetchError(fetchProblems.worker);
   }
 }

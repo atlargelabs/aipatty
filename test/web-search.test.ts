@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { test, type TestContext } from "node:test";
 import { openModels } from "../src/models.ts";
-import { searchWeb, WEB_SEARCH_MAX_QUERY, WebSearchError } from "../src/web-search.ts";
+import { searchWeb, SEARCH_QUEUE_WAIT_MS, WEB_SEARCH_MAX_QUERY, WebSearchError, webSearchQueue } from "../src/web-search.ts";
 import { safeWebLink } from "../src/web/shared.ts";
 import { fauxConfig, fixture, realConfig } from "./helpers.ts";
 
@@ -114,10 +114,10 @@ test("rejects empty/oversize queries, unsupported routes, and missing or API-key
   const run = (arg: typeof model | null, catalog = models, query = "query") => searchWeb({ query }, arg, catalog, undefined, { fetch: calls });
   await assert.rejects(run(model, models, " \r\n "), fails("query"));
   await assert.rejects(run(model, models, "x".repeat(WEB_SEARCH_MAX_QUERY + 1)), fails("query"));
-  await assert.rejects(run(null), fails("unsupported"));
-  await assert.rejects(run({ ...model, provider: "openai-codex" }), fails("unsupported"));
-  await assert.rejects(run({ ...model, modelId: "unknown" }), fails("unsupported"));
-  await assert.rejects(run(model, await openModels(fauxConfig(config.dataDir))), fails("unsupported"));
+  await assert.rejects(run(null), fails("unconfigured"));
+  await assert.rejects(run({ ...model, provider: "openai-codex" }), fails("unconfigured"));
+  await assert.rejects(run({ ...model, modelId: "unknown" }), fails("unconfigured"));
+  await assert.rejects(run(model, await openModels(fauxConfig(config.dataDir))), fails("unconfigured"));
   const selected = models.getModel(model.provider, model.modelId);
   await writeFile(config.modelsStore, JSON.stringify({ openai: {
     models: [{ ...selected, baseUrl: "https://other.example/v1" }],
@@ -125,7 +125,7 @@ test("rejects empty/oversize queries, unsupported routes, and missing or API-key
   } }));
   const alternate = await openModels(config);
   const auth = t.mock.method(alternate, "getAuth", async () => undefined);
-  await assert.rejects(run(model, alternate), fails("unsupported"));
+  await assert.rejects(run(model, alternate), fails("unconfigured"));
   assert.equal(auth.mock.callCount(), 0);
   await writeFile(config.authFile, "{}");
   await assert.rejects(run(model), fails("auth"));
@@ -206,6 +206,33 @@ test("caller cancellation and deadline cover an in-flight SSE read and close the
     await result;
     assert.equal(cancelled.mock.callCount(), 1);
   }
+});
+
+test("a full search queue refuses excess work and frees cancelled and expired waiters without running them", async t => {
+  const { models } = await setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const queue = webSearchQueue();
+  const gate = Promise.withResolvers<void>();
+  const active = [queue(() => gate.promise), queue(() => gate.promise)];
+  const caller = new AbortController();
+  const work = t.mock.fn(async () => "admitted");
+  const cancelled = assert.rejects(queue(work, caller.signal), fails("cancelled"));
+  const expired = assert.rejects(queue(work), fails("queue_timeout"));
+  await assert.rejects(queue(work), fails("busy"));
+  await assert.rejects(searchWeb({ query: "no supported model" }, null, models, undefined, { queue }), fails("unconfigured"));
+  caller.abort();
+  await cancelled;
+  assert.equal(work.mock.callCount(), 0);
+  t.mock.timers.tick(SEARCH_QUEUE_WAIT_MS);
+  await expired;
+  const next = [queue(work), queue(work)];
+  await assert.rejects(queue(work), fails("busy"));
+  assert.equal(work.mock.callCount(), 0);
+  gate.resolve();
+  await Promise.all(active);
+  assert.deepEqual(await Promise.all(next), ["admitted", "admitted"]);
+  assert.equal(work.mock.callCount(), 2);
+  assert.equal(await queue(work), "admitted");
 });
 
 test("concurrent searches use one pinned OAuth refresh and persist the rotated credential", async t => {

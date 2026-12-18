@@ -92,6 +92,7 @@ export function promptAttribution(entry: Pick<EntryRecord, "kind" | "data">, rol
 }
 
 export const webSearchTool = "web_search";
+export const webSearchWaitingField = "webSearchWaiting";
 export const webFetchTool = "web_fetch";
 export const webFetchReadTool = "web_fetch_read";
 export const MAX_WEB_URL = 2048;

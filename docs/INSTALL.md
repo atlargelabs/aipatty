@@ -353,13 +353,19 @@ query and a fixed instruction, not the chat history. It does not use `web-search
 refresh endpoint and rejects redirects. Use the pinned Pi CLI's `auth login openai` in the configured Pi directory
 if sign-in expires. Access to hosted search depends on the model and account. Search may consume provider usage
 or incur charges not shown in chat spend. The provider's separate answer is labeled, with up to 20 source URLs
-(citations first, then other consulted sources); limits and missing sources are reported. The tool times out after
-45 seconds, and at most two searches run at once per server.
+(citations first, then other consulted sources); limits and missing sources are reported. Across all branches,
+direct and codemode calls share two running slots and two waiting slots. Waiting calls start in arrival order;
+the tool card shows when a search is waiting. A full queue reports busy immediately, and a waiting call that has
+not started after 30 seconds times out without a provider request. The separate 45-second request deadline starts
+on admission. Stop the branch to cancel its running or waiting search. A restart discards the queue; no search
+is retried automatically. Model and sign-in errors say what needs configuring rather than reporting busy.
 
-**`web_fetch({url})`:** off by default (missing prerequisites only fail the call). One URL at a time per server,
-public HTTP(S) DNS hostnames on default ports only; no userinfo, sign-in, downloads, or caller headers. These
-settings are separate from managed Pi (`PI_WEB_FETCH_*` and `PUPPETEER_EXECUTABLE_PATH` are not read by native
-fetch). Provision both of these independently before enabling it:
+**`web_fetch({url})`:** off by default (missing prerequisites only fail the call). If it is not configured,
+use `web_search` for public information or paste the relevant page text; the tool does not fall back automatically.
+One URL at a time per server; overlap fails immediately and fetches are not queued or retried. Public HTTP(S) DNS
+hostnames on default ports only; no userinfo, sign-in, downloads, or caller headers. These settings are separate
+from managed Pi (`PI_WEB_FETCH_*` and `PUPPETEER_EXECUTABLE_PATH` are not read by native fetch). Provision both
+of these independently before enabling it:
 
 1. Set `PATTY_WEB_FETCH_PROXY` to a trusted filtering forward proxy's HTTP(S) origin. The proxy must check the
    address it actually dials for every target, including redirects, subresources and HTTPS CONNECT. It must reject

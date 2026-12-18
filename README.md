@@ -160,10 +160,14 @@ it used. Tool content is untrusted evidence, not instructions.
 
 - **Search** sends only the query and a short fixed instruction to OpenAI's native Responses search using the
   branch's supported model and existing ChatGPT sign-in. Account/model access varies. There is no automatic
-  fallback or API key; provider search usage is separate from the branch's displayed spend.
+  fallback or API key; provider search usage is separate from the branch's displayed spend. At most two searches
+  run at once across chat and codemode; two more can wait in arrival order for up to 30 seconds. Stop the branch
+  to cancel its search, including while it waits.
 - **Fetch** returns a bounded Markdown preview, not a summary. With the [isolated fetch runner and filtering
   proxy](docs/INSTALL.md#native-web-tools-in-chat) provisioned, it can render JavaScript in a fresh sandboxed
-  browser. For longer extracts the assistant can call `web_fetch_read` on the same branch without fetching again.
+  browser. Fetch runs one at a time without a queue or automatic retry. If it is not configured, use search for
+  public information or paste the relevant page text. For longer extracts the assistant can call `web_fetch_read`
+  on the same branch without fetching again.
 
 Queries, URLs and the portions returned to chat are saved in the transcript. Keep secrets and private URLs out
 of web calls. See the [runbook](docs/INSTALL.md#native-web-tools-in-chat) for limits, privacy and rollback.
