@@ -1,5 +1,5 @@
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { defineDoc, type ModelRef, type TaskId } from "@earendil-works/pi-durable";
+import { defineDoc, ROOT_CONVERSATION_ID, type ModelRef, type TaskId } from "@earendil-works/pi-durable";
 
 export const thinkingLevels: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -19,6 +19,8 @@ export const BranchDoc = defineDoc<BranchState>({
 
 /** The root's title when it has none of its own. */
 export const ROOT_TITLE = "Main";
+export const branchTitle = (id: number, doc?: Pick<BranchState, "title">) =>
+  doc?.title || (id === ROOT_CONVERSATION_ID ? ROOT_TITLE : `Branch ${id}`);
 export const MAX_TITLE = 100;
 
 /** A trimmed title of at most MAX_TITLE characters without control characters. */

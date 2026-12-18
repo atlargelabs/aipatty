@@ -266,6 +266,24 @@ Archives commit one ID at a time. An interrupted batch may have archived some ID
 Recheck with `list_branches` and retry only the IDs still intended for archive. Repeating an archived ID reports
 `already_archived`.
 
+## Browser branch mentions
+
+Check **Send to … · #ID** before sending; an unresolved or ambiguous name is not sent locally. See
+[mention syntax and picker controls](../README.md#send-to-another-branch-from-the-browser). A picked draft stays
+with its source branch in the current tab. Only active branches are offered. If a manually typed title changes or
+becomes ambiguous, pick the intended branch by ID; if the recipient is unavailable, check its saved model and
+whether it is archived. Attachments stay in the draft and aren't forwarded.
+
+Look for **Accepted by branch #… (not a completion)** in the source transcript. This passive receipt commits
+with the recipient's input, including when the recipient is busy. No source turn or result tracking is started.
+The destination transcript and `aipatty branches read <destination>` show **User · via branch <source>**; follow
+the link in chat to the original branch. If you lose confirmation, keep or reload the same tab and use **Send**
+to retry the unchanged request. While confirmation is uncertain the address and body are locked to that request.
+Retries read the original receipt even if the branches have since been archived; they don't start new work. If
+session storage is lost or the source was archived, use `aipatty branches read <source>` to check for the receipt
+before composing a new send. A new send is a new message, not a retry. A receipt doesn't mean the recipient's turn
+succeeded; check the destination's transcript or running state for that.
+
 ## Branch delegation results
 
 No setup is required. A delegation belongs to the branch that requested it, not the fork's history source. The

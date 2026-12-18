@@ -10,6 +10,7 @@ import { LOOPBACK } from "./config.ts";
 import type { AgentHost } from "./host.ts";
 import { HttpError, jsonBody, pageHeaders, requireMethod, sendJson } from "./http.ts";
 import { pageAssets, pageHtml, pageJs, pageModules } from "./page.ts";
+import { operatorRoute, operatorRoutePrefix } from "./operator-route.ts";
 import { isPagesPath } from "./pages/index.ts";
 import { pagesLibraryApi } from "./pages/shared.ts";
 import { appCommand, appEntryKind, isUpgradeCommand, messageText, piRunApiPath, piRunId, piRunInspectionHeader, shutdownHeader, streamState, streamUpdate, type StreamFrame } from "./protocol.ts";
@@ -83,6 +84,7 @@ function messageDraft({ content, requestId, whenBusy }: Record<string, unknown>,
   if (requestId?.startsWith(scheduleRequestPrefix)) throw new HttpError(400, "That requestId is reserved for scheduled prompts");
   if (requestId?.startsWith(peerRequestPrefix)) throw new HttpError(400, "That requestId is reserved for branch peer messages");
   if (requestId?.startsWith(delegationRequestPrefix)) throw new HttpError(400, "That requestId is reserved for branch delegations");
+  if (requestId?.startsWith(operatorRoutePrefix)) throw new HttpError(400, "That requestId is reserved for routed operator messages");
   if (whenBusy !== undefined && whenBusy !== "followUp" && whenBusy !== "steer") {
     throw new HttpError(400, 'whenBusy must be "followUp" or "steer"');
   }
@@ -354,7 +356,7 @@ async function handleHttp(
     } else sendJson(res, 200, { tasks: await agent.listDelegations(target) });
     return;
   }
-  const route = /^\/api\/conversations\/([^/]+)(?:\/(messages|abort|fork|archive|title|role|model|thinking|search))?$/.exec(pathname);
+  const route = /^\/api\/conversations\/([^/]+)(?:\/(messages|route-message|abort|fork|archive|title|role|model|thinking|search))?$/.exec(pathname);
   if (!route) throw new HttpError(404, "Not found");
   const [, id, action] = route;
   const method = !action || action === "search" ? "GET"
@@ -363,7 +365,16 @@ async function handleHttp(
   const conversation = await agent.conversation(id);
   if (!conversation) throw new HttpError(404, "Conversation not found");
 
-  if (action === "messages") {
+  if (action === "route-message") {
+    // Operator identity comes from this private API and the source path, never sender fields or text.
+    // Routed prose is not an app/upgrade command in either branch.
+    try {
+      sendJson(res, 202, await agent.routeOperator(conversation.id, operatorRoute(await jsonBody(req))));
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status >= 500) throw error;
+      sendJson(res, error.status, { error: error.message, notAccepted: true });
+    }
+  } else if (action === "messages") {
     const body = await jsonBody(req);
     const files = uploadIds(body.attachments);
     const isUpgrade = isUpgradeCommand(body.content);

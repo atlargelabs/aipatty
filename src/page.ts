@@ -34,7 +34,7 @@ export const pageAssets: ReadonlyMap<string, PageAsset> = new Map<string, PageAs
 
 /** Browser modules by URL: our own with types removed, plus pinned standalone ESM bundles. */
 export const pageModules: Readonly<Record<string, string>> = {
-  ...Object.fromEntries(["attachments", "branch-tree", "cards", "icons", "math", "pi-run", "schedules", "shared", "steps"].map(name => [
+  ...Object.fromEntries(["attachments", "branch-tree", "cards", "icons", "math", "mentions", "pi-run", "schedules", "shared", "steps"].map(name => [
     `/web/${name}.ts`, stripTypeScriptTypes(readFileSync(new URL(`./web/${name}.ts`, import.meta.url), "utf8")),
   ])),
   [markdownScriptPath]: readFileSync(new URL(import.meta.resolve("markdown-it/browser")), "utf8"),
@@ -107,7 +107,10 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
     </section>
     <form id="composer">
       <div id="draft">
-        <textarea id="input" rows="1" placeholder="Message" aria-label="Message"></textarea>
+        <ul id="mention-picker" role="listbox" aria-label="Branch suggestions" hidden></ul>
+        <textarea id="input" rows="1" placeholder="Message" aria-label="Message"
+          aria-autocomplete="list" aria-controls="mention-picker" aria-describedby="mention-route"></textarea>
+        <div id="mention-route" role="status" hidden></div>
         <input id="file-picker" type="file" multiple hidden>
         <ul id="draft-files" aria-label="Draft attachments" hidden></ul>
         <div id="draft-status" role="status" hidden></div>
@@ -210,6 +213,7 @@ import { createBranchTree } from "/web/branch-tree.ts";
 import { derive, scopeAppStep } from "/web/cards.ts";
 import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
+import { mentionComposer } from "/web/mentions.ts";
 import { createRunInspector } from "/web/pi-run.ts";
 import { scheduleControls } from "/web/schedules.ts";
 import { branchRoleHelp, canCancelDelegation, entryAttachments, isOwnMessage, validBranchRole } from "/web/shared.ts";
@@ -244,7 +248,9 @@ async function api(path, options = {}) {
   const response = await fetch(path, init);
   if (response.ok) return response.json();
   const value = await response.json().catch(() => undefined);
-  throw Object.assign(new Error(value?.error || "HTTP " + response.status), { status: response.status });
+  throw Object.assign(new Error(value?.error || "HTTP " + response.status), {
+    status: response.status, notAccepted: response.status < 500 && value?.notAccepted === true,
+  });
 }
 
 function notice(text, copyDraft = false) {
@@ -611,7 +617,8 @@ function drawCards(container, precards) {
       head.className = "card-head";
       const label = document.createElement("div");
       label.className = "card-label";
-      const role = precard.sourceBranch ? sourceBranchLink(precard.sourceBranch, precard.label) : document.createElement("span");
+      const linkedBranch = precard.sourceBranch ?? precard.destinationBranch;
+      const role = linkedBranch ? sourceBranchLink(linkedBranch, precard.label) : document.createElement("span");
       role.classList.add("role");
       const inherited = document.createElement("span");
       inherited.className = "inherited-marker";
@@ -880,6 +887,7 @@ async function refreshBranches() {
   }
   app.branches = branches;
   app.totalCost = totalCost;
+  mentions.draw();
   if (pendingBranchLink !== null) {
     const { id, afterRequest } = pendingBranchLink;
     if (request > afterRequest) {
@@ -915,9 +923,12 @@ async function selectBranch(id) {
   connect(id);
 }
 
-function reportArchive({ text, hadFiles }, copyDraft) {
+function reportArchive({ text, hadFiles, routed, pendingRoute, source }, copyDraft) {
   const archived = hadFiles ? "Branch archived. Unsent files were discarded." : "Branch archived.";
-  if (text.trim() && copyDraft) {
+  if (pendingRoute !== undefined) {
+    notice(archived + " Send to #" + pendingRoute + " was not confirmed. Check the source receipt with aipatty branches read "
+      + source + " before sending again. Original draft:\\n\\n" + text, true);
+  } else if (text.trim() && (copyDraft || routed)) {
     notice(archived + " The current composer is unchanged. Copy any draft text you want to keep from below:\\n\\n" + text, true);
   } else if (text.trim()) notice(archived + (hadFiles ? " Your draft text was kept;" : " Your draft was kept;")
     + " sending it now goes to the root branch.");
@@ -1023,9 +1034,17 @@ expand.addEventListener("click", () => {
   drawButtonIcon(expand, expanded ? "collapse" : "expand", expanded ? "Collapse message box" : "Expand message box");
 });
 
+const mentions = mentionComposer({ input: $("input"), list: $("mention-picker"), status: $("mention-route"),
+  send: $("send"), branches: () => app.branches, reflow: keepChatPlace });
 const composer = attachmentComposer({
   input: $("input"), picker: $("file-picker"), attach: $("attach"), send: $("send"),
-  chips: $("draft-files"), status: $("draft-status"), reflow: keepChatPlace, post: sendMessage,
+  chips: $("draft-files"), status: $("draft-status"), reflow: keepChatPlace, post: sendMessage, mentions,
+  async postRoute(branch, body, signal) {
+    const receipt = await api("/api/conversations/" + branch + "/route-message", { method: "POST", body, signal });
+    if (receipt?.destination !== body.destination || !Number.isSafeInteger(receipt?.submissionId)) {
+      throw new Error("Invalid branch mention receipt");
+    }
+  },
 });
 const scheduler = scheduleControls({ api, current, followBranch: () => {
   showBranches(false);
@@ -1036,12 +1055,12 @@ $("composer").addEventListener("submit", guard(async event => {
   await composer.submit();
 }));
 $("input").addEventListener("keydown", event => {
-  if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
+  if (event.defaultPrevented || event.key !== "Enter" || event.shiftKey || event.altKey) return;
   // Safari can report isComposing=false on the Enter that commits an IME candidate.
   if (event.isComposing || event.keyCode === 229) return;
   if (!event.ctrlKey && !event.metaKey && window.matchMedia("(hover: none) and (pointer: coarse)").matches) return;
   event.preventDefault();
-  if (!event.repeat) $("composer").requestSubmit();
+  if (!event.repeat && $("mention-picker").hidden) $("composer").requestSubmit();
 });
 $("abort").addEventListener("click", guard(() => act({ type: "abort" })));
 $("new").addEventListener("click", guard(() => openBranchEditor("new", $("new"))));

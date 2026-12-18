@@ -104,7 +104,7 @@ export type Precard =
     readonly message: MessageOf<"user" | "assistant" | "system">;
     /** The role used for styling, independent of the message's model-facing role. */
     readonly displayRole: "user" | "assistant" | "system";
-    /** A trusted peer sender; link to its exact branch, even when several branches share a role. */
+    /** A trusted incoming route; link to its exact source branch. */
     readonly sourceBranch?: number;
   }
   /** One tool call of an assistant message. */
@@ -115,7 +115,7 @@ export type Precard =
    */
   | Settled & { readonly kind: "toolResult"; readonly message: MessageOf<"toolResult">; readonly call?: ToolCall }
   /** An entry that is for people and not for the model, such as the report of an upgrade. */
-  | Settled & { readonly kind: "notice" }
+  | Settled & { readonly kind: "notice"; readonly destinationBranch?: number }
   /** The answer the model is writing now. */
   | Content & { readonly kind: "liveText"; readonly message: NonNullable<NonNullable<LiveState["generation"]>["message"]> }
   /** A tool call of the current round that has not finished. `call` is found as for a result. */
@@ -214,7 +214,8 @@ export function initial(data: AgentData, pane?: PaneRef): Derived {
     } as const;
     const notice = operatorNotice(entry);
     if (notice) {
-      precards.push({ ...settled, kind: "notice", key: `${entry.id}:notice`, label: heading(notice.label), text: notice.text });
+      precards.push({ ...settled, kind: "notice", key: `${entry.id}:notice`, label: heading(notice.label), text: notice.text,
+        ...(notice.destinationBranch !== undefined ? { destinationBranch: notice.destinationBranch } : {}) });
     }
     (entry.model ?? []).forEach((message, index) => {
       const key = `${entry.id}:${index}`;

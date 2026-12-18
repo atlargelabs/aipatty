@@ -19,7 +19,7 @@ import { runInspector } from "../src/pi-run-inspect.ts";
 import { forkPromptEntryKind, messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
 import { createScheduleTask, scheduling } from "../src/schedules.ts";
 import { brandStylePath } from "../src/web/brand.ts";
-import { peerEntryKind, type Delegation } from "../src/web/shared.ts";
+import { operatorRouteEntryKind, operatorRouteReceiptKind, peerEntryKind, type Delegation, type OperatorRoute } from "../src/web/shared.ts";
 import { complete, hasPoppler, splitPdf, splitRows, syntheticPdf, textPage } from "./fixtures/accounts-pdf.ts";
 import { accountsSqlAvailable, fixtureProposalId, importLedgerRows } from "./fixtures/accounts-sql.ts";
 import { fixtureApp } from "./fixtures/app.ts";
@@ -167,8 +167,9 @@ async function openBrowser(t: TestContext, flags: string[] = []) {
       await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     },
     type: (text: string) => send("Input.insertText", { text }),
-    async key(key: "ArrowLeft" | "Backspace" | "Enter" | "Escape" | "Tab", modifiers = 0) {
-      const params = { key, code: key, windowsVirtualKeyCode: { ArrowLeft: 37, Backspace: 8, Enter: 13, Escape: 27, Tab: 9 }[key], modifiers };
+    async key(key: "ArrowLeft" | "ArrowDown" | "ArrowUp" | "Backspace" | "Enter" | "Escape" | "Tab", modifiers = 0) {
+      const params = { key, code: key, windowsVirtualKeyCode: { ArrowLeft: 37, ArrowDown: 40, ArrowUp: 38,
+        Backspace: 8, Enter: 13, Escape: 27, Tab: 9 }[key], modifiers };
       await send("Input.dispatchKeyEvent", { type: "keyDown", ...params, ...(key === "Enter" && { text: "\r" }) });
       await send("Input.dispatchKeyEvent", { type: "keyUp", ...params });
     },
@@ -3166,6 +3167,259 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   assert.equal(await browser.evaluate(`${select("#menu")}.ariaExpanded`), "false");
   assert.equal(await value("#input"), "Unsent garden note");
   assert.equal(faux.state.callCount, calls);
+  assert.deepEqual(browser.errors, []);
+});
+
+test("browser branch mentions: keyboard selection pins an ID and an unconfirmed send survives reload", { skip: !chrome, timeout: 60_000 }, async t => {
+  const host = await openHost(fauxConfig(await fixture(t)));
+  const attempts: OperatorRoute[] = [];
+  const api = await startApi({ ...host, routeOperator(source, value) {
+    attempts.push(value);
+    return host.routeOperator(source, value);
+  } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const browser = await openBrowser(t);
+  await browser.viewport(980, 660);
+  const source = await host.newBranch("Release notes");
+  const title = 'Review PR #135 "雪"';
+  const first = await host.newBranch(title, "Quick pass");
+  const picked = await host.newBranch(title, 'Final pass <b> · 日本語');
+  const base = `http://127.0.0.1:${api.port}`;
+  const url = (branch: number, query = "") => `${base}/${query}#${branch}`;
+  const input = "document.querySelector('#input')";
+  const visible = "!document.querySelector('#mention-picker').hidden";
+  const label = () => browser.evaluate<string>("document.querySelector('#mention-route').textContent");
+  const value = () => browser.evaluate<string>(`${input}.value`);
+  const active = () => browser.evaluate<string | null>(`${input}.getAttribute('aria-activedescendant')`);
+  const setDraft = async (text: string) => {
+    await browser.evaluate(`${input}.focus(); ${input}.select()`);
+    await browser.type(text);
+    assert.equal(await value(), text);
+  };
+  await browser.navigate(url(source.id));
+  await waitFor(browser, source.title, shown => shown.title === source.title);
+  await setDraft("@");
+  await until(() => browser.evaluate<boolean>(visible));
+  assert.equal(await browser.evaluate(`${input}.getAttribute('aria-controls')`), "mention-picker");
+  await browser.key("Enter");
+  assert.equal(await value(), "@");
+  assert.equal(attempts.length, 0);
+  await browser.key("Escape");
+  await until(() => browser.evaluate<boolean>(`!(${visible})`));
+  assert.equal(await active(), null);
+  await browser.key("Tab");
+  assert.equal(await browser.evaluate("document.activeElement.id"), "send", "ordinary focus traversal after Escape");
+
+  await setDraft(`@${String(first.id)[0]}`);
+  const point = await browser.evaluate<{ x: number; y: number }>(`(() => {
+    const row = document.querySelector('#mention-branch-${first.id}');
+    const box = row.getBoundingClientRect();
+    return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  })()`);
+  await browser.mouse("mousePressed", point.x, point.y);
+  await browser.mouse("mouseReleased", point.x, point.y);
+  assert.equal(await value(), `@${first.id} `, "clicking an ID suggestion accepts that specific branch");
+  await setDraft("@Review PR");
+  const rows = () => browser.evaluate<string[]>("[...document.querySelectorAll('#mention-picker [role=option]')].map(row => row.textContent)");
+  assert.deepEqual(await rows(), [title + `#${first.id}Quick pass`, title + `#${picked.id}Final pass <b> · 日本語`]);
+  assert.equal(await browser.evaluate("document.querySelector('#mention-picker b')"), null);
+  assert.equal(await active(), `mention-branch-${first.id}`);
+  await browser.key("ArrowDown");
+  assert.equal(await active(), `mention-branch-${picked.id}`);
+  await browser.key("ArrowUp");
+  assert.equal(await active(), `mention-branch-${first.id}`);
+  await browser.key("ArrowDown");
+  if (process.env.MENTION_SCREENSHOTS) await browser.screenshot(join(process.env.MENTION_SCREENSHOTS, "branch-mention-picker.png"));
+  await browser.key("Tab");
+  assert.equal(await browser.evaluate("document.activeElement.id"), "input");
+  assert.equal(await value(), `@${picked.id} `);
+  assert.equal(await label(), `Send to ${title} · #${picked.id}`);
+  const text = "Can you check the final diff?";
+  await browser.type(text);
+  assert.equal(await browser.evaluate<boolean>(visible), false, "the message body isn't a query");
+  if (process.env.MENTION_SCREENSHOTS) await browser.screenshot(join(process.env.MENTION_SCREENSHOTS, "branch-mention-selected.png"));
+  await browser.navigate(url(first.id));
+  await waitFor(browser, "the other branch", state => state.hash === `#${first.id}` && state.title === title);
+  assert.equal(await value(), "", "the mention draft does not change source when switching branches");
+  await host.rename((await host.conversation(String(picked.id)))!, "Final review (renamed)");
+  const newDuplicate = await host.newBranch(title);
+  await browser.navigate(url(source.id, "?recover-selected"));
+  await until(label, text => text === `Send to Final review (renamed) · #${picked.id}`);
+  assert.equal(await value(), `@${picked.id} ${text}`);
+  await browser.evaluate(`{
+    const fetchReal = window.fetch;
+    window.fetch = async (...args) => {
+      const response = await fetchReal(...args);
+      if (String(args[0]).endsWith('/route-message') && response.status === 202) throw new TypeError('fixture: lost receipt');
+      return response;
+    };
+  }`);
+  await activate(browser, "#send");
+  await until(() => browser.evaluate<boolean>("document.querySelector('#draft-status').textContent.includes('No send confirmation')"));
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].destination, picked.id);
+  const outgoing = `#entries a.source-branch[href="#${picked.id}"]`;
+  await until(() => browser.evaluate<boolean>(`document.querySelector(${JSON.stringify(outgoing)})?.textContent.includes('not a completion')`));
+  await browser.navigate(url(source.id, "?recover-retry"));
+  await until(label, text => text === `Retry send to Final review (renamed) · #${picked.id}`);
+  assert.equal(await browser.evaluate(`${input}.readOnly`), true);
+  assert.equal(await value(), `@${picked.id} ${text}`);
+  await activate(browser, "#send");
+  await until(value, text => text === "");
+  assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+  assert.deepEqual((await browser.evaluate<Shown>(shown)).messages, [text], "only a passive source receipt");
+  await activate(browser, outgoing);
+  const target = await waitFor(browser, "the routed message", state => state.title === "Final review (renamed)" && state.messages.includes(text));
+  assert.equal(target.messages.filter(message => message === text).length, 1);
+  const origin = `#entries a.source-branch[href="#${source.id}"]`;
+  assert.equal(await browser.evaluate(`document.querySelector(${JSON.stringify(origin)}).textContent`), `User · via branch ${source.id}`);
+  for (const id of [first.id, newDuplicate.id]) {
+    const other = (await host.conversation(String(id)))!;
+    assert.deepEqual((await other.entries({}, 10, undefined, ctx)).items, []);
+  }
+  assert.deepEqual(browser.errors, []);
+});
+
+test("phone branch mentions: touch, exact quoted titles, explicit failures, and attachment drafts", { skip: !chrome, timeout: 60_000 }, async t => {
+  const dir = await fixture(t);
+  const host = await openHost(fauxConfig(dir));
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  const title = 'Tea "雪" \\ notes';
+  const tea = await host.newBranch(title, "Steeping reviewer");
+  const duplicate = await host.newBranch(title);
+  const single = await host.newBranch("Sampler");
+  const browser = await openBrowser(t);
+  await browser.viewport(392, 736);
+  await browser.emulateTouch();
+  const base = `http://127.0.0.1:${api.port}`;
+  const input = "document.querySelector('#input')";
+  const draft = (text: string) => browser.evaluate(`${input}.focus(); ${input}.value = ${JSON.stringify(text)}; ${input}.setSelectionRange(${text.length}, ${text.length}); ${input}.dispatchEvent(new Event('input'))`);
+  const value = () => browser.evaluate<string>(`${input}.value`);
+  const label = () => browser.evaluate<string>("document.querySelector('#mention-route').textContent");
+  const send = () => touchButton(browser, "#send");
+  const issue = (pattern: RegExp) => until(() => browser.evaluate<string>("document.querySelector('#draft-status').textContent"), text => pattern.test(text));
+  const received = async (id: number) => (await (await host.conversation(String(id)))!.entries({}, 50, undefined, ctx)).items
+    .filter(entry => entry.kind === operatorRouteEntryKind).map(entry => entry.data);
+  await browser.navigate(base);
+  await waitFor(browser, "Main", state => state.hash === `#${root.id}`);
+  await draft(`@${tea.id}`);
+  assert.equal(await browser.evaluate("document.querySelector('#mention-picker').hidden"), false);
+  await browser.key("Enter");
+  assert.equal(await value(), `@${tea.id}\n`, "phone Return still inserts the address/body separator with the picker open");
+  for (const [address, problem] of [[`@${JSON.stringify(title)} Question for the reviewer`, /ambiguous/],
+    ["@Unknown Missing branch", /No exact branch address/], ["@Steeping Must not route by role", /No exact branch address/],
+    [`@${tea.id}@ Malformed, not an email`, /No exact branch address/], [`@${tea.id}`, /Write a message/]] as const) {
+    await draft(address);
+    await send();
+    await issue(problem);
+    assert.equal(await value(), address);
+  }
+  assert.deepEqual(await received(tea.id), []);
+  assert.deepEqual(await received(duplicate.id), []);
+  assert.deepEqual((await root.entries({}, 10, undefined, ctx)).items, [], "no malformed address runs the source model");
+
+  const file = join(dir, "synthetic-tea-notes.txt");
+  await writeFile(file, "Synthetic test attachment\n");
+  await browser.evaluate(`{
+    const fetchReal = window.fetch;
+    window.fetch = (url, options) => {
+      if (String(url).endsWith('/attachments') && options?.method === 'POST') {
+        window.fetch = fetchReal;
+        return Promise.resolve(Response.json({ error: 'fixture upload failure' }, { status: 503 }));
+      }
+      return fetchReal(url, options);
+    };
+  }`);
+  await browser.chooseFiles(() => touchButton(browser, "#attach"), [file]);
+  await issue(/synthetic-tea-notes.txt: fixture upload failure/);
+  await draft(`@${tea.id} Still editing the address`);
+  assert.match(await browser.evaluate<string>("document.querySelector('#draft-status').textContent"), /fixture upload failure/);
+  await browser.chooseFiles(() => touchButton(browser, "#attach"), [file]);
+  await until(() => browser.evaluate<boolean>("document.querySelector('#draft-files').textContent.includes('synthetic-tea-notes.txt') && !document.querySelector('#send').disabled"));
+  await draft("@Tea");
+  await touchButton(browser, `#mention-branch-${tea.id}`);
+  assert.equal(await value(), `@${tea.id} `);
+  await browser.type("Please review the steeping notes.");
+  await send();
+  await issue(/text-only.*Remove attachments/);
+  assert.equal(await value(), `@${tea.id} Please review the steeping notes.`);
+  assert.deepEqual(await received(tea.id), []);
+  await browser.navigate(`${base}/?reload-files#${root.id}`);
+  await until(label, text => text.includes('text-only'));
+  assert.match(await browser.evaluate<string>("document.querySelector('#draft-files').textContent"), /synthetic-tea-notes.txt/);
+  assert.equal(await value(), `@${tea.id} Please review the steeping notes.`);
+  await touchButton(browser, '#draft-files button[title="Remove synthetic-tea-notes.txt"]');
+  await send();
+  await until(value, text => text === "");
+  assert.deepEqual(await until(() => received(tea.id), entries => entries.length === 1),
+    [{ sourceBranch: root.id, body: "Please review the steeping notes." }]);
+  assert.deepEqual(await received(duplicate.id), []);
+
+  const archived = (await host.conversation(String(duplicate.id)))!;
+  await host.archive(archived);
+  await draft(`@${duplicate.id} This cannot be sent.`);
+  await send();
+  await issue(/archived/);
+  assert.equal(await value(), `@${duplicate.id} This cannot be sent.`);
+  await browser.navigate(`${base}/?reload-title#${root.id}`);
+  await until(label, text => text.includes("missing or archived"));
+  await root.configure({ model: { provider: "missing", modelId: "offline" } }, ctx);
+  await draft("Could not send this locally.");
+  await send();
+  await issue(/model.*unavailable/i);
+  const quotedBody = `@${single.id} stays literal after the quoted address and newline.`;
+  await draft(`@${JSON.stringify(title)}\n${quotedBody}`);
+  assert.equal(await label(), `Send to ${title} · #${tea.id}`);
+  await send();
+  await until(value, text => text === "");
+  assert.equal(await browser.evaluate("document.querySelector('#draft-status').hidden"), true,
+    "a successful route no longer shows the earlier local send error");
+  const delivered = await until(() => received(tea.id), entries => entries.length === 2);
+  assert.deepEqual(delivered[0], { sourceBranch: root.id, body: quotedBody });
+  assert.deepEqual(await received(single.id), [], "the body does not send to a second target");
+  await host.setModel({ provider: "faux", modelId: "faux-1" }, root);
+  await draft("@Sampler One-token exact title.");
+  await send();
+  await until(value, text => text === "");
+  assert.deepEqual(await until(() => received(single.id), entries => entries.length === 1),
+    [{ sourceBranch: root.id, body: "One-token exact title." }]);
+
+  for (const [text, body] of [[`See @${tea.id} in these notes.`, `See @${tea.id} in these notes.`],
+    ["@someone@example.org is an email-like handle.", "@someone@example.org is an email-like handle."],
+    [`\\@${tea.id} literally`, `@${tea.id} literally`], [`"@${tea.id} quoted"`, `"@${tea.id} quoted"`]]) {
+    await draft(text);
+    assert.equal(await browser.evaluate("document.querySelector('#mention-picker').hidden"), true);
+    await send();
+    await until(value, current => current === "");
+    await waitFor(browser, "a local message", state => state.messages.includes(body));
+  }
+  for (const [i, text] of ["@Sampler Legacy attachment", "\\@Sampler Legacy escape"].entries()) {
+    await browser.chooseFiles(() => touchButton(browser, "#attach"), [file]);
+    await until(() => browser.evaluate<boolean>("!document.querySelector('#draft-files').hidden && !document.querySelector('#send').disabled"));
+    // Simulate upgrading after the old composer saved its raw attachment request and lost the receipt.
+    assert.equal(await browser.evaluate(`(async () => {
+      const key = 'aipatty.attachment-draft.${root.id}';
+      const saved = JSON.parse(sessionStorage.getItem(key));
+      const text = ${JSON.stringify(text)};
+      const retry = { content: text, requestId: 'legacy-fixture-${i}', attachments: saved.files.map(file => file.id) };
+      sessionStorage.setItem(key, JSON.stringify({ ...saved, text, retry }));
+      const response = await fetch('/api/conversations/${root.id}/messages', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(retry) });
+      return response.status;
+    })()`), 202);
+    const count = () => browser.evaluate<number>("document.querySelectorAll('#entries .sent-files button').length");
+    await until(count, n => n === i + 1);
+    await browser.navigate(`${base}/?legacy-retry-${i}#${root.id}`);
+    await until(value, current => current === text);
+    await send();
+    await until(value, current => current === "");
+    assert.equal(await count(), i + 1, "recovery replays the old plain attachment send instead of reinterpreting the text");
+  }
+  const sourceEntries = (await root.entries({}, 100, undefined, ctx)).items;
+  assert.equal(sourceEntries.filter(entry => entry.kind === operatorRouteReceiptKind).length, 3);
+  assert.deepEqual(await received(duplicate.id), []);
   assert.deepEqual(browser.errors, []);
 });
 
