@@ -2,6 +2,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { contentText, type Message } from "@earendil-works/pi-ai";
 import type { ConversationView, EntryRecord, LiveState, ModelRef, UsageState } from "@earendil-works/pi-durable";
 import type { RunOutcome } from "./pi-run.ts";
+import { originalInput } from "./web/shared.ts";
 
 // Shared with the page's own modules, which cannot import this file.
 export { appEntryKind, forkPromptEntryKind, isOwnMessage, operatorNotice, piChildLog, piChildLogs, piRunApiPath, piRunId,
@@ -176,4 +177,13 @@ export function applyUpdate(
 /** Extract visible text without printing reasoning, tool calls, or images. */
 export function messageText(message: Pick<Message, "content">): string {
   return contentText(message.content, "");
+}
+
+export function transcriptText(entry: EntryRecord, message: Message): string {
+  return originalInput(entry, message.role) ?? messageText(message);
+}
+
+/** In a line-based transcript, only the renderer can put an entry heading at the start of a line. */
+export function transcriptContinuation(text: string): string {
+  return text.replace(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/g, "\n    ");
 }

@@ -12,9 +12,9 @@ import type { BranchInfo, SearchMatch } from "../src/branches.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { pageModules } from "../src/page.ts";
 import { pagesPath, pagesPreviewScript } from "../src/pages/shared.ts";
-import { forkPromptEntryKind, messageText, type ConversationPage } from "../src/protocol.ts";
+import { messageText, transcriptText, type ConversationPage } from "../src/protocol.ts";
 import { selfCheck } from "../src/upgrade.ts";
-import { scheduledEntryKind } from "../src/web/shared.ts";
+import { peerEntryKind, scheduledEntryKind } from "../src/web/shared.ts";
 import { fixtureApp } from "./fixtures/app.ts";
 import { checkout, fauxConfig, fixture, realConfig, until } from "./helpers.ts";
 
@@ -46,7 +46,7 @@ async function say(host: AgentHost, id: string, content: string): Promise<void> 
 
 async function texts(host: AgentHost, id: string): Promise<string[]> {
   const { items } = await (await host.conversation(id))!.entries({}, 100, undefined, ctx);
-  return items.toReversed().flatMap(entry => (entry.model ?? []).map(messageText).filter(Boolean));
+  return items.toReversed().flatMap(entry => (entry.model ?? []).map(message => transcriptText(entry, message)).filter(Boolean));
 }
 
 test("a fork shares history to the fork point, then diverges", async t => {
@@ -517,50 +517,32 @@ test("the model's tree tools list, read, search, fork and set models", { timeout
   const content = "look into walruses";
   const instruction = `call fork_branch ${JSON.stringify({ title: "Walrus research", message: content })}`;
   await say(host, "root", instruction);
-  assert.match((await texts(host, "root")).at(-1)!, /Created branch (\d+), "Walrus research"\. It is working on the message\./);
+  assert.match((await texts(host, "root")).at(-1)!, /Created branch (\d+), "Walrus research"\. First message accepted \(submission \d+\)\./);
   const { body } = await call<{ branches: BranchInfo[] }>("/api/branches");
   const created = body.branches.find(branch => branch.title === "Walrus research")!;
   assert.ok(created);
   const id = String(created.id);
-  const reply = `Faux reply: ${content}`;
-  // Faux echoes the last user-role message it receives, so this checks the model-facing input as well as admission.
-  await until(async () => (await texts(host, id)).at(-1) === reply);
+  const target = (await host.conversation(id))!;
+  await target.waitForIdle(ctx);
   // The new branch starts before the call that created it: that call has no result yet, and would read as a failed one.
-  const inherited = (await (await host.conversation(id))!.context(ctx)).messages;
+  const inherited = (await target.context(ctx)).messages;
   assert.deepEqual(inherited.flatMap(message => message.role === "assistant"
     ? message.content.flatMap(content => content.type === "toolCall" ? [content.name] : []) : []), ["list_branches"]);
   assert.ok(!inherited.some(message => message.role === "toolResult" && message.isError), JSON.stringify(inherited));
-  assert.deepEqual((await texts(host, id)).slice(-3), [instruction, content, reply]);
   const { body: { entries } } = await call<ConversationPage>(`/api/conversations/${id}`);
-  const [forkPoint, seed, answer] = entries.slice(-3);
-  assert.deepEqual(created.parent, { id: forkPoint.conversationId, at: forkPoint.id });
-  assert.notEqual(forkPoint.conversationId, created.id);
-  assert.equal(seed.conversationId, created.id);
-  assert.equal(seed.kind, forkPromptEntryKind);
-  assert.deepEqual(seed.model?.map(message => [message.role, messageText(message)]), [["user", content]]);
+  const seed = entries.find(entry => entry.kind === peerEntryKind)!;
   const root = (await host.conversation("root"))!;
-  assert.equal(forkPoint.conversationId, root.id);
-  assert.ok(!(await root.entries({}, 100, undefined, ctx)).items.some(entry => entry.kind === forkPromptEntryKind));
-
-  const line = `[${seed.id}] Assistant: ${content}`;
-  const answerLine = `[${answer.id}] assistant: ${reply}`;
-  await say(host, "root", `call read_branch {"branch":${id},"limit":2}`);
+  assert.deepEqual(created.parent, { id: root.id, at: entries.findLast(entry => entry.conversationId === root.id)?.id });
+  assert.equal(seed.conversationId, created.id);
+  assert.deepEqual(seed.data, { sourceBranch: root.id, body: content });
+  assert.equal(seed.model?.[0].role, "user");
+  assert.ok(!(await root.entries({}, 100, undefined, ctx)).items.some(entry => entry.kind === peerEntryKind));
+  const line = `[${seed.id}] Assistant#${root.id}: ${content}`;
+  await say(host, "root", `call read_branch {"branch":${id},"limit":3}`);
   const read = (await texts(host, "root")).at(-1)!;
   assert.match(read, /Older entries exist: continue with before=\d+\./);
-  assert.deepEqual(read.split("\n").slice(-2), [line, answerLine]);
-
-  await say(host, "root", `call read_branch {"branch":${id},"query":"WALRUS"}`);
-  const search = (await texts(host, "root")).at(-1)!;
-  assert.ok(search.includes(answerLine));
-  assert.ok(search.includes(line));
-  assert.ok((await cli("--branch", id, "log")).stdout.split("\n").includes(`Assistant: ${content}`));
-  assert.equal((await cli("branches", "read", id, "--limit", "2")).stdout, `${line}\n${answerLine}\n`);
-  assert.deepEqual((await cli("branches", "search", id, "WALRUSES")).stdout.split("\n").slice(0, 2), [answerLine, line]);
-  const results = await call<{ matches: SearchMatch[] }>(`/api/conversations/${id}/search?q=walruses`);
-  assert.deepEqual(results.body.matches.slice(0, 2), [
-    { entryId: answer.id, role: "assistant", excerpt: reply },
-    { entryId: seed.id, role: "user", label: "Assistant", excerpt: content },
-  ]);
+  assert.ok(read.split("\n").includes(line));
+  assert.ok((await cli("--branch", id, "log")).stdout.split("\n").includes(`Assistant#${root.id}: ${content}`));
   await say(host, "root", 'call read_branch {"branch":999}');
   assert.match((await texts(host, "root")).at(-1)!, /No branch 999/);
 

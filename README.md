@@ -9,20 +9,45 @@ the `pi` tool, which hands coding work to a pinned Pi CLI. Installing it on the 
 
 ## Branches
 
-Each branch is an independent workstream. **New** starts a blank branch with the server defaults; a fork shares its
-parent's history up to the fork point, starts with the parent's model and thinking level, and then continues on its own.
-Nothing reports back between branches. **Archive** hides a branch from listings without deleting its history or forks,
-interrupting its work, or changing total spend. Archived branches remain accessible by ID. The root ("Main") cannot
-be archived. Each branch has its own title, model, thinking level and cost; the page and CLI show `$<branch> / $<total>`.
+Each branch is an independent workstream with a permanent numeric ID, a title, and an optional **role**. A role is
+free text, not a preset or a unique name: several branches can all be `Review, café & QA`. Use up to 80 characters
+on one line, with spaces, punctuation and Unicode but no control or directional formatting characters. Set it in
+**New** or **Fork here**, or open the branch's **⋯ → Edit role** dialog to change or clear it. The title and the
+numeric address do not change when the role changes.
 
-The model gets `list_branches`, `archive_branches`, `read_branch` (paging and case-insensitive text search over
-any branch), `fork_branch` (optionally with a first message the new branch starts on), and `set_model`. A branch it
-forks gets the model it has; its `set_model` on another branch is refused while that branch is busy. Forks at an
-incomplete tool exchange are rejected: fork before the call or after its last result. A tool's default self-fork
-ends before its own call. Its optional first message is shown as **Assistant** in transcripts and search, but still
-starts the new branch's model turn as user input. This attribution applies only to new tool-authored first messages;
-existing history is unchanged. If the first message cannot be admitted, the tool reports the created branch ID and
-the admission error; the branch remains available.
+**New** starts a blank branch with the server defaults, no shared history, connected apps, or schedules. A fork
+shares its parent's history up to the fork point and starts with the parent's model, thinking level and connected
+apps, but does not inherit the role or schedules. **Archive** hides a branch from listings without deleting its
+history or forks, interrupting its work, or changing total spend. An archived branch's history stays accessible by
+ID through the API, CLI and `read_branch`. The root ("Main") cannot be archived. The page and CLI show the cost as
+`$<branch> / $<total>`.
+
+### Messages between branches
+
+- `list_branches` gives the numeric IDs, titles and optional roles. `send_to_branch({ branch: 142, message: "Review the sample notes." })`
+  takes up to 16 KiB of text and uses only the numeric address. It refuses the calling branch, an archived or missing branch, or a branch that
+  cannot normally admit input. A peer message is plain model input: `/upgrade`, `/connect`, and other commands
+  written inside it are **not** operator commands.
+- `new_branch({ title, role?, message? })` uses the same blank-branch defaults as the toolbar. `fork_branch({ title, from?, at?, role?, message? })`
+  uses a history fork instead; the default self-fork ends before the tool call, and incomplete tool exchanges cannot
+  be inherited. With `message`, either tool sends the first prompt from the **calling** branch, even when `from`
+  selects another branch's history. If admission fails, the tool reports the already-created branch ID and reason.
+- An idle recipient starts a turn. A busy recipient gets a follow-up, subject to the usual receiver abort and run
+  failure behavior. A receipt includes the destination and a durable submission ID: it means **accepted**, not placed,
+  completed or answered. Recovery of that tool call reuses its receipt rather than posting again. There are no automatic
+  replies or acknowledgments; use `read_branch` for another branch's progress, results, paging or text search.
+- The host records the actual sender and a snapshot of its role at admission. The browser shows
+  **Assistant#Review, café & QA (branch 142)**, or **Assistant#142** with no role, with a same-tab link to the exact
+  source branch via ordinary branch navigation. If the sender was archived, the link shows how to read it by ID.
+  Search and the CLI use the same attribution. Role edits affect future sends, not old cards. Ordinary
+  User/Assistant messages, legacy fork prompts and scheduled prompts keep their labels. The model sees its current
+  branch ID and role, and receives a peer's sender and role beside its text. Typed copies of peer envelopes are
+  quoted, not attributed to the claimed sender. A role is descriptive, not authority, a permission boundary,
+  or a credential for a review.
+
+The tree also offers `archive_branches` and `set_model`; setting another branch's model is refused while it is busy.
+See the [synthetic phone transcript](docs/screenshots/branch-peer-transcript-phone.png) and
+[role editor](docs/screenshots/branch-role-editor-phone.png) for examples.
 
 To archive from chat, use `list_branches` to review the targets, then `archive_branches({ ids: [...] })` with 1–20
 explicit positive integer conversation IDs. The tool reports `archived`, `already_archived`, or `refused` (with a
@@ -502,28 +527,32 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   cannot trigger it. No CORS is enabled. Returns `202 { "status": "shutdown-requested" }` before stopping the
   manually started server; it does not wait for cleanup. Returns 409 when a LaunchAgent owns the server.
   The same Host and Origin rules below apply.
-- `GET /api/branches`: `{ branches: [{ id, title, parent, model, modelStatus, thinking, busy, cost, latestMessageId }], totalCost }`;
+- `GET /api/branches`: `{ branches: [{ id, title, role?, parent, model, modelStatus, thinking, busy, cost, latestMessageId }], totalCost }`;
   `latestMessageId` is the newest saved own user or assistant message entry ID, or `null` if none. The list omits
   archived branches, but includes their spend in `totalCost`.
-- `POST /api/branches` with `{ title }` (1 to 100 characters; duplicates allowed): `201` with a blank branch
-  (`parent: null`) using the server defaults
+- `POST /api/branches` with `{ title, role? }`: `201` with a blank branch (`parent: null`) using the server defaults.
+  Titles are 1–100 characters. Roles use the free-text rules above. Neither title nor role has to be unique.
 - `PUT /api/model` and `PUT /api/thinking`: the root's, as below
 - `GET /api/conversations/:id` (`root` is the root conversation; `?limit=` and `?before=` page backwards); also
-  carries `branch` and `totalCost`
-- `POST /api/conversations/:id/fork` with `{ title, at? }`: a new branch from `:id`'s history through entry `at`
-  (default its newest); inherits its current apps and returns the branch
+  carries `branch` (with `archived: true` if hidden from the sidebar) and `totalCost`
+- `POST /api/conversations/:id/fork` with `{ title, role?, at? }`: a new branch from `:id`'s history through entry `at`
+  (default its newest); inherits its current apps but has no role unless specified.
 - `POST /api/conversations/:id/archive` (no body): hide a branch from listings and cancel its pending schedules;
   returns `200 { "ok": true }` even if already archived, or `400` for the root. By-ID access and already admitted work are unchanged.
 - `PUT /api/conversations/:id/title` with `{ title }` (1 to 100 characters)
+- `PUT /api/conversations/:id/role` with `{ role }` (use `""` to clear); returns the updated branch.
 - `PUT /api/conversations/:id/model` with `{ modelId, provider? }`; 409 while the branch has active work
 - `PUT /api/conversations/:id/thinking` with `{ level }`
-- `GET /api/conversations/:id/search?q=&limit=&before=`: `{ matches: [{ entryId, role, label?, excerpt }], before }`,
+- `GET /api/conversations/:id/search?q=&limit=&before=`: `{ matches: [{ entryId, role, label?, sourceBranch?, excerpt }], before }`,
   newest first; pass `before` back for the next page. `role` is the saved model-facing role; prefer `label` for
-  display when present (`Assistant` for a tool-authored fork prompt, `Scheduled prompt` for a scheduled input).
+  display when present. For a peer message `sourceBranch` is the exact numeric source. Its visible body comes from
+  structured transcript data (`aipatty.peer-input`), not from parsing the model-facing text.
 - `POST /api/conversations/:id/messages` with `{ content, requestId?, whenBusy?: "followUp" | "steer", attachments? }`.
   `attachments` is an array of staged IDs for this branch. With files, `requestId` is required, `content` can be
   an empty string, and operator commands are rejected before taking effect. The normal `202 { submissionId }`
-  acknowledges admission, not placement. Reuse the request ID only to retry the same send. The content `/upgrade` starts an [upgrade](#upgrade) instead: `202 { "upgrade": "started" }`, or 409 when the server
+  acknowledges admission, not placement. Reuse the request ID only to retry the same send. The prefixes
+  `aipatty:peer:` and `aipatty:schedule:` are reserved; this route cannot supply peer sender metadata. The content
+  `/upgrade` starts an [upgrade](#upgrade) instead: `202 { "upgrade": "started" }`, or 409 when the server
   is busy or not a managed install. `/connect`, `/connect <id>` and `/disconnect <id>` return `202 { notice }`
   without a model turn. App mutations are refused with 409 while the branch is busy.
 - `GET /api/schedules` returns `{ branches }`: for each non-archived branch with pending schedules its `id`,

@@ -4,7 +4,7 @@ import { on } from "node:events";
 import WebSocket, { type RawData } from "ws";
 import { LOOPBACK, readFaux, readPort } from "./config.ts";
 import type { BranchInfo, SearchMatch } from "./branches.ts";
-import { failureText, messageText, operatorNotice, promptAttribution, shutdownHeader, upgradeCommand,
+import { failureText, messageText, operatorNotice, promptAttribution, shutdownHeader, transcriptContinuation, transcriptText, upgradeCommand,
   type ConversationPage, type StreamFrame } from "./protocol.ts";
 import { branchLine } from "./tools.ts";
 
@@ -44,7 +44,7 @@ async function send(base: URL, content: string, root: string): Promise<void> {
   });
   if (submissionId === undefined) {
     // Operator commands have a notice, not a model turn to stream.
-    console.log(notice ?? "Upgrade started. The server restarts if it succeeds; the result appears in this branch's log.");
+    console.log(terminalText(notice ?? "Upgrade started. The server restarts if it succeeds; the result appears in this branch's log."));
     return;
   }
   const url = new URL(`${root}/stream?submissionId=${submissionId}`, base);
@@ -56,7 +56,7 @@ async function send(base: URL, content: string, root: string): Promise<void> {
       if (printed) process.stdout.write("\n");
       printed = "";
     }
-    process.stdout.write(text.slice(printed.length));
+    process.stdout.write(terminalText(text.slice(printed.length)));
     printed = text;
   };
 
@@ -93,13 +93,21 @@ async function log(base: URL, root: string, limit?: number): Promise<void> {
   let entries = pages.reverse().flatMap(page => page.entries);
   if (limit !== undefined) entries = entries.slice(-limit);
   for (const entry of entries) {
+    const line = (label: string, body: string) => console.log(terminalText(
+      `${limit === undefined ? "" : `[${entry.id}] `}${label}: ${transcriptContinuation(body)}`));
     const notice = operatorNotice(entry);
-    if (notice) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${notice.label}: ${notice.text}`);
+    if (notice) line(notice.label, notice.text);
     for (const message of entry.model ?? []) {
-      const text = messageText(message);
-      if (text) console.log(`${limit === undefined ? "" : `[${entry.id}] `}${promptAttribution(entry, message.role)?.label ?? message.role}: ${text}`);
+      const text = transcriptText(entry, message);
+      if (text) line(promptAttribution(entry, message.role)?.label ?? message.role, text);
     }
   }
+}
+
+/** Tool results and replies can also quote peer prose: escape at the terminal, not by speaker. */
+function terminalText(text: string): string {
+  return text.replace(/[\p{Cc}\p{Bidi_Control}]/gu, char => char === "\n" || char === "\t"
+    ? char : `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 const usage = `Usage: aipatty [--port <n>] [--branch <id>] <command>
@@ -169,7 +177,7 @@ async function main(): Promise<void> {
     print(await json(`${root}/title`, "PUT", { title: rest[0] }));
   } else if (command === "branches" && !scoped && (rest.length === 0 || (rest.length === 1 && rest[0] === "list"))) {
     const { branches, totalCost } = await request<{ branches: BranchInfo[]; totalCost: number }>(base, "/api/branches");
-    for (const info of branches) console.log(branchLine(info));
+    for (const info of branches) console.log(terminalText(branchLine(info)));
     console.log(`Total spend: $${totalCost.toFixed(2)}`);
   } else if (command === "branches" && !scoped && rest.length === 2 && rest[0] === "read") {
     await log(base, conversationPath(rest[1]), limit ?? 50);
@@ -177,7 +185,7 @@ async function main(): Promise<void> {
     const query = new URLSearchParams({ q: rest[2], ...(limit ? { limit: String(limit) } : {}) });
     const { matches } = await request<{ matches: SearchMatch[] }>(base, `${conversationPath(rest[1])}/search?${query}`);
     if (!matches.length) console.log("No matches");
-    for (const match of matches) console.log(`[${match.entryId}] ${match.label ?? match.role}: ${match.excerpt}`);
+    for (const match of matches) console.log(terminalText(`[${match.entryId}] ${match.label ?? match.role}: ${match.excerpt}`));
   } else {
     throw new Error(usage);
   }
@@ -186,6 +194,6 @@ async function main(): Promise<void> {
 try {
   await main();
 } catch (error) {
-  console.error("aipatty:", error instanceof Error ? error.message : error);
+  console.error("aipatty:", terminalText(error instanceof Error ? error.message : String(error)));
   process.exitCode = 1;
 }

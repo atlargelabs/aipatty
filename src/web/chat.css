@@ -170,8 +170,10 @@ main {
 [data-format="web-evidence"] details[open] summary { margin-bottom: 8px; }
 .card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 4px; white-space: normal; font-size: .75rem; }
 .card-head[hidden] { display: none; }
-.card-label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-inline-end: auto; }
+.card-label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; margin-inline-end: auto; }
 .role { padding: 2px 6px; border-radius: 4px; background: var(--accent); color: var(--pine); font-weight: 600; }
+.source-branch { unicode-bidi: isolate; overflow-wrap: anywhere; }
+.card-label .source-branch { max-width: 100%; align-content: center; min-height: 28px; text-decoration: underline; }
 .tool-error .role { color: var(--chalk); }
 .inherited-marker { color: var(--muted); }
 .card-head button { max-width: 100%; text-align: start; overflow-wrap: anywhere; }
@@ -203,7 +205,7 @@ main {
 #composer { display: flex; gap: 8px; border-top: 1px solid var(--line); }
 #draft { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #composer textarea { flex: 1; min-width: 0; min-height: 2.4rem; padding: 8px; font-size: 1rem; resize: none; }
-.schedule-dialog {
+:is(.schedule-dialog, .branch-dialog) {
   width: min(32rem, calc(100% - 24px));
   max-height: calc(100dvh - 24px);
   padding: 16px;
@@ -213,16 +215,22 @@ main {
   color: var(--pine);
   overflow-wrap: anywhere;
 }
-.schedule-dialog::backdrop { background: #16251d80; }
-.schedule-dialog h2 { margin: 0; font-size: 1.25rem; }
-.schedule-dialog p { margin: 6px 0; }
+:is(.schedule-dialog, .branch-dialog)::backdrop { background: #16251d80; }
+:is(.schedule-dialog, .branch-dialog) h2 { margin: 0; font-size: 1.25rem; }
+:is(.schedule-dialog, .branch-dialog) p { margin: 6px 0; }
+.branch-dialog label:not([hidden]) { display: grid; gap: 2px; margin-block: 8px; font-weight: 600; }
+.branch-dialog input { min-width: 0; width: 100%; min-height: 36px; font-size: 1rem; font-weight: 400; }
+#branch-editor-role-help { color: var(--muted); font-size: .8125rem; }
+#branch-editor-status { color: var(--danger); }
+#branch-editor-status:empty { margin: 0; }
+.branch-editor-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .schedule-branch { font-weight: 600; }
 .schedule-help, .schedule-state { color: var(--muted); font-size: .8125rem; }
 .schedule-text { max-height: 9rem; padding: 6px 8px; overflow: auto; white-space: pre-wrap; background: var(--quiet); border-radius: 4px; }
 .schedule-row-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
 .schedule-row-heading > button, .schedule-row-actions { margin-inline-start: auto; }
 .schedule-row-actions, .schedule-edit-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.schedule-dialog button { min-height: 36px; }
+:is(.schedule-dialog, .branch-dialog) button { min-height: 36px; }
 #schedules-status:empty, #schedule-edit-status:empty { margin: 0; }
 #schedule-edit-fields { min-inline-size: 0; padding: 0; border: 0; margin: 12px 0; }
 #schedule-edit-fields label:not([hidden]) { display: grid; gap: 2px; margin-block: 8px; font-weight: 600; }
@@ -354,7 +362,7 @@ main {
   #menu:hover, #menu[aria-expanded="true"] { background: var(--phosphor); color: var(--pine); }
   #branches { position: absolute; inset: 0 auto 0 0; z-index: 2; width: min(18rem, calc(100% - 32px)); display: none; box-shadow: 8px 0 20px #16251d30; }
   #branches.open { display: block; }
-  #sidebar-tabs button, #schedule-branches button, .schedule-dialog button { min-height: 44px; }
+  #sidebar-tabs button, #schedule-branches button, .schedule-dialog button, .branch-dialog :is(button, input) { min-height: 44px; }
   main { --chat-gutter: 12px; }
   .picker-group { display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; }
   #controls select { padding-inline: 5px; }
@@ -390,7 +398,8 @@ main {
   .branch-actions > button { padding-inline: 6px; }
 }
 @media (pointer: coarse) {
-  #controls :is(select, button), .branch-item, .schedule-dialog button { min-height: 44px; }
+  #controls :is(select, button), .branch-item, .schedule-dialog button, .branch-dialog :is(button, input) { min-height: 44px; }
   #branch-more { width: 44px; }
   .card-head .icon-button { width: 44px; height: 44px; }
+  .card-label .source-branch { min-height: 44px; }
 }

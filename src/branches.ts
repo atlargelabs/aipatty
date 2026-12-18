@@ -4,7 +4,7 @@ import { defineDoc, type ModelRef, type TaskId } from "@earendil-works/pi-durabl
 export const thinkingLevels: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** `outstandingSchedules` are the tasks of this branch's pending schedules; `recentSchedules` the last settled, newest first. */
-export type BranchState = { title: string; apps: string[]; archived?: boolean; outstandingSchedules?: TaskId[]; recentSchedules?: TaskId[] };
+export type BranchState = { title: string; role?: string; apps: string[]; archived?: boolean; outstandingSchedules?: TaskId[]; recentSchedules?: TaskId[] };
 
 /** aipatty's own per-branch state. A fork's `init` writes its title and copies its parent's app list. */
 export const BranchDoc = defineDoc<BranchState>({
@@ -34,6 +34,10 @@ export function validTitle(value: unknown): string | undefined {
 export interface BranchInfo {
   id: number;
   title: string;
+  /** Optional descriptive role, independent of routing and title. */
+  role?: string;
+  /** Archived branches are omitted from the normal list but branch details can still be fetched by ID. */
+  archived?: true;
   /** The branch it was forked from and the last entry it inherits; null for the root and branches started fresh. */
   parent: { id: number; at: number } | null;
   model: ModelRef | null;
@@ -59,5 +63,6 @@ export interface SearchMatch {
   role: string;
   /** Display attribution when it differs from the model-facing role. */
   label?: string;
+  sourceBranch?: number;
   excerpt: string;
 }

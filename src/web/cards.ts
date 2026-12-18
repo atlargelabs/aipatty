@@ -10,7 +10,7 @@
  */
 import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { EntryRecord, LiveState, RunFailure, ToolSlot } from "@earendil-works/pi-durable";
-import { entryAttachments, operatorNotice, promptAttribution } from "./shared.ts";
+import { entryAttachments, operatorNotice, originalInput, promptAttribution } from "./shared.ts";
 
 /** What the pipeline reads: the selected branch's loaded entries, oldest first, and its live state. */
 export interface AgentData {
@@ -104,6 +104,8 @@ export type Precard =
     readonly message: MessageOf<"user" | "assistant" | "system">;
     /** The role used for styling, independent of the message's model-facing role. */
     readonly displayRole: "user" | "assistant" | "system";
+    /** A trusted peer sender; link to its exact branch, even when several branches share a role. */
+    readonly sourceBranch?: number;
   }
   /** One tool call of an assistant message. */
   | Settled & { readonly kind: "toolCall"; readonly message: MessageOf<"assistant">; readonly call: ToolCall }
@@ -223,12 +225,13 @@ export function initial(data: AgentData, pane?: PaneRef): Derived {
         return;
       }
       if (message.role !== "assistant") {
-        const text = plainText(message.content);
+        const text = originalInput(entry, message.role) ?? plainText(message.content);
         if (text || (message.role === "user" && entryAttachments(entry).length)) {
           const attribution = promptAttribution(entry, message.role);
           const displayRole = attribution?.displayRole ?? message.role;
-          const label = !attribution || attribution.displayRole ? heading(displayRole) : attribution.label;
-          precards.push({ ...settled, kind: "prose", key, label, text, message, displayRole });
+          const label = !attribution || attribution.displayRole ? heading(attribution?.label ?? displayRole) : attribution.label;
+          precards.push({ ...settled, kind: "prose", key, label, text, message, displayRole,
+            ...(attribution?.sourceBranch ? { sourceBranch: attribution.sourceBranch } : {}) });
         }
         return;
       }

@@ -3,6 +3,7 @@ import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   AgentDoc, configure, createRegistry, defineExtension, Harness, LiveDoc, ROOT_CONVERSATION_ID, UsageDoc,
   type Conversation, type ConversationId, type EntryId, type InputSubmissionDraft, type ModelRef, type Submission,
+  ToolTask, type ToolExecutionApi, type ToolTaskInput,
   type ConversationRecord, type Cursor, type EntryRecord, type Extension, type Page, type SetTimer, type SubmissionId, type TaskId, type Tx, type UsageState,
 } from "@earendil-works/pi-durable";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
@@ -16,15 +17,16 @@ import { join } from "node:path";
 import { accountsApp } from "./apps/accounts/index.ts";
 import { appId, type ConnectedApp, type OpenApp } from "./apps/app.ts";
 import { gymApp } from "./apps/gym/index.ts";
-import { BranchDoc, ROOT_TITLE, thinkingLevels, validTitle, type ArchiveOutcome, type BranchInfo, type SearchMatch } from "./branches.ts";
+import { BranchDoc, ROOT_TITLE, thinkingLevels, validTitle, type ArchiveOutcome, type BranchInfo, type BranchState, type SearchMatch } from "./branches.ts";
 import type { Config } from "./config.ts";
 import { HttpError } from "./http.ts";
 import { ownDataDir } from "./ownership.ts";
 import { openModels } from "./models.ts";
 import { openPages, type Pages } from "./pages/index.ts";
+import { branchIdentity, branchRole, peerDraft, PeerCallDoc, peerRequestPrefix, quoteNonPeerDraft, type PeerBirth, type PeerDelivery } from "./peers.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
-import { appEntryKind, connectCommand, disconnectCommand, failureText, messageText, promptAttribution, usageCost, type AppCommand } from "./protocol.ts";
+import { appEntryKind, connectCommand, disconnectCommand, failureText, promptAttribution, transcriptText, usageCost, type AppCommand } from "./protocol.ts";
 import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, hasPendingBranchSchedules, listSchedules, scheduleChatList, scheduleRequestPrefix,
   scheduleSummary, scheduleTaskKind, scheduling, type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
 } from "./schedules.ts";
@@ -87,7 +89,9 @@ export interface AgentHost {
   /** Oldest first, with whole-session spend. Only startup checks include archived branches. */
   branches(options?: { includeArchived?: boolean; includeLatestMessage?: boolean }): Promise<{ branches: BranchInfo[]; totalCost: number }>;
   branch(conversation: Conversation): Promise<BranchInfo>;
-  newBranch(title: unknown): Promise<BranchInfo>;
+  newBranch(title: unknown, role?: unknown): Promise<BranchInfo>;
+  createToolBranch(call: ToolExecutionApi, options: { title: string; role?: string; fork?: { from?: number; at?: number } }, context: Context): Promise<PeerBirth>;
+  sendPeer(call: ToolExecutionApi, destination: number, body: string, context: Context): Promise<PeerDelivery>;
   archive(conversation: Conversation): Promise<void>;
   /** The narrower chat policy: protect the caller, and never cancel schedules or hide active work. */
   archiveForTool(id: number, caller: ConversationId, context: Context): Promise<ArchiveOutcome>;
@@ -101,8 +105,9 @@ export interface AgentHost {
    * `at`, the history through its newest entry, or through the newest one below `before`. No such entry starts an
    * empty branch.
    */
-  fork(from: Conversation, options: { title: string; at?: number; before?: number }, context?: Context): Promise<BranchInfo>;
+  fork(from: Conversation, options: { title: string; role?: unknown; at?: number; before?: number }, context?: Context): Promise<BranchInfo>;
   rename(conversation: Conversation, title: string): Promise<void>;
+  setRole(conversation: Conversation, role: unknown): Promise<void>;
   /** Newest matches first; `before` continues below an entry ID, and the result's `before` is where the next page starts. */
   search(conversation: Conversation, query: string, options?: { limit?: number; before?: number }):
     Promise<{ matches: SearchMatch[]; before: number | null }>;
@@ -178,6 +183,20 @@ async function forkPoint(from: Conversation, at: number | undefined, before: num
   return point;
 }
 
+/** A nested codemode call has no entry of its own. Anchor at its outer model-issued call. */
+async function toolCallEntry(call: ToolExecutionApi, context: Context): Promise<EntryId> {
+  let id = call.taskId;
+  for (;;) {
+    const task = await call.getTask(id, context);
+    if (!task || task.kind !== ToolTask.definition.name || task.conversationId !== call.conversationId) {
+      throw new Error("Cannot find this tool call's entry; refusing an unsafe self-fork.");
+    }
+    const input = task.input as ToolTaskInput;
+    if (input.kind === "model") return input.assistant;
+    id = input.parent;
+  }
+}
+
 async function openOwnedHost(config: Config, {
   apps: modules = connectedApps, models: scriptedModels, now = Date.now, setTimer, scheduleClockCheckMs = 30_000,
   deferSchedules = false,
@@ -188,6 +207,8 @@ async function openOwnedHost(config: Config, {
   await mkdir(config.workDir, { recursive: true, mode: 0o700 });
   const storage = await openNodeSqliteStorage(join(config.dataDir, "aipatty.sqlite"));
   const registry = createRegistry();
+  // This hook maps peer envelopes to the prepared user-message positions before any other hook rewrites them.
+  registry.install(branchIdentity(() => harness));
   const sandbox = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
   // The model's own tools work in `work/`, for inspection and scratch files. Work meant for a PR goes through `pi`.
   registry.install(createCodingTools());
@@ -415,36 +436,44 @@ async function openOwnedHost(config: Config, {
         console.error(`Run failed (submission ${result.id}): ${failureText(result.reason, result.detail)}`);
       }, () => {});
     };
-    const findScheduledSubmission = (id: SubmissionId) => harness.submission(id, ctx).then(submission => {
-      if (!submission && !harnessClosing) console.error(`Could not observe scheduled submission ${id}: not found`);
+    const findSubmission = (id: SubmissionId, origin: "scheduled" | "peer") => harness.submission(id, ctx).then(submission => {
+      if (!submission && !harnessClosing) console.error(`Could not observe ${origin} submission ${id}: not found`);
       return submission;
     }, (error: unknown) => {
       // Log the error type, not its message, stack or cause, which can include local data.
-      if (!harnessClosing) console.error(`Could not observe scheduled submission ${id}: ${error instanceof Error ? error.name : typeof error}`);
+      if (!harnessClosing) console.error(`Could not observe ${origin} submission ${id}: ${error instanceof Error ? error.name : typeof error}`);
     });
-    const startupScheduled = await Promise.all(startupSubmissions
-      .filter(submission => startupBranches.has(submission.conversationId) && submission.requestId?.startsWith(scheduleRequestPrefix))
-      .map(({ id }) => findScheduledSubmission(id)));
+    const observeAdmission = (id: SubmissionId, origin: "scheduled" | "peer") => {
+      void findSubmission(id, origin).then(submission => { if (submission) logFailure(submission); });
+    };
+    const startupAdmitted = await Promise.all(startupSubmissions.flatMap(({ conversationId, id, requestId }) => {
+      if (!startupBranches.has(conversationId)) return [];
+      if (requestId?.startsWith(scheduleRequestPrefix)) return [findSubmission(id, "scheduled")];
+      if (requestId?.startsWith(peerRequestPrefix)) return [findSubmission(id, "peer")];
+      return [];
+    }));
     const resumeStartupWork = () => {
       // Durable's wait() also enables scheduling. Start these observers only when no unavailable model blocks recovery.
-      for (const submission of startupScheduled.splice(0)) if (submission) logFailure(submission);
+      for (const submission of startupAdmitted.splice(0)) if (submission) logFailure(submission);
       harness.resume();
     };
-    const conversation = async (id: string) => {
+    const conversation = async (id: string, context = ctx) => {
       if (id === "root") return root;
       const number = Number(id);
       if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(number)) return undefined;
-      const record = await harness.commit(tx => tx.conversation(number as ConversationId), ctx);
+      const record = await harness.commit(tx => tx.conversation(number as ConversationId), context);
       if (!record || record.owner) return undefined;
-      return harness.conversation(number as ConversationId, ctx);
+      return harness.conversation(number as ConversationId, context);
     };
-    const branchInfo = async (target: Conversation, record: ConversationRecord | undefined, title: string | undefined): Promise<BranchInfo> => {
+    const branchInfo = async (target: Conversation, record: ConversationRecord | undefined, doc: BranchState | undefined): Promise<BranchInfo> => {
       const [live, usage, model] = await Promise.all([
         harness.snapshot(LiveDoc, target.id, ctx), harness.snapshot(UsageDoc, target.id, ctx), status(target),
       ]);
       return {
         id: target.id,
-        title: title || (target.id === ROOT_CONVERSATION_ID ? ROOT_TITLE : `Branch ${target.id}`),
+        title: doc?.title || (target.id === ROOT_CONVERSATION_ID ? ROOT_TITLE : `Branch ${target.id}`),
+        ...(doc?.role ? { role: doc.role } : {}),
+        ...(doc?.archived ? { archived: true as const } : {}),
         parent: record?.parent ? { id: record.parent.conversationId, at: record.parent.at } : null,
         model: model.model,
         modelStatus: model.modelStatus,
@@ -457,8 +486,33 @@ async function openOwnedHost(config: Config, {
       const [record, doc] = await Promise.all([
         harness.commit(tx => tx.conversation(target.id), ctx), harness.snapshot(BranchDoc, target.id, ctx),
       ]);
-      return branchInfo(target, record, doc?.title);
+      return branchInfo(target, record, doc);
     };
+    async function prepareBranch(title: unknown, role: unknown, context: Context,
+      fork?: { from: Conversation; at?: number; before?: number }) {
+      const name = validTitle(title);
+      if (!name) throw new HttpError(400, "Expected a title of 1 to 100 characters");
+      const assignedRole = branchRole(role);
+      const point = fork && await forkPoint(fork.from, fork.at, fork.before, context);
+      const saved = fork && await status(fork.from, context);
+      const agent = saved ? { thinkingLevel: saved.thinking, ...(saved.model ? { model: saved.model } : {}) } : initialAgent;
+      const ownership = { kind: "ownerless" } as const;
+      return async (tx: Tx): Promise<PeerBirth> => {
+        context.abortSignal?.throwIfAborted();
+        const attached = fork ? [...((await tx.doc(BranchDoc, fork.from.id)).apps ?? [])] : [];
+        const { id } = fork && point !== undefined
+          ? await tx.forkConversation(fork.from.id, point, { ownership }) : await tx.createConversation({ ownership });
+        await configure(tx, id, agent);
+        const doc = await tx.doc(BranchDoc, id);
+        doc.title = name;
+        if (assignedRole) doc.role = assignedRole;
+        if (fork) {
+          doc.apps = attached;
+          await applyAttachment(tx, id, attached);
+        }
+        return { id, title: name };
+      };
+    }
     const totalCost = async () => usageCost(await harness.usage(ctx));
     const latestMessage = latestMessageReader();
 
@@ -471,12 +525,8 @@ async function openOwnedHost(config: Config, {
       return onBranch(branch, () => exclusive(async () => {
         const gate = upgrading || blocked.size || (await status(branch)).modelStatus !== "available" ? "unavailable" : "ready";
         const admitted = await run(branch, gate);
-        if (admitted !== undefined) {
-          // Observe only a new, committed admission. A monitoring failure must not retry it.
-          void findScheduledSubmission(admitted).then(submission => {
-            if (submission) logFailure(submission);
-          });
-        }
+        // Observe only a new, committed admission. A monitoring failure must not retry it.
+        if (admitted !== undefined) observeAdmission(admitted, "scheduled");
       }, context));
     };
     function assertScheduleWrites() {
@@ -682,7 +732,7 @@ async function openOwnedHost(config: Config, {
           if (!includeArchived && doc?.archived) return undefined;
           const target = (await harness.conversation(record.id, ctx))!;
           const [info, messageId] = await Promise.all([
-            branchInfo(target, record, doc?.title),
+            branchInfo(target, record, doc),
             includeLatestMessage ? latestMessage(target, record.parent?.at, ctx) : undefined,
           ]);
           if (messageId !== undefined) info.latestMessageId = messageId;
@@ -691,14 +741,63 @@ async function openOwnedHost(config: Config, {
         return { branches: branches.filter(branch => branch !== undefined), totalCost: await totalCost() };
       },
       branch,
-      async newBranch(title) {
-        const name = validTitle(title);
-        if (!name) throw new HttpError(400, "Expected a title of 1 to 100 characters");
-        const created = await harness.createConversation({
-          ownership: { kind: "ownerless" }, agent: initialAgent,
-          init: async (tx, id) => { (await tx.doc(BranchDoc, id)).title = name; },
-        }, ctx);
-        return branch(created);
+      async newBranch(title, role) {
+        const { id } = await harness.commit(await prepareBranch(title, role, ctx), ctx);
+        return branch((await harness.conversation(id, ctx))!);
+      },
+      async createToolBranch(call, { title, role, fork }, context) {
+        const prior = await call.snapshot(PeerCallDoc, call.taskId, context);
+        if (prior?.created) return prior.created;
+        let source;
+        if (fork) {
+          const id = fork.from ?? call.conversationId;
+          const from = await conversation(String(id), context);
+          if (!from) throw new HttpError(404, `No branch ${id}. Call list_branches for the IDs.`);
+          const before = fork.at === undefined && from.id === call.conversationId ? await toolCallEntry(call, context) : undefined;
+          source = { from, at: fork.at, before };
+        }
+        const create = await prepareBranch(title, role, context, source);
+        // Durable requires admission in a separate commit from creation. Record the ID in the birth commit,
+        // so a recovered call resumes at the seed (if any) instead of creating another branch.
+        return call.commit(async tx => {
+          const receipt = await tx.doc(PeerCallDoc, call.taskId);
+          return receipt.created ??= await create(tx);
+        }, context);
+      },
+      async sendPeer(call, destination, body, context) {
+        const prior = await call.snapshot(PeerCallDoc, call.taskId, context);
+        if (prior?.delivery) return prior.delivery;
+        const target = await conversation(String(destination), context);
+        const admit = () => exclusive(async () => {
+          let failure = harnessClosing ? "Server is shutting down; try again after restart"
+            : upgrading ? "An upgrade is in progress; send again when it has finished" : undefined;
+          if (!failure && target && destination !== call.conversationId) {
+            try { await assertAvailable(target); }
+            catch (error) {
+              if (!(error instanceof HttpError)) throw error;
+              failure = error.message;
+            }
+          }
+          const delivery = await call.commit(async tx => {
+            const receipt = await tx.doc(PeerCallDoc, call.taskId);
+            if (receipt.delivery) return receipt.delivery;
+            if (destination === call.conversationId) return receipt.delivery = { failure: "Cannot send to the calling branch" };
+            if (!target) return receipt.delivery = { failure: `No branch ${destination}. Call list_branches for the IDs.` };
+            if ((await tx.doc(BranchDoc, target.id)).archived) return receipt.delivery = { failure: `Branch ${target.id} is archived` };
+            if (failure) return receipt.delivery = { failure };
+            const sender = await tx.conversation(call.conversationId);
+            if (!sender || sender.owner) return receipt.delivery = { failure: "Only a conversation branch can send a peer message" };
+            const { role: sourceRole } = await tx.doc(BranchDoc, sender.id);
+            context.abortSignal?.throwIfAborted();
+            const submissionId = await target.admit(tx, peerDraft(call.taskId, { sourceBranch: sender.id, sourceRole, body }));
+            // This receipt and the actual input commit together, even if the model never gets the tool result.
+            return receipt.delivery = { submissionId };
+          }, context);
+          if ("submissionId" in delivery) observeAdmission(delivery.submissionId, "peer");
+          return delivery;
+        }, context);
+        // Same ordering as operator and schedule inputs. Archive uses the host line without joining branch aborts.
+        return target ? onBranch(target, admit) : admit();
       },
       async archive(target) { await archiveBranch(target.id); },
       archiveForTool: (id, caller, context) => archiveBranch(id as ConversationId, caller, context),
@@ -719,30 +818,24 @@ async function openOwnedHost(config: Config, {
         assertScheduleWrites();
         return cancelInBranch(target, id);
       }),
-      async fork(from, { title, at, before }, context = ctx) {
-        context.abortSignal?.throwIfAborted();
-        const name = validTitle(title);
-        if (!name) throw new HttpError(400, "Expected a title of 1 to 100 characters");
-        const { model, thinking } = await status(from, context);
-        const agent = { thinkingLevel: thinking, ...(model ? { model } : {}) };
-        const init = async (tx: Tx, id: ConversationId) => {
-          const doc = await tx.doc(BranchDoc, id);
-          doc.title = name;
-          doc.apps = [...((await tx.doc(BranchDoc, from.id)).apps ?? [])];
-          await applyAttachment(tx, id, doc.apps);
-          context.abortSignal?.throwIfAborted();
-        };
-        const point = await forkPoint(from, at, before, context);
-        context.abortSignal?.throwIfAborted();
-        const created = point === undefined
-          ? await harness.createConversation({ ownership: { kind: "ownerless" }, agent, init }, context)
-          : await from.fork(point, { ownership: { kind: "ownerless" }, agent, init }, context);
-        return branch(created);
+      async fork(from, { title, role, at, before }, context = ctx) {
+        const create = await prepareBranch(title, role, context, { from, at, before });
+        const { id } = await harness.commit(create, context);
+        return branch((await harness.conversation(id, context))!);
       },
       async rename(target, title) {
         const name = validTitle(title);
         if (!name) throw new HttpError(400, "Expected a title of 1 to 100 characters");
         await target.commit(async tx => { (await tx.doc(BranchDoc, target.id)).title = name; }, ctx);
+      },
+      async setRole(target, value) {
+        if (value === undefined) throw new HttpError(400, "Expected a role (use an empty string to clear it)");
+        const role = branchRole(value);
+        await target.commit(async tx => {
+          const doc = await tx.doc(BranchDoc, target.id);
+          if (role) doc.role = role;
+          else delete doc.role;
+        }, ctx);
       },
       async search(target, query, { limit = 20, before } = {}) {
         const needle = query.trim().toLowerCase();
@@ -753,14 +846,15 @@ async function openOwnedHost(config: Config, {
           const page: Page<EntryRecord, Cursor> = await target.entries(before === undefined ? {} : { maxEntryId: (before - 1) as EntryId }, searchScanPage, cursor, ctx);
           for (const entry of page.items) {
             for (const message of entry.model ?? []) {
-              const text = messageText(message).replace(/\s+/g, " ");
+              const text = transcriptText(entry, message).replace(/[\s\u0085]+/g, " ");
               const index = text.toLowerCase().indexOf(needle);
               if (index < 0) continue;
               const start = Math.max(0, index - 80);
               const end = Math.min(text.length, index + needle.length + 80);
-              const label = promptAttribution(entry, message.role)?.label;
+              const attribution = promptAttribution(entry, message.role);
               matches.push({
-                entryId: entry.id, role: message.role, ...(label ? { label } : {}),
+                entryId: entry.id, role: message.role, ...(attribution ? { label: attribution.label } : {}),
+                ...(attribution?.sourceBranch ? { sourceBranch: attribution.sourceBranch } : {}),
                 excerpt: `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`,
               });
               break;
@@ -778,7 +872,7 @@ async function openOwnedHost(config: Config, {
           await assertAvailable(target);
           const submission = files?.length
             ? (await harness.submission(await uploads.admit(target, draft, files, ctx), ctx))!
-            : await target.submit(draft, ctx);
+            : await target.submit(quoteNonPeerDraft(draft), ctx);
           if (files?.length) uploads.kick();
           logFailure(submission);
           return submission;

@@ -12,6 +12,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { appIdSource } from "./apps/app.ts";
 import { pagePathPattern, pagesPath, pagesPreviewScript } from "./pages/shared.ts";
 import { brandStylePath } from "./web/brand.ts";
+import { branchRoleHelp, maxBranchRole } from "./web/shared.ts";
 
 const appRootPathPattern = new RegExp(`^/apps/${appIdSource}/?$`);
 const markdownScriptPath = "/markdown-it.js";
@@ -79,7 +80,7 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
         <label>Thinking <select id="thinking"></select></label>
       </div>
       <div class="branch-actions">
-        <button id="new" type="button">New</button>
+        <button id="new" type="button" aria-haspopup="dialog" aria-controls="branch-editor">New</button>
         <button id="rename" type="button">Rename</button>
         <button id="archive" type="button" hidden>Archive</button>
         <button id="search" type="button">Search</button>
@@ -87,6 +88,7 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
           <button id="branch-more" type="button" aria-label="More branch actions" aria-expanded="false" aria-controls="branch-more-actions" disabled>⋯</button>
           <div id="branch-more-actions" hidden>
             <button id="schedules" type="button" aria-haspopup="dialog" aria-controls="schedules-dialog">Schedules</button>
+            <button id="edit-role" type="button" aria-haspopup="dialog" aria-controls="branch-editor">Edit role</button>
           </div>
         </div>
       </div>
@@ -113,6 +115,20 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
         <button id="expand" type="button" aria-expanded="false" aria-controls="input"></button>
       </div>
     </form>
+    <dialog id="branch-editor" class="branch-dialog" aria-labelledby="branch-editor-heading">
+      <h2 id="branch-editor-heading">New branch</h2>
+      <p id="branch-editor-context" hidden></p>
+      <form id="branch-editor-form">
+        <label id="branch-editor-title-field">Title <input id="branch-editor-title" maxlength="100" required></label>
+        <label>Role (optional) <input id="branch-editor-role" type="text" maxlength="${2 * maxBranchRole}" dir="auto" aria-describedby="branch-editor-role-help"></label>
+        <p id="branch-editor-role-help">${branchRoleHelp} Roles describe a branch; its number is its address.</p>
+        <p id="branch-editor-status" role="status"></p>
+        <div class="branch-editor-actions">
+          <button id="branch-editor-cancel" type="button">Cancel</button>
+          <button id="branch-editor-save" class="primary" type="submit">Create</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="schedules-dialog" class="schedule-dialog" aria-labelledby="schedules-heading" aria-describedby="schedules-branch">
       <div class="schedule-row-heading"><h2 id="schedules-heading">Schedules</h2><button id="schedules-close" type="button" autofocus>Close</button></div>
       <p class="schedule-branch" id="schedules-branch"></p>
@@ -192,7 +208,7 @@ import { drawButtonIcon } from "/web/icons.ts";
 import { mathMarkdown } from "/web/math.ts";
 import { createRunInspector } from "/web/pi-run.ts";
 import { scheduleControls } from "/web/schedules.ts";
-import { entryAttachments, isOwnMessage } from "/web/shared.ts";
+import { branchRoleHelp, entryAttachments, isOwnMessage, validBranchRole } from "/web/shared.ts";
 import { builtInSteps as baseSteps, runIdOf, webEvidenceStep } from "/web/steps.ts";
 ${pagesAvailable ? `import { pagePreviews } from "${pagesPreviewScript}";` : ""}
 
@@ -201,6 +217,7 @@ const rootId = ${ROOT_CONVERSATION_ID};
 const codemodeTool = ${JSON.stringify(CODEMODE_TOOL_NAME)};
 const builtInSteps = [...baseSteps, webEvidenceStep(codemodeTool)];
 const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const branchRequestMs = 8000;
 // What the page holds: the agent data of the selected branch (entries, live), and what the reader has done to the
 // view (the pane they opened and the button that opened it).
 const app = {
@@ -473,7 +490,7 @@ function sendMessage(branch, message, signal) {
 async function act(action, button) {
   if (action.type === "send") await sendMessage(app.branch, { content: action.content, requestId: requestId() });
   else if (action.type === "abort") await api("/api/conversations/" + app.branch + "/abort", { method: "POST" });
-  else if (action.type === "fork") await forkAt(action.at);
+  else if (action.type === "fork") openBranchEditor("fork", button, action.at);
   else if (action.type === "openPane") {
     app.pane = action.pane;
     app.opener = button;
@@ -487,8 +504,11 @@ function buttonNode({ label, action }) {
   const button = document.createElement("button");
   button.type = "button";
   button.dataset.action = action.type;
-  if (action.type === "fork") drawButtonIcon(button, "fork", label);
-  else button.textContent = label;
+  if (action.type === "fork") {
+    drawButtonIcon(button, "fork", label);
+    button.setAttribute("aria-haspopup", "dialog");
+    button.setAttribute("aria-controls", "branch-editor");
+  } else button.textContent = label;
   button.addEventListener("click", guard(() => act(action, button)));
   return button;
 }
@@ -505,6 +525,15 @@ function linkNode({ label, href = "" }) {
     node.rel = "noopener noreferrer";
   }
   return node;
+}
+
+// Use the regular fragment navigation (including Back and links to a branch not yet in the sidebar).
+function sourceBranchLink(id, label) {
+  const link = document.createElement("a");
+  link.href = "#" + id;
+  link.className = "source-branch";
+  link.textContent = label;
+  return link;
 }
 
 function drawCard(node, precard) {
@@ -578,8 +607,8 @@ function drawCards(container, precards) {
       head.className = "card-head";
       const label = document.createElement("div");
       label.className = "card-label";
-      const role = document.createElement("span");
-      role.className = "role";
+      const role = precard.sourceBranch ? sourceBranchLink(precard.sourceBranch, precard.label) : document.createElement("span");
+      role.classList.add("role");
       const inherited = document.createElement("span");
       inherited.className = "inherited-marker";
       inherited.textContent = "Inherited";
@@ -747,6 +776,19 @@ function connect(id) {
 let branchListRequest = 0;
 let branchListApplied = 0;
 let pendingBranchLink = null;
+function reportUnavailableBranchLink(id) {
+  const unavailable = "Branch #" + id + " is not available.";
+  notice(unavailable);
+  // An archived source still has a by-ID history. The normal sidebar and selection stay unchanged.
+  const readById = " To read its history, run: aipatty branches read " + id;
+  void api("/api/conversations/" + id + "?limit=1", { signal: AbortSignal.timeout(branchRequestMs) }).then(({ branch }) => {
+    if (branch?.archived && $("notice").textContent === unavailable) notice("Branch #" + id + " is archived." + readById);
+  }, error => {
+    if (error.status !== 404 && $("notice").textContent === unavailable) {
+      notice(unavailable + " Could not check whether it is archived." + readById);
+    }
+  });
+}
 async function refreshBranches() {
   const request = ++branchListRequest;
   const { branches, totalCost } = await api("/api/branches");
@@ -766,7 +808,7 @@ async function refreshBranches() {
     if (request > afterRequest) {
       pendingBranchLink = null;
       if (branches.some(branch => branch.id === id)) return selectBranch(id);
-      notice("Branch #" + id + " is not available.");
+      reportUnavailableBranchLink(id);
     }
   }
   if (app.branch !== null && !current()) await leaveArchivedBranch();
@@ -811,13 +853,61 @@ async function leaveArchivedBranch() {
   reportArchive(discarded, rootHasDraft);
 }
 
-async function forkAt(at) {
-  const title = prompt("Title for the new branch");
-  if (!title) return;
-  const created = await api("/api/conversations/" + app.branch + "/fork", { method: "POST", body: at ? { title, at } : { title } });
-  await refreshBranches();
-  await selectBranch(created.id);
+const branchEditor = $("branch-editor");
+const editorTitle = $("branch-editor-title");
+const editorRole = $("branch-editor-role");
+const editorFeedback = $("branch-editor-status");
+const editorSave = $("branch-editor-save");
+const editorCancel = $("branch-editor-cancel");
+let editingBranch;
+function openBranchEditor(mode, opener, at) {
+  if (branchEditor.open) return;
+  const branch = current();
+  if (mode !== "new" && !branch) return;
+  editingBranch = { mode, branch: branch?.id, at };
+  const edit = mode === "role";
+  $("branch-editor-heading").textContent = edit ? "Edit branch role" : mode === "fork" ? "Fork branch" : "New branch";
+  const detail = $("branch-editor-context");
+  detail.hidden = mode === "new";
+  detail.textContent = detail.hidden ? "" : "Branch #" + branch.id + " · " + branch.title + (at === undefined ? "" : " · entry " + at);
+  $("branch-editor-title-field").hidden = editorTitle.disabled = edit;
+  editorTitle.value = "";
+  editorRole.value = edit ? branch.role ?? "" : "";
+  editorFeedback.textContent = "";
+  editorSave.textContent = edit ? "Save role" : mode === "fork" ? "Fork" : "Create";
+  opener.focus(); // Native dialog close returns focus here, not to a hidden overflow item.
+  branchEditor.showModal();
+  (edit ? editorRole : editorTitle).focus();
 }
+editorCancel.addEventListener("click", () => branchEditor.close());
+branchEditor.addEventListener("cancel", event => { if (editorSave.disabled) event.preventDefault(); });
+$("branch-editor-form").addEventListener("submit", guard(async event => {
+  event.preventDefault();
+  if (editorSave.disabled) return;
+  const { mode, branch, at } = editingBranch;
+  const role = validBranchRole(editorRole.value);
+  if (role === undefined) { editorFeedback.textContent = branchRoleHelp; editorRole.focus(); return; }
+  const target = "/api/conversations/" + branch;
+  const title = editorTitle.value;
+  const signal = AbortSignal.timeout(branchRequestMs);
+  editorCancel.disabled = editorSave.disabled = true;
+  let result;
+  try {
+    if (mode === "role") result = await api(target + "/role", { method: "PUT", body: { role }, signal });
+    else if (mode === "fork") result = await api(target + "/fork", { method: "POST", body: { title, role, at }, signal });
+    else result = await api("/api/branches", { method: "POST", body: { title, role }, signal });
+  } catch (error) {
+    const uncertain = signal.aborted || error.status === undefined || error.status >= 500;
+    const guidance = mode !== "role" && uncertain ? " Check the branch list before retrying; the branch may already exist." : "";
+    editorFeedback.textContent = (signal.aborted ? "The request timed out." : error.message) + guidance;
+    return;
+  } finally {
+    editorCancel.disabled = editorSave.disabled = false;
+  }
+  branchEditor.close();
+  await refreshBranches();
+  if (mode !== "role") await selectBranch(result.id);
+}));
 
 async function loadModels() {
   const { models } = await api("/api/models");
@@ -876,13 +966,8 @@ $("input").addEventListener("keydown", event => {
   if (!event.repeat) $("composer").requestSubmit();
 });
 $("abort").addEventListener("click", guard(() => act({ type: "abort" })));
-$("new").addEventListener("click", guard(async () => {
-  const title = prompt("Title for the new branch");
-  if (!title) return;
-  const created = await api("/api/branches", { method: "POST", body: { title } });
-  await refreshBranches();
-  await selectBranch(created.id);
-}));
+$("new").addEventListener("click", guard(() => openBranchEditor("new", $("new"))));
+$("edit-role").addEventListener("click", guard(() => openBranchEditor("role", $("branch-more"))));
 $("rename").addEventListener("click", guard(async () => {
   const branch = current();
   const title = prompt("Branch title", branch ? branch.title : "");
@@ -906,7 +991,13 @@ $("search").addEventListener("click", guard(async () => {
   const q = prompt("Search this branch for");
   if (!q) return;
   const { matches } = await api("/api/conversations/" + app.branch + "/search?q=" + encodeURIComponent(q));
-  notice(matches.length ? matches.map(m => "[" + m.entryId + "] " + (m.label ?? m.role) + ": " + m.excerpt).join("\\n") : "No matches");
+  if (!matches.length) { notice("No matches"); return; }
+  const results = $("notice");
+  results.replaceChildren(...matches.flatMap((m, index) => {
+    const label = m.label ?? m.role;
+    return [(index ? "\\n" : "") + "[" + m.entryId + "] ", m.sourceBranch ? sourceBranchLink(m.sourceBranch, label) : label, ": " + m.excerpt];
+  }));
+  results.hidden = false;
 }));
 $("model").addEventListener("change", guard(async event => {
   const [provider, ...rest] = event.target.value.split("/");
@@ -993,7 +1084,9 @@ guard(async () => {
   await loadModels();
   await refreshBranches();
   const id = Number(location.hash.slice(1));
-  await selectBranch(app.branches.some(branch => branch.id === id) ? id : rootId);
+  const listed = app.branches.some(branch => branch.id === id);
+  await selectBranch(listed ? id : rootId);
+  if (!listed && Number.isSafeInteger(id) && id > 0) reportUnavailableBranchLink(id);
   setInterval(() => { refreshBranches().catch(() => {}); }, 10000);
 })();
 `;
