@@ -757,9 +757,11 @@ function drawDelegations(tasks) {
         card.append(detail);
       }
       for (const url of task.links || []) {
-        if (!markdown.validateLink(url)) continue;
+        const path = sameOriginInternalPath(url);
+        const href = path && pagePathPattern.test(path) ? path : url;
+        if (!markdown.validateLink(href)) continue;
         const link = document.createElement("a");
-        link.href = url;
+        link.href = href;
         link.textContent = url;
         link.rel = "noopener noreferrer";
         link.target = "_blank";
@@ -796,7 +798,7 @@ function drawDelegations(tasks) {
   }
   for (const card of previous.values()) card.remove();
   const active = tasks.filter(canCancelDelegation).length;
-  $("delegation-heading").textContent = "Delegated tasks · " + active + " active · " + (tasks.length - active) + " finished";
+  $("delegation-heading").textContent = "Delegated tasks · " + active + " active · " + (tasks.length - active) + " recent outcomes";
   $("delegations").hidden = !tasks.length;
 }
 

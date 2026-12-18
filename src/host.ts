@@ -21,7 +21,7 @@ import { gymApp } from "./apps/gym/index.ts";
 import { BranchDoc, ROOT_TITLE, thinkingLevels, validTitle, type ArchiveOutcome, type BranchInfo, type BranchState, type SearchMatch } from "./branches.ts";
 import type { Config } from "./config.ts";
 import { cancelDelegation, DelegationDoc, delegationId, delegationRecord, delegationRequestPrefix, delegationView,
-  listDelegations, observeDelegations, reportDelegation } from "./delegations.ts";
+  finishDelegation, listDelegations, observeDelegations, reportDelegation } from "./delegations.ts";
 import { HttpError } from "./http.ts";
 import { ownDataDir } from "./ownership.ts";
 import { openModels } from "./models.ts";
@@ -99,8 +99,8 @@ export interface AgentHost {
     options?: { context?: Context; call?: ToolExecutionApi; requestId?: string }): Promise<Delegation>;
   reportDelegation(call: ToolExecutionApi, id: string, result: DelegationReport, context: Context): Promise<Delegation>;
   cancelDelegation(parent: ConversationId, id: string, context?: Context): Promise<Delegation>;
-  listDelegations(target: Conversation, context?: Context): Promise<Delegation[]>;
-  onDelegations(parent: ConversationId, changed: () => void): () => void;
+  listDelegations(target: Conversation, context?: Context, id?: string): Promise<Delegation[]>;
+  onDelegations(parent: ConversationId, changed: () => void): { detach(): void; ready: Promise<void> };
   archive(conversation: Conversation): Promise<void>;
   /** The narrower chat policy: protect the caller, and never cancel schedules or hide active work. */
   archiveForTool(id: number, caller: ConversationId, context: Context): Promise<ArchiveOutcome>;
@@ -848,14 +848,15 @@ async function openOwnedHost(config: Config, {
             const parentDoc = await tx.doc(BranchDoc, parent);
             const doc = await tx.doc(DelegationDoc, parent);
             const existing = doc.tasks[id];
-            if (existing?.outcome || existing?.submissionId !== undefined) {
-              return { view: await delegationView(tx, existing, blocked.size > 0) } as const;
+            if (existing?.outcome) return { view: await delegationView(tx, existing) } as const;
+            if (existing?.submissionId !== undefined) {
+              return { admitted: existing.submissionId, prompt: existing.prompt, delegate: existing.delegate, fresh: false } as const;
             }
             const failure = parentDoc.archived ? "The parent branch is archived" : await peerRefusal(tx, parent, destination, target, gate);
             doc.tasks[id] ??= delegationRecord(id, destination as ConversationId, body);
             const job = doc.tasks[id];
             if (failure || !target) {
-              job.outcome = { status: "failed", reason: `Could not admit delegated work: ${failure}` };
+              finishDelegation(job, { status: "failed", reason: `Could not admit delegated work: ${failure}` });
               return { view: await delegationView(tx, job) } as const;
             }
             context.abortSignal?.throwIfAborted();
@@ -865,27 +866,27 @@ async function openOwnedHost(config: Config, {
             job.submissionId = admitted;
             delete job.pendingTask;
             // Reads after the admission writes are not allowed. Project the committed submission below.
-            return { admitted, prompt: job.prompt } as const;
+            return { admitted, prompt: job.prompt, delegate: target.id, fresh: true } as const;
           }, context);
           if (result.view) return result.view;
-          observeAdmission(result.admitted, "delegation");
+          if (result.fresh) observeAdmission(result.admitted, "delegation");
           try {
             return await harness.commit(async tx => delegationView(tx, (await tx.doc(DelegationDoc, parent)).tasks[id], blocked.size > 0), context);
           } catch {
             context.abortSignal?.throwIfAborted();
             // Admission already committed. Never tell the caller to send the task again because its status read failed.
-            return { id, delegate: destination, prompt: result.prompt, submissionId: result.admitted,
+            return { id, delegate: result.delegate, prompt: result.prompt, submissionId: result.admitted,
               status: "pending", reason: "The input was admitted, but its current status could not be read. Check Delegated tasks; do not resend." };
           }
         });
       },
       reportDelegation: (call, id, report, context) => call.commit(tx => reportDelegation(tx, call.conversationId, id, report), context),
       cancelDelegation: (parent, id, context = ctx) => harness.commit(tx => cancelDelegation(tx, parent, id), context),
-      listDelegations: (target, context = ctx) => listDelegations(target, () => blocked.size > 0, context),
+      listDelegations: (target, context = ctx, id) => listDelegations(target, () => blocked.size > 0, context, id),
       onDelegations(parent, changed) {
         const observer = observeDelegations(harness, parent, changed);
         recoveryListeners.add(changed);
-        return () => { observer.detach(); recoveryListeners.delete(changed); };
+        return { ready: observer.ready, detach() { observer.detach(); recoveryListeners.delete(changed); } };
       },
       async archive(target) { await archiveBranch(target.id); },
       archiveForTool: (id, caller, context) => archiveBranch(id as ConversationId, caller, context),

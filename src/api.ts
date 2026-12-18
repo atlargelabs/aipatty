@@ -337,11 +337,13 @@ async function handleHttp(
   const delegations = /^\/api\/conversations\/(root|[1-9]\d*)\/delegations(?:\/([^/]+))?$/.exec(pathname);
   if (delegations) {
     const [, parent, id] = delegations;
-    requireMethod(req, res, ...(id ? ["DELETE"] : ["GET", "POST"]));
+    requireMethod(req, res, ...(id ? ["GET", "DELETE"] : ["GET", "POST"]));
     const target = await agent.conversation(parent);
     if (!target) throw new HttpError(404, "Conversation not found");
-    if (id) sendJson(res, 200, await agent.cancelDelegation(target.id, id));
-    else if (req.method === "POST") {
+    if (id) {
+      const task = req.method === "GET" ? (await agent.listDelegations(target, ctx, id))[0] : await agent.cancelDelegation(target.id, id);
+      sendJson(res, 200, task);
+    } else if (req.method === "POST") {
       const { branch, message, requestId } = await jsonBody(req);
       if (typeof branch !== "number") throw new HttpError(400, "Expected a numeric delegate branch ID");
       if (requestId !== undefined && (typeof requestId !== "string" || !delegationRequestId.test(requestId))) {
@@ -480,6 +482,12 @@ async function stream(agent: AgentHost, socket: WebSocket, streams: Streams, con
     // Admission/settlement happens on the delegate's branch, not this conversation watch. Fold commits while
     // the client is slow and re-read durable state, including after reconnect. Never submit a parent input.
     let dirty = false, sendingTasks = false, lastTasks = "[]";
+    const failTasks = (error: unknown) => {
+      if (controller.signal.aborted) return;
+      console.error("Delegation stream error:", error);
+      controller.abort();
+      socket.close(1011, "Delegation stream failed");
+    };
     const updateTasks = () => {
       dirty = true;
       if (sendingTasks || controller.signal.aborted) return;
@@ -494,19 +502,15 @@ async function stream(agent: AgentHost, socket: WebSocket, streams: Streams, con
             await send({ type: "delegations", tasks });
           }
         }
-      }).catch(error => {
-        if (controller.signal.aborted) return;
-        console.error("Delegation stream error:", error);
-        controller.abort();
-        socket.close(1011, "Delegation stream failed");
-      }).finally(() => {
+      }).catch(failTasks).finally(() => {
         sendingTasks = false;
         if (dirty && !controller.signal.aborted) updateTasks();
       });
     };
     if (controller.signal.aborted) return;
-    const detachTasks = agent.onDelegations(conversation.id, updateTasks);
-    controller.signal.addEventListener("abort", detachTasks, { once: true });
+    const tasksWatch = agent.onDelegations(conversation.id, updateTasks);
+    controller.signal.addEventListener("abort", tasksWatch.detach, { once: true });
+    void tasksWatch.ready.catch(failTasks);
     updateTasks();
     watch.start(async call => {
       if (call.kind !== "value") return;

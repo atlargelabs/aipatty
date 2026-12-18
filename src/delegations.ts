@@ -9,6 +9,7 @@ import { canCancelDelegation, MAX_WEB_URL, safeWebLink, type Delegation, type De
 export const delegationRequestPrefix = "aipatty:delegation:";
 const uuidPattern = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 const idPattern = new RegExp(`^([1-9]\\d*)-(?:[1-9]\\d*|${uuidPattern})$`);
+export const recentDelegationLimit = 20;
 export const delegationRequestId = new RegExp(`^${uuidPattern}$`);
 export const delegationIdSchema = str({ maxLength: 53, pattern: idPattern.source, description: "An immutable delegation ID" });
 export const delegationId = (parent: ConversationId, key: TaskId | string) => `${parent}-${key}`;
@@ -48,7 +49,7 @@ export function delegationReport(value: unknown): DelegationReport {
 
 type Outcome = DelegationReport | { status: "cancelled"; reason: string };
 export type DelegationRecord = {
-  id: string; delegate: ConversationId; prompt: string; pendingTask?: TaskId; submissionId?: SubmissionId; outcome?: Outcome;
+  id: string; delegate: ConversationId; prompt: string; touchedAt: number; pendingTask?: TaskId; submissionId?: SubmissionId; outcome?: Outcome;
 };
 
 /** One record per delegation, scoped to its actual parent (not the history source of a fork). */
@@ -60,7 +61,7 @@ export const DelegationDoc = defineDoc<DelegationState>({
 
 export function delegationRecord(id: string, delegate: ConversationId, body: string, pendingTask?: TaskId): DelegationRecord {
   const prompt = body.trim().replace(/\s+/gu, " ");
-  return { id, delegate, prompt: prompt.length > 200 ? prompt.slice(0, 200).toWellFormed() + "…" : prompt,
+  return { id, delegate, prompt: prompt.length > 200 ? prompt.slice(0, 200).toWellFormed() + "…" : prompt, touchedAt: Date.now(),
     ...(pendingTask === undefined ? {} : { pendingTask }) };
 }
 
@@ -96,10 +97,27 @@ export async function delegationView(tx: Tx, record: DelegationRecord, paused = 
   }
 }
 
-export async function listDelegations(target: Conversation, paused: () => boolean, context: Context): Promise<Delegation[]> {
+export function finishDelegation(job: DelegationRecord, outcome: Outcome): void {
+  job.outcome = outcome;
+  job.touchedAt = Date.now();
+}
+
+export async function listDelegations(target: Conversation, paused: () => boolean, context: Context, id?: string): Promise<Delegation[]> {
   return target.commit(async tx => {
     const doc = await tx.doc(DelegationDoc, target.id);
-    return Promise.all(Object.values(doc.tasks).reverse().map(job => delegationView(tx, job, paused())));
+    if (id !== undefined) {
+      const job = delegationParent(id) === target.id ? doc.tasks[id] : undefined;
+      if (!job) throw notFound();
+      return [await delegationView(tx, job, paused())];
+    }
+    const tasks: Delegation[] = [];
+    let finished = 0;
+    for (const job of Object.values(doc.tasks).reverse().sort((a, b) => b.touchedAt - a.touchedAt)) {
+      if (job.outcome && finished >= recentDelegationLimit) continue;
+      const task = await delegationView(tx, job, paused());
+      if (canCancelDelegation(task) || finished++ < recentDelegationLimit) tasks.push(task);
+    }
+    return tasks;
   }, context);
 }
 
@@ -127,8 +145,8 @@ export function observeDelegations(harness: Harness, parent: ConversationId, not
     end() {},
   });
   // Install the observer first; if a document update wins the race, keep the index built from that publication.
-  void harness.snapshot(DelegationDoc, parent, ctx).then(doc => { pending ??= pendingBirths(doc); }, () => {});
-  return observer;
+  const ready = harness.snapshot(DelegationDoc, parent, ctx).then(doc => { pending ??= pendingBirths(doc); });
+  return { detach: () => observer.detach(), ready };
 }
 
 const notFound = () => new HttpError(404, "No delegation with that ID for this branch");
@@ -138,9 +156,9 @@ export async function cancelDelegation(tx: Tx, parent: ConversationId, id: strin
   if (!job) throw notFound();
   const current = await delegationView(tx, job);
   if (!canCancelDelegation(current)) return current;
-  job.outcome = { status: "cancelled", reason: job.submissionId === undefined
+  finishDelegation(job, { status: "cancelled", reason: job.submissionId === undefined
     ? "The parent cancelled before admission. No work was sent."
-    : "The parent cancelled tracking only. Queued or running work was not stopped." };
+    : "The parent cancelled tracking only. Queued or running work was not stopped." });
   return delegationView(tx, job);
 }
 
@@ -151,7 +169,7 @@ export async function reportDelegation(tx: Tx, delegate: ConversationId, id: str
   if (!job || job.delegate !== delegate) throw notFound();
   const current = await delegationView(tx, job);
   if (current.status === "running") {
-    job.outcome = report;
+    finishDelegation(job, report);
     return delegationView(tx, job);
   }
   // Retrying acknowledges the exact same saved result, even after the originating turn or a restart.

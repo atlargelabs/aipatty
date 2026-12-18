@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { test } from "node:test";
 import { startApi } from "../src/api.ts";
-import { delegationRequestPrefix } from "../src/delegations.ts";
+import { DelegationDoc, delegationRecord, delegationRequestPrefix, recentDelegationLimit } from "../src/delegations.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
 import { openModels } from "../src/models.ts";
 import { messageText } from "../src/protocol.ts";
@@ -179,6 +179,35 @@ test("parallel branch research returns four outcomes to the parent's stream with
   assert.equal(reopened.frames.filter(frame => frame.type === "delegations").length, 1, "idempotent report emits no new task card");
   assert.equal(parentRequests, requestsAtIdle);
   assert.equal(queries.length, 4);
+});
+
+test("the parent stream bounds finished history while retaining active work and by-ID lookup", async t => {
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([(_request, options) => awaitWithContext(noResponse, { ...ctx, abortSignal: options?.signal })]);
+  const host = await openHost(fauxConfig(await fixture(t)), { models });
+  const api = await startApi(host, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = await conversation(host, "root");
+  const child = await conversation(host, (await host.newBranch("Fixture delegate")).id);
+  const active = await host.delegate(root.id, child.id, "Stay active");
+  await root.commit(async tx => {
+    const doc = await tx.doc(DelegationDoc, root.id);
+    for (let i = 1; i <= recentDelegationLimit + 1; i++) {
+      const id = `${root.id}-${i}`;
+      doc.tasks[id] = { ...delegationRecord(id, child.id, `Earlier task ${i}`), touchedAt: i, outcome: { status: "completed", summary: "Done" } };
+    }
+  }, ctx);
+  const base = `http://127.0.0.1:${api.port}`;
+  const stream = connect(t, base);
+  const frame = await until(() => stream.frames.find(frame => frame.type === "delegations"));
+  assert.equal(frame?.tasks.filter(task => task.status === "completed").length, recentDelegationLimit);
+  assert.ok(frame?.tasks.some(task => task.id === active.id && task.status === "running"));
+  assert.ok(!frame?.tasks.some(task => task.id === `${root.id}-1`));
+  const earlier = await fetch(`${base}/api/conversations/root/delegations/${root.id}-1`);
+  assert.equal(earlier.status, 200);
+  assert.equal((await earlier.json() as Delegation).prompt, "Earlier task 1");
 });
 
 for (const action of ["restart", "abort", "cancel"] as const) {

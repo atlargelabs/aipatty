@@ -67,8 +67,9 @@ export function queued<T>(call: Promise<T>, context: Context): Promise<T> {
 }
 
 function delegationReceipt(result: Delegation, prefix = "") {
-  const detail = "reason" in result && result.reason ? ` — ${result.reason}` : "";
-  return { ...text(`${prefix}Delegation ${result.id} to branch ${result.delegate}: ${result.status}${detail}.`),
+  const detail = "reason" in result && result.reason ? ` ${result.reason}` : "";
+  const admission = result.submissionId === undefined ? "" : ` (submission ${result.submissionId})`;
+  return { ...text(`${prefix}Delegation ${result.id} to branch ${result.delegate}: ${result.status}${admission}.${detail}`),
     ...(result.status === "failed" && result.submissionId === undefined ? { isError: true } : {}),
     structuredOutput: { branch: result.delegate, delegationId: result.id, status: result.status,
       ...(result.submissionId === undefined ? {} : { submissionId: result.submissionId }) } };
@@ -283,14 +284,13 @@ export function treeExtension(getHost: () => AgentHost) {
   });
   const list = defineTool({
     name: "list_delegations",
-    description: "Read the task statuses and explicit outcomes of work delegated by this branch. "
+    description: "Read active and recent work delegated by this branch, or look up any one outcome by ID. "
       + "Use this when asked for progress or results, not in a polling loop. The parent UI updates automatically without a model turn.",
     parameters: obj({ id: opt(delegationIdSchema) }), replay: "safe",
     async execute({ id }, api, context) {
       const host = getHost();
       const own = await target(undefined, api.conversationId, context);
-      const jobs = await host.listDelegations(own, context);
-      return text(JSON.stringify(id === undefined ? jobs : jobs.filter(job => job.id === id)));
+      return text(JSON.stringify(await host.listDelegations(own, context, id)));
     },
   });
   const cancel = defineTool({

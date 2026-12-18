@@ -283,7 +283,9 @@ A late submission cannot overwrite cancellation
 or another final outcome. There is no automatic retry, reassignment, expiry, or reopening of a blocked task. If
 more work is needed, start a new delegation after checking the original branch.
 
-Operator API: `GET /api/conversations/<parent>/delegations` lists `{ tasks }`. `POST` to the same path with
+Operator API: `GET /api/conversations/<parent>/delegations` lists `{ tasks }`, with all active tasks and up to 20
+recent outcomes. Older records remain available at `GET /api/conversations/<parent>/delegations/<id>` or through
+the `list_delegations` tool with an ID. `POST` to the collection with
 `{ "branch": <delegate>, "message": "…" }` creates a task; check its returned `status` for admission failures.
 Supply an optional lowercase UUID `requestId` to retry the same creation safely, scoped to the parent. `DELETE
 /api/conversations/<parent>/delegations/<id>` cancels tracking. The parent's `/stream` sends `delegations` frames
@@ -381,7 +383,8 @@ direct and codemode calls share two running slots and two waiting slots. Waiting
 the tool card shows when a search is waiting. A full queue reports busy immediately, and a waiting call that has
 not started after 30 seconds times out without a provider request. The separate 45-second request deadline starts
 on admission. Stop the branch to cancel its running or waiting search. A restart discards the queue; no search
-is retried automatically. Model and sign-in errors say what needs configuring rather than reporting busy.
+is retried automatically. Model compatibility is checked before joining the queue; sign-in is checked once a slot
+is available.
 
 **`web_fetch({url})`:** off by default (missing prerequisites only fail the call). If it is not configured,
 use `web_search` for public information or paste the relevant page text; the tool does not fall back automatically.
