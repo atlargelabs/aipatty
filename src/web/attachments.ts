@@ -298,6 +298,7 @@ export function attachmentComposer({ input, picker, attach, send, chips, status,
     try {
       await postRoute(id, value, AbortSignal.timeout(10_000));
       draft.routeRetry = undefined;
+      draft.error = undefined;
       draft.text = "";
       draft.keepText = false;
       if (branch === id && drafts.get(id) === draft) input.value = "";

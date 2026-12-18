@@ -3353,7 +3353,8 @@ test("phone branch mentions: touch, exact quoted titles, explicit failures, and 
   await touchButton(browser, '#draft-files button[title="Remove synthetic-tea-notes.txt"]');
   await send();
   await until(value, text => text === "");
-  assert.deepEqual(await received(tea.id), [{ sourceBranch: root.id, body: "Please review the steeping notes." }]);
+  assert.deepEqual(await until(() => received(tea.id), entries => entries.length === 1),
+    [{ sourceBranch: root.id, body: "Please review the steeping notes." }]);
   assert.deepEqual(await received(duplicate.id), []);
 
   const archived = (await host.conversation(String(duplicate.id)))!;
@@ -3364,17 +3365,26 @@ test("phone branch mentions: touch, exact quoted titles, explicit failures, and 
   assert.equal(await value(), `@${duplicate.id} This cannot be sent.`);
   await browser.navigate(`${base}/?reload-title#${root.id}`);
   await until(label, text => text.includes("missing or archived"));
+  await root.configure({ model: { provider: "missing", modelId: "offline" } }, ctx);
+  await draft("Could not send this locally.");
+  await send();
+  await issue(/model.*unavailable/i);
   const quotedBody = `@${single.id} stays literal after the quoted address and newline.`;
   await draft(`@${JSON.stringify(title)}\n${quotedBody}`);
   assert.equal(await label(), `Send to ${title} · #${tea.id}`);
   await send();
   await until(value, text => text === "");
-  assert.deepEqual((await received(tea.id))[0], { sourceBranch: root.id, body: quotedBody });
+  assert.equal(await browser.evaluate("document.querySelector('#draft-status').hidden"), true,
+    "a successful route no longer shows the earlier local send error");
+  const delivered = await until(() => received(tea.id), entries => entries.length === 2);
+  assert.deepEqual(delivered[0], { sourceBranch: root.id, body: quotedBody });
   assert.deepEqual(await received(single.id), [], "the body does not send to a second target");
+  await host.setModel({ provider: "faux", modelId: "faux-1" }, root);
   await draft("@Sampler One-token exact title.");
   await send();
   await until(value, text => text === "");
-  assert.deepEqual(await received(single.id), [{ sourceBranch: root.id, body: "One-token exact title." }]);
+  assert.deepEqual(await until(() => received(single.id), entries => entries.length === 1),
+    [{ sourceBranch: root.id, body: "One-token exact title." }]);
 
   for (const [text, body] of [[`See @${tea.id} in these notes.`, `See @${tea.id} in these notes.`],
     ["@someone@example.org is an email-like handle.", "@someone@example.org is an email-like handle."],

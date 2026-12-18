@@ -480,8 +480,8 @@ async function openOwnedHost(config: Config, {
       if (!record || record.owner) return undefined;
       return harness.conversation(number as ConversationId, context);
     };
-    // Same admission lines and guardrails as an ordinary peer message. Never hold the host-wide line while
-    // waiting behind the destination's branch abort.
+    // Same admission lines and guardrails as an ordinary peer message. The conversation handle already excludes
+    // task-owned destinations (ownership is immutable). Wait behind the destination's abort outside the host line.
     async function deliverTo<T>(sender: ConversationId, destination: number, context: Context,
       deliver: (target: Conversation | undefined, failure: string | undefined) => Promise<T>): Promise<T> {
       const target = await conversation(String(destination), context);
@@ -501,9 +501,8 @@ async function openOwnedHost(config: Config, {
     }
     async function peerRefusal(tx: Tx, sender: ConversationId, destination: number, target: Conversation | undefined, failure?: string) {
       if (destination === sender) return "Cannot send to the calling branch";
-      const record = target && await tx.conversation(target.id);
-      if (!record || record.owner) return `No branch ${destination}. Call list_branches for the IDs.`;
-      if ((await tx.doc(BranchDoc, record.id)).archived) return `Branch ${record.id} is archived`;
+      if (!target) return `No branch ${destination}. Call list_branches for the IDs.`;
+      if ((await tx.doc(BranchDoc, target.id)).archived) return `Branch ${target.id} is archived`;
       return failure;
     }
     const recoveryListeners = new Set<() => void>();
