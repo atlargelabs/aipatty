@@ -14,6 +14,7 @@ import { isPagesPath } from "./pages/index.ts";
 import { pagesLibraryApi } from "./pages/shared.ts";
 import { appCommand, appEntryKind, isUpgradeCommand, messageText, piRunApiPath, piRunId, piRunInspectionHeader, shutdownHeader, streamState, streamUpdate, type StreamFrame } from "./protocol.ts";
 import { schedulePatch, scheduleRequestPrefix } from "./schedules.ts";
+import { delegationRequestId, delegationRequestPrefix } from "./delegations.ts";
 import { peerRequestPrefix } from "./peers.ts";
 import { transcriptPage } from "./transcript.ts";
 import { attachmentEntry, uploadIds, uploadName } from "./uploads.ts";
@@ -81,6 +82,7 @@ function messageDraft({ content, requestId, whenBusy }: Record<string, unknown>,
   }
   if (requestId?.startsWith(scheduleRequestPrefix)) throw new HttpError(400, "That requestId is reserved for scheduled prompts");
   if (requestId?.startsWith(peerRequestPrefix)) throw new HttpError(400, "That requestId is reserved for branch peer messages");
+  if (requestId?.startsWith(delegationRequestPrefix)) throw new HttpError(400, "That requestId is reserved for branch delegations");
   if (whenBusy !== undefined && whenBusy !== "followUp" && whenBusy !== "steer") {
     throw new HttpError(400, 'whenBusy must be "followUp" or "steer"');
   }
@@ -332,6 +334,24 @@ async function handleHttp(
     }
     return;
   }
+  const delegations = /^\/api\/conversations\/(root|[1-9]\d*)\/delegations(?:\/([^/]+))?$/.exec(pathname);
+  if (delegations) {
+    const [, parent, id] = delegations;
+    requireMethod(req, res, ...(id ? ["DELETE"] : ["GET", "POST"]));
+    const target = await agent.conversation(parent);
+    if (!target) throw new HttpError(404, "Conversation not found");
+    if (id) sendJson(res, 200, await agent.cancelDelegation(target.id, id));
+    else if (req.method === "POST") {
+      const { branch, message, requestId } = await jsonBody(req);
+      if (typeof branch !== "number") throw new HttpError(400, "Expected a numeric delegate branch ID");
+      if (requestId !== undefined && (typeof requestId !== "string" || !delegationRequestId.test(requestId))) {
+        throw new HttpError(400, "Expected requestId to be a lowercase UUID");
+      }
+      // This creates a durable task record; its status says whether the delegate input was admitted.
+      sendJson(res, 201, await agent.delegate(target.id, branch, message, { requestId }));
+    } else sendJson(res, 200, { tasks: await agent.listDelegations(target) });
+    return;
+  }
   const route = /^\/api\/conversations\/([^/]+)(?:\/(messages|abort|fork|archive|title|role|model|thinking|search))?$/.exec(pathname);
   if (!route) throw new HttpError(404, "Not found");
   const [, id, action] = route;
@@ -457,6 +477,37 @@ async function stream(agent: AgentHost, socket: WebSocket, streams: Streams, con
     let sent = watch.value;
     const state = streamState(sent);
     const initial = agent.branchApps(conversation).then(apps => send({ ...state, apps }));
+    // Admission/settlement happens on the delegate's branch, not this conversation watch. Fold commits while
+    // the client is slow and re-read durable state, including after reconnect. Never submit a parent input.
+    let dirty = false, sendingTasks = false, lastTasks = "[]";
+    const updateTasks = () => {
+      dirty = true;
+      if (sendingTasks || controller.signal.aborted) return;
+      sendingTasks = true;
+      void initial.then(async () => {
+        while (dirty && !controller.signal.aborted) {
+          dirty = false;
+          const tasks = await agent.listDelegations(conversation, context);
+          const rendered = JSON.stringify(tasks);
+          if (lastTasks !== rendered) {
+            lastTasks = rendered;
+            await send({ type: "delegations", tasks });
+          }
+        }
+      }).catch(error => {
+        if (controller.signal.aborted) return;
+        console.error("Delegation stream error:", error);
+        controller.abort();
+        socket.close(1011, "Delegation stream failed");
+      }).finally(() => {
+        sendingTasks = false;
+        if (dirty && !controller.signal.aborted) updateTasks();
+      });
+    };
+    if (controller.signal.aborted) return;
+    const detachTasks = agent.onDelegations(conversation.id, updateTasks);
+    controller.signal.addEventListener("abort", detachTasks, { once: true });
+    updateTasks();
     watch.start(async call => {
       if (call.kind !== "value") return;
       // A partial answer changes only the live document; do not serialise the whole window again for it.

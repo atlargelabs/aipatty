@@ -59,7 +59,24 @@ export function validBranchRole(value: unknown): string | undefined {
   return value.trim();
 }
 
-export type PeerInput = { sourceBranch: number; sourceRole?: string; body: string };
+export type DelegationReport =
+  | { status: "completed"; summary: string; links?: string[]; remaining?: string[] }
+  | { status: "blocked" | "failed"; reason: string };
+
+export type Delegation = {
+  id: string;
+  delegate: number;
+  prompt: string;
+  submissionId?: number;
+} & (DelegationReport | { status: "cancelled"; reason: string } | {
+  status: "pending" | "queued" | "running"; reason?: string;
+});
+
+export function canCancelDelegation({ status }: Delegation): boolean {
+  return status === "pending" || status === "queued" || status === "running";
+}
+
+export type PeerInput = { sourceBranch: number; sourceRole?: string; body: string; delegationId?: string };
 
 /** Only a host-created entry can supply these fields. Never infer provenance from the message text. */
 export function peerInput(entry: Pick<EntryRecord, "kind" | "data">, role: string): PeerInput | undefined {
@@ -67,7 +84,8 @@ export function peerInput(entry: Pick<EntryRecord, "kind" | "data">, role: strin
   if (role !== "user" || kind !== peerEntryKind || !data || typeof data !== "object" || Array.isArray(data)) return;
   const { sourceBranch, sourceRole, body } = data;
   if (typeof sourceBranch !== "number" || !Number.isSafeInteger(sourceBranch) || sourceBranch < 1 || typeof body !== "string") return;
-  return { sourceBranch, sourceRole: validBranchRole(sourceRole) || undefined, body };
+  return { sourceBranch, sourceRole: validBranchRole(sourceRole) || undefined, body,
+    ...(typeof data.delegationId === "string" ? { delegationId: data.delegationId } : {}) };
 }
 
 /** Original prose when model-facing input uses branch framing, not text parsed out of that framing. */

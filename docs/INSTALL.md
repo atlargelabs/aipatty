@@ -266,6 +266,29 @@ Archives commit one ID at a time. An interrupted batch may have archived some ID
 Recheck with `list_branches` and retry only the IDs still intended for archive. Repeating an archived ID reports
 `already_archived`.
 
+## Branch delegation results
+
+No setup is required. A delegation belongs to the branch that requested it, not the fork's history source. The
+record, input receipt and result survive in `aipatty.sqlite`. **Pending** means a newly created branch is waiting
+for admission or placed work is paused for startup recovery; **Queued** means admitted but not yet placed in a turn;
+**Running** means placed in a turn, not that progress has been made. The delegate must use `report_delegation` for
+**Completed**, **Blocked** (include what is needed), or **Failed**. A turn that ends without a report also shows
+as failed, with the admission/run reason when available. The parent is never prompted by the update.
+
+After a restart, Durable recovers the original tool call and submission; it does not start another delegation.
+If the creating call ends before it can send work, the pending card changes to failed. Resolve a paused model with
+the normal model recovery commands. Cancelling before admission prevents sending the work. Once admitted, the
+parent can cancel tracking, but that does not abort the delegate's branch or withdraw its queued message.
+A late submission cannot overwrite cancellation
+or another final outcome. There is no automatic retry, reassignment, expiry, or reopening of a blocked task. If
+more work is needed, start a new delegation after checking the original branch.
+
+Operator API: `GET /api/conversations/<parent>/delegations` lists `{ tasks }`. `POST` to the same path with
+`{ "branch": <delegate>, "message": "…" }` creates a task; check its returned `status` for admission failures.
+Supply an optional lowercase UUID `requestId` to retry the same creation safely, scoped to the parent. `DELETE
+/api/conversations/<parent>/delegations/<id>` cancels tracking. The parent's `/stream` sends `delegations` frames
+with the current task list. Plain messages, branch creation and history forks remain unchanged unless opted in.
+
 ## Chat attachments
 
 No extra service or configuration is needed. The server writes file bytes under `--data-dir` (`$ROOT/data`

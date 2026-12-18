@@ -3,13 +3,14 @@ import {
   defineExtension, defineTool, ROOT_CONVERSATION_ID,
   type Conversation, type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
-import { arr, compile, int, obj, oneOf, opt, str, type Schema } from "@earendil-works/pi-schema";
+import { arr, bool, compile, int, obj, oneOf, opt, str, type Schema } from "@earendil-works/pi-schema";
 import { thinkingLevels, type ArchiveOutcome, type BranchInfo } from "./branches.ts";
+import { delegationIdSchema, delegationReport, reportParameters } from "./delegations.ts";
 import type { AgentHost } from "./host.ts";
 import { maxPeerBytes, peerMessage } from "./peers.ts";
 import { promptAttribution, transcriptContinuation, transcriptText } from "./protocol.ts";
 import { transcriptPage } from "./transcript.ts";
-import { entryAttachments, maxBranchRole } from "./web/shared.ts";
+import { entryAttachments, maxBranchRole, type Delegation } from "./web/shared.ts";
 
 const maxReadEntries = 50;
 const maxEntryText = 4_000;
@@ -20,12 +21,14 @@ const archiveArguments = compile(archiveParameters);
 const branchId = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Immutable numeric branch ID" });
 const submissionId = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Durable admission receipt ID, not a branch address" });
 const peerText = str({ minLength: 1, maxLength: maxPeerBytes, description: `Plain text, at most ${maxPeerBytes} UTF-8 bytes` });
+const returnResult = opt(bool({ description: "Opt in to Delegate and return result: track this message and show the delegate's explicit outcome in this branch, without another turn" }));
 const birthFields = {
   title: str({ minLength: 1, maxLength: 100, description: "A short title for the branch list" }),
   role: opt(str({ maxLength: maxBranchRole, description: "Optional single-line free-text role; descriptive, not an address or credential" })),
-  message: opt(peerText),
+  message: opt(peerText), returnResult,
 };
-const birthResult = obj({ branch: branchId, submissionId: opt(submissionId) });
+const deliveryFields = { branch: branchId, submissionId: opt(submissionId), delegationId: opt(delegationIdSchema), status: opt(str()) };
+const birthResult = obj(deliveryFields);
 
 function strictArguments<S extends Schema>(schema: S) {
   const validator = compile(schema);
@@ -63,14 +66,24 @@ export function queued<T>(call: Promise<T>, context: Context): Promise<T> {
   return awaitWithContext(call, context);
 }
 
+function delegationReceipt(result: Delegation, prefix = "") {
+  const detail = "reason" in result && result.reason ? ` — ${result.reason}` : "";
+  return { ...text(`${prefix}Delegation ${result.id} to branch ${result.delegate}: ${result.status}${detail}.`),
+    ...(result.status === "failed" && result.submissionId === undefined ? { isError: true } : {}),
+    structuredOutput: { branch: result.delegate, delegationId: result.id, status: result.status,
+      ...(result.submissionId === undefined ? {} : { submissionId: result.submissionId }) } };
+}
+
 async function createAndSeed(host: AgentHost, call: ToolExecutionApi, context: Context,
-  { message, ...branch }: { title: string; role?: string; message?: string; fork?: { from?: number; at?: number } }) {
+  { message, returnResult, ...branch }: { title: string; role?: string; message?: string; returnResult?: boolean; fork?: { from?: number; at?: number } }) {
   const body = message === undefined ? undefined : peerMessage(message);
-  const created = await queued(host.createToolBranch(call, branch, context), context);
+  if (returnResult && body === undefined) throw new Error("Delegate and return result requires a first message");
+  const created = await queued(host.createToolBranch(call, { ...branch, delegateMessage: returnResult ? body : undefined }, context), context);
   const summary = `Created branch ${created.id}, ${JSON.stringify(created.title)}.`;
   const structuredOutput = { branch: created.id };
   if (body === undefined) return { ...text(summary), structuredOutput };
   try {
+    if (returnResult) return delegationReceipt(await queued(host.delegate(call.conversationId, created.id, body, { context, call }), context), `${summary} `);
     const delivery = await queued(host.sendPeer(call, created.id, body, context), context);
     if ("failure" in delivery) return { ...text(`${summary} First message admission failed: ${delivery.failure}`), isError: true };
     return { ...text(`${summary} First message accepted (submission ${delivery.submissionId}).`),
@@ -168,18 +181,21 @@ export function treeExtension(getHost: () => AgentHost) {
     },
   });
 
-  const sendParameters = obj({ branch: branchId, message: peerText });
+  const sendParameters = obj({ branch: branchId, message: peerText, returnResult });
   const sendToBranch = defineTool({
     name: "send_to_branch",
     description: "Send plain text from this branch to another by numeric ID, not by name or role. Use list_branches for IDs. "
       + "Starts a turn if idle or queues a follow-up if busy. Returns an admission receipt, not the answer. "
+      + "Set returnResult: true only to delegate a task and track its explicit outcome in this branch. Do not poll the transcript or ask for a send-back. "
       + "Cannot send to this branch or to an archived branch. No automatic replies or acknowledgments.",
     parameters: sendParameters,
     prepareArguments: strictArguments(sendParameters),
-    structuredOutputSchema: obj({ branch: branchId, submissionId }),
+    structuredOutputSchema: obj(deliveryFields),
     replay: "safe",
-    async execute({ branch, message }, api, context) {
-      const delivery = await queued(getHost().sendPeer(api, branch, peerMessage(message), context), context);
+    async execute({ branch, message, returnResult }, api, context) {
+      const host = getHost();
+      if (returnResult) return delegationReceipt(await queued(host.delegate(api.conversationId, branch, message, { context, call: api }), context));
+      const delivery = await queued(host.sendPeer(api, branch, peerMessage(message), context), context);
       if ("failure" in delivery) return { ...text(delivery.failure), isError: true };
       return { ...text(`Accepted by branch ${branch} (submission ${delivery.submissionId}).`),
         structuredOutput: { branch, submissionId: delivery.submissionId } };
@@ -190,7 +206,7 @@ export function treeExtension(getHost: () => AgentHost) {
   const newBranch = defineTool({
     name: "new_branch",
     description: "Create a blank independent branch with default settings, no inherited history, apps or schedules. "
-      + "Optionally give it a free-text role and send its first message from this branch. "
+      + "Optionally give it a free-text role and send its first message from this branch; set returnResult: true to track the explicit outcome of that message here. "
       + "If a first message cannot be admitted, the new branch still exists; do not repeat creation to retry the message. Does not wait for a reply.",
     parameters: newParameters,
     prepareArguments: strictArguments(newParameters),
@@ -210,7 +226,7 @@ export function treeExtension(getHost: () => AgentHost) {
       + "By default, fork this branch just before this call. The new branch has no role unless explicitly assigned. "
       + "An optional first message comes from this branch even when forking another branch's history. "
       + "If admission fails, the new branch still exists; do not repeat creation to retry the message. "
-      + "Forks do not report back automatically; use read_branch to check progress.",
+      + "Set returnResult: true with a first message to track the delegate's explicit outcome in this branch. Otherwise forks do not report back.",
     parameters: forkParameters,
     prepareArguments: strictArguments(forkParameters),
     replay: "safe",
@@ -253,5 +269,40 @@ export function treeExtension(getHost: () => AgentHost) {
     },
   });
 
-  return defineExtension({ name: "aipatty-tree", tools: [listBranches, archiveBranches, readBranch, sendToBranch, newBranch, forkBranch, setModel] });
+  const report = defineTool({
+    name: "report_delegation",
+    description: "As the designated delegate, deliver the final outcome of a new peer task carrying a delegationId. "
+      + "Use completed with a short summary, optional artifact URLs and unresolved issues (remaining), or blocked/failed with a reason. "
+      + "This updates one task card in the parent without starting a turn. Outcomes are final; retrying the same report is harmless. "
+      + "Do not send a peer reply or acknowledgement as well.",
+    parameters: reportParameters, prepareArguments: strictArguments(reportParameters), replay: "safe",
+    async execute({ id, result }, api, context) {
+      const saved = await getHost().reportDelegation(api, id, delegationReport(result), context);
+      return text(`Delegation ${saved.id}: ${saved.status} recorded in the parent.`);
+    },
+  });
+  const list = defineTool({
+    name: "list_delegations",
+    description: "Read the task statuses and explicit outcomes of work delegated by this branch. "
+      + "Use this when asked for progress or results, not in a polling loop. The parent UI updates automatically without a model turn.",
+    parameters: obj({ id: opt(delegationIdSchema) }), replay: "safe",
+    async execute({ id }, api, context) {
+      const host = getHost();
+      const own = await target(undefined, api.conversationId, context);
+      const jobs = await host.listDelegations(own, context);
+      return text(JSON.stringify(id === undefined ? jobs : jobs.filter(job => job.id === id)));
+    },
+  });
+  const cancel = defineTool({
+    name: "cancel_delegation",
+    description: "As the parent, cancel tracking an explicitly identified delegation at the operator's request. "
+      + "Prevents sending if not yet admitted; does not withdraw queued input or stop running work. Use the delegate branch's Stop control to stop its work. Does not replace an existing outcome.",
+    parameters: obj({ id: delegationIdSchema }), replay: "safe",
+    async execute({ id }, api, context) {
+      return delegationReceipt(await getHost().cancelDelegation(api.conversationId, id, context));
+    },
+    structuredOutputSchema: obj(deliveryFields),
+  });
+  return defineExtension({ name: "aipatty-tree", tools: [listBranches, archiveBranches, readBranch, sendToBranch, newBranch, forkBranch, setModel,
+    report, list, cancel] });
 }
