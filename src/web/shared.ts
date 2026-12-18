@@ -11,6 +11,10 @@ export const appEntryKind = "aipatty.app";
 export const attachmentEntryKind = "aipatty.attachments";
 export const forkPromptEntryKind = "aipatty.fork-prompt";
 export const peerEntryKind = "aipatty.peer-input";
+export const operatorRouteEntryKind = "aipatty.operator-route";
+export const operatorRouteReceiptKind = "aipatty.operator-route-receipt";
+export const operatorRouteRequestId = /^[a-f0-9]{32}$/;
+export type OperatorRoute = { destination: number; content: string; requestId: string; expectedTitle?: string };
 export const quotedInputKind = "aipatty.quoted-input";
 export const peerNoticeKind = "aipatty.peer-notice";
 export const maxBranchRole = 80;
@@ -88,11 +92,23 @@ export function peerInput(entry: Pick<EntryRecord, "kind" | "data">, role: strin
     ...(typeof data.delegationId === "string" ? { delegationId: data.delegationId } : {}) };
 }
 
+export type OperatorRouteInput = { sourceBranch: number; body: string };
+
+export function operatorRouteInput(entry: Pick<EntryRecord, "kind" | "data">, role: string): OperatorRouteInput | undefined {
+  const { kind, data } = entry;
+  if (role !== "user" || kind !== operatorRouteEntryKind || !data || typeof data !== "object" || Array.isArray(data)) return;
+  const { sourceBranch, body } = data;
+  if (typeof sourceBranch === "number" && Number.isSafeInteger(sourceBranch) && sourceBranch > 0 && typeof body === "string") {
+    return { sourceBranch, body };
+  }
+}
+
 /** Original prose when model-facing input uses branch framing, not text parsed out of that framing. */
 export function originalInput(entry: Pick<EntryRecord, "kind" | "data">, role: string): string | undefined {
   if (role !== "user") return;
   const { kind, data } = entry;
   if (kind === peerEntryKind) return peerInput(entry, role)?.body;
+  if (kind === operatorRouteEntryKind) return operatorRouteInput(entry, role)?.body;
   if (kind !== quotedInputKind && kind !== scheduledEntryKind && kind !== attachmentEntryKind && kind !== forkPromptEntryKind) return;
   if (data && typeof data === "object" && !Array.isArray(data) && typeof data.originalBody === "string") return data.originalBody;
 }
@@ -105,6 +121,8 @@ export function promptAttribution(entry: Pick<EntryRecord, "kind" | "data">, rol
   if (peer) return { label: peer.sourceRole
     ? `Assistant#${peer.sourceRole} (branch ${peer.sourceBranch})` : `Assistant#${peer.sourceBranch}`,
   displayRole: "assistant", sourceBranch: peer.sourceBranch };
+  const via = operatorRouteInput(entry, role);
+  if (via) return { label: `User · via branch ${via.sourceBranch}`, sourceBranch: via.sourceBranch };
   if (entry.kind === forkPromptEntryKind) return { label: "Assistant", displayRole: "assistant" };
   if (entry.kind === scheduledEntryKind) return { label: "Scheduled prompt" };
 }
@@ -171,11 +189,16 @@ export function entryAttachments(entry: Pick<EntryRecord, "kind" | "data">): rea
 }
 
 /** Operator notices are visible in the transcript, not in model context. */
-export function operatorNotice(entry: Pick<EntryRecord, "kind" | "data">): { label: string; text: string } | undefined {
+export function operatorNotice(entry: Pick<EntryRecord, "kind" | "data">):
+  { label: string; text: string; destinationBranch?: number } | undefined {
   const { kind, data } = entry;
+  if (!data || typeof data !== "object" || Array.isArray(data) || typeof data.text !== "string") return;
+  if (kind === operatorRouteReceiptKind && typeof data.destination === "number"
+    && Number.isSafeInteger(data.destination) && data.destination > 0) {
+    return { label: `Accepted by branch #${data.destination} (not a completion)`, text: data.text, destinationBranch: data.destination };
+  }
   const label = kind === upgradeEntryKind ? "upgrade" : kind === appEntryKind ? "apps" : kind === peerNoticeKind ? "peer message" : undefined;
-  if (!label || !data || typeof data !== "object" || Array.isArray(data) || typeof data.text !== "string") return undefined;
-  return { label, text: data.text };
+  if (label) return { label, text: data.text };
 }
 
 /** A branch's own saved prose, not an inherited message or bookkeeping with a model-facing payload. */

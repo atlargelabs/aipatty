@@ -209,8 +209,51 @@ main {
 .math-display > .katex-display { width: max-content; min-width: 100%; margin: 0; }
 #card-header:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px 16px; border-bottom: 1px solid var(--line); }
 #composer { display: flex; gap: 8px; border-top: 1px solid var(--line); }
-#draft { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+#draft { position: relative; flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #composer textarea { flex: 1; min-width: 0; min-height: 2.4rem; padding: 8px; font-size: 1rem; resize: none; }
+#mention-picker {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 0;
+  bottom: calc(100% + 6px);
+  max-height: min(33dvh, 13rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  list-style: none;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid var(--control-line);
+  border-radius: 8px;
+  background: var(--paper);
+  box-shadow: 0 3px 12px #16251d26;
+}
+#mention-picker li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  align-content: center;
+  gap: 1px 8px;
+  min-height: 40px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+#mention-picker li[aria-selected="true"], #mention-picker li:hover { background: var(--quiet); }
+#mention-picker li[aria-selected="true"] { box-shadow: inset 0 0 0 1px var(--control-line); }
+#mention-picker span, .mention-role { font-size: .8125rem; color: var(--muted); }
+.mention-role { flex-basis: 100%; }
+#mention-route {
+  overflow: auto;
+  max-height: 3.2rem;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+  color: var(--pine);
+  font-size: .8125rem;
+  font-weight: 600;
+}
+#mention-route.mention-problem { color: var(--danger); }
 :is(.schedule-dialog, .branch-dialog) {
   width: min(32rem, calc(100% - 24px));
   max-height: calc(100dvh - 24px);

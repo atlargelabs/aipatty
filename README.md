@@ -40,6 +40,32 @@ ID through the API, CLI and `read_branch`. The root ("Main") cannot be archived.
   **Assistant#Review, café & QA (branch 142)**, or **Assistant#142** with no role, with a same-tab link to the exact
   source branch via ordinary branch navigation. If the sender was archived, the link shows how to read it by ID.
 
+### Send to another branch from the browser
+
+Start the message box with `@142 Can you check the final diff?`, or use an exact, case-sensitive title:
+`@Review …` for one word or `@"Review PR #135" …` for spaces. Inside double quotes use `\"` for a quote and `\\`
+for a literal backslash. Use a quoted title for a name made of digits or containing `@`. A space or newline ends
+an address; write a message after it. Only the first address is a route. Nonleading `@` references, text quoted
+from the start, and email-like `@someone@example.org` handles stay ordinary text. Type `\@` at the very start
+to send a literal leading `@` in this branch.
+
+Type `@` and part of a title or ID to open the picker. Use ↑/↓ and **Tab** to choose the highlighted row, or
+click/tap a row. **Escape** dismisses the picker; Enter doesn't send while it is open. For names with spaces,
+start with a double quote if the first word is itself a complete address. The picker shows title, ID, and
+optional role; role is not an address. Duplicate titles require choosing a row or using an ID. A choice writes
+`@ID` into the branch's draft, so renames and new duplicates can't redirect that draft. Check **Send to … · #ID**
+before sending. An unresolved or unavailable address does not send to the current branch.
+
+Mentions send only text (up to 16 KiB); remove attached files first or escape the `@` to send them here. The source
+shows an **Accepted by branch** receipt without running its model. Accepted is not completed or answered: the target
+starts a turn if idle, or queues the message as a follow-up. In the destination the author is **User · via branch 17**
+(with the actual source ID), not that branch's assistant. Slash text is literal model input. There is no auto-reply,
+notification, or delegation. If confirmation is lost, **Send** retries the same pinned request. The draft and retry
+survive a reload in the same tab while its session storage is available. This syntax is only for the browser composer;
+CLI and API direct posts, schedules, commands and tool arguments do not interpret it.
+
+See the synthetic [picker](docs/screenshots/branch-mention-picker.png) and [selected destination](docs/screenshots/branch-mention-selected.png).
+
 ### Delegate and return result
 
 Ask the assistant to delegate with a result. It sets `returnResult: true` on `send_to_branch`, or on `new_branch`
@@ -561,16 +587,25 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
 - `PUT /api/conversations/:id/thinking` with `{ level }`
 - `GET /api/conversations/:id/search?q=&limit=&before=`: `{ matches: [{ entryId, role, label?, sourceBranch?, excerpt }], before }`,
   newest first; pass `before` back for the next page. `role` is the saved model-facing role; prefer `label` for
-  display when present. For a peer message `sourceBranch` is the exact numeric source. Its visible body comes from
-  structured transcript data (`aipatty.peer-input`), not from parsing the model-facing text.
+  display when present. For a peer or routed operator message `sourceBranch` is the exact numeric source. Its
+  visible body comes from structured transcript data (`aipatty.peer-input` or `aipatty.operator-route`), not from
+  parsing the model-facing text.
 - `POST /api/conversations/:id/messages` with `{ content, requestId?, whenBusy?: "followUp" | "steer", attachments? }`.
   `attachments` is an array of staged IDs for this branch. With files, `requestId` is required, `content` can be
   an empty string, and operator commands are rejected before taking effect. The normal `202 { submissionId }`
   acknowledges admission, not placement. Reuse the request ID only to retry the same send. The prefixes
-  `aipatty:peer:` and `aipatty:schedule:` are reserved; this route cannot supply peer sender metadata. The content
+  `aipatty:peer:`, `aipatty:schedule:`, `aipatty:delegation:`, and `aipatty:operator-route:` are reserved; this
+  route cannot supply sender metadata. The content
   `/upgrade` starts an [upgrade](#upgrade) instead: `202 { "upgrade": "started" }`, or 409 when the server
   is busy or not a managed install. `/connect`, `/connect <id>` and `/disconnect <id>` return `202 { notice }`
   without a model turn. App mutations are refused with 409 while the branch is busy.
+- `POST /api/conversations/:id/route-message` is the browser's private mention admission route. It accepts
+  `{ destination, content, requestId, expectedTitle? }`: a numeric destination, plain text, and 32 lowercase hex
+  digits as a request ID. The path identifies the source. `expectedTitle` can only reject a changed or ambiguous
+  title on that ID; it never finds another recipient. `202 { destination, submissionId }` acknowledges durable
+  admission. Matching retries return the original receipt even after a restart; reusing the source's request ID for
+  different content, title precondition, or destination is a conflict. No attachments, command dispatch, or sender
+  fields are accepted.
 - `GET /api/schedules` returns `{ branches }`: for each non-archived branch with pending schedules its `id`,
   `title`, `count`, earliest `dueAt` and `late`, sorted by `dueAt`. `GET /api/conversations/:id/schedules` returns
   `{ jobs }`: pending schedules by next run, then up to 20 recent outcomes. Each has `id`, `branchId`, `content`,

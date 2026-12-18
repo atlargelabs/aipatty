@@ -18,22 +18,24 @@ import { join } from "node:path";
 import { accountsApp } from "./apps/accounts/index.ts";
 import { appId, type ConnectedApp, type OpenApp } from "./apps/app.ts";
 import { gymApp } from "./apps/gym/index.ts";
-import { BranchDoc, ROOT_TITLE, thinkingLevels, validTitle, type ArchiveOutcome, type BranchInfo, type BranchState, type SearchMatch } from "./branches.ts";
+import { BranchDoc, branchTitle, thinkingLevels, validTitle, type ArchiveOutcome, type BranchInfo, type BranchState, type SearchMatch } from "./branches.ts";
 import type { Config } from "./config.ts";
 import { cancelDelegation, DelegationDoc, delegationId, delegationRecord, delegationRequestPrefix, delegationView,
   finishDelegation, listDelegations, observeDelegations, reportDelegation } from "./delegations.ts";
 import { HttpError } from "./http.ts";
 import { ownDataDir } from "./ownership.ts";
 import { openModels } from "./models.ts";
+import { assertRouteTitle, OperatorRouteDoc, operatorRoutePrefix, routeDigest } from "./operator-route.ts";
 import { openPages, type Pages } from "./pages/index.ts";
-import { branchIdentity, branchInput, branchRole, peerDraft, PeerCallDoc, peerMessage, peerRequestPrefix, quoteNonPeerDraft, type PeerBirth, type PeerDelivery } from "./peers.ts";
+import { branchIdentity, branchInput, branchRole, operatorRouteDraft, peerDraft, PeerCallDoc, peerMessage, peerRequestPrefix, quoteNonPeerDraft,
+  type PeerBirth, type PeerDelivery } from "./peers.ts";
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, promptAttribution, transcriptText, usageCost, type AppCommand } from "./protocol.ts";
 import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, hasPendingBranchSchedules, listSchedules, scheduleChatList, scheduleRequestPrefix,
   scheduleSummary, scheduleTaskKind, scheduling, type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
 } from "./schedules.ts";
-import type { Delegation, DelegationReport, Schedule } from "./web/shared.ts";
+import { operatorRouteReceiptKind, type Delegation, type DelegationReport, type OperatorRoute, type Schedule } from "./web/shared.ts";
 import { queued, treeExtension } from "./tools.ts";
 import { latestMessageReader } from "./transcript.ts";
 import { Uploads, uploadsExtension } from "./uploads.ts";
@@ -95,6 +97,7 @@ export interface AgentHost {
   newBranch(title: unknown, role?: unknown): Promise<BranchInfo>;
   createToolBranch(call: ToolExecutionApi, options: { title: string; role?: string; fork?: { from?: number; at?: number }; delegateMessage?: string }, context: Context): Promise<PeerBirth>;
   sendPeer(call: ToolExecutionApi, destination: number, body: string, context: Context): Promise<PeerDelivery>;
+  routeOperator(source: ConversationId, route: OperatorRoute): Promise<{ destination: number; submissionId: SubmissionId }>;
   delegate(parent: ConversationId, destination: number, message: unknown,
     options?: { context?: Context; call?: ToolExecutionApi; requestId?: string }): Promise<Delegation>;
   reportDelegation(call: ToolExecutionApi, id: string, result: DelegationReport, context: Context): Promise<Delegation>;
@@ -445,14 +448,15 @@ async function openOwnedHost(config: Config, {
         console.error(`Run failed (submission ${result.id}): ${failureText(result.reason, result.detail)}`);
       }, () => {});
     };
-    const findSubmission = (id: SubmissionId, origin: "scheduled" | "peer" | "delegation") => harness.submission(id, ctx).then(submission => {
+    type AdmissionOrigin = "scheduled" | "peer" | "delegation" | "operator route";
+    const findSubmission = (id: SubmissionId, origin: AdmissionOrigin) => harness.submission(id, ctx).then(submission => {
       if (!submission && !harnessClosing) console.error(`Could not observe ${origin} submission ${id}: not found`);
       return submission;
     }, (error: unknown) => {
       // Log the error type, not its message, stack or cause, which can include local data.
       if (!harnessClosing) console.error(`Could not observe ${origin} submission ${id}: ${error instanceof Error ? error.name : typeof error}`);
     });
-    const observeAdmission = (id: SubmissionId, origin: "scheduled" | "peer" | "delegation") => {
+    const observeAdmission = (id: SubmissionId, origin: AdmissionOrigin) => {
       void findSubmission(id, origin).then(submission => { if (submission) logFailure(submission); });
     };
     const startupAdmitted = await Promise.all(startupSubmissions.flatMap(({ conversationId, id, requestId }) => {
@@ -460,6 +464,7 @@ async function openOwnedHost(config: Config, {
       if (requestId?.startsWith(scheduleRequestPrefix)) return [findSubmission(id, "scheduled")];
       if (requestId?.startsWith(peerRequestPrefix)) return [findSubmission(id, "peer")];
       if (requestId?.startsWith(delegationRequestPrefix)) return [findSubmission(id, "delegation")];
+      if (requestId?.startsWith(operatorRoutePrefix)) return [findSubmission(id, "operator route")];
       return [];
     }));
     const resumeStartupWork = () => {
@@ -496,8 +501,9 @@ async function openOwnedHost(config: Config, {
     }
     async function peerRefusal(tx: Tx, sender: ConversationId, destination: number, target: Conversation | undefined, failure?: string) {
       if (destination === sender) return "Cannot send to the calling branch";
-      if (!target) return `No branch ${destination}. Call list_branches for the IDs.`;
-      if ((await tx.doc(BranchDoc, target.id)).archived) return `Branch ${target.id} is archived`;
+      const record = target && await tx.conversation(target.id);
+      if (!record || record.owner) return `No branch ${destination}. Call list_branches for the IDs.`;
+      if ((await tx.doc(BranchDoc, record.id)).archived) return `Branch ${record.id} is archived`;
       return failure;
     }
     const recoveryListeners = new Set<() => void>();
@@ -507,7 +513,7 @@ async function openOwnedHost(config: Config, {
       ]);
       return {
         id: target.id,
-        title: doc?.title || (target.id === ROOT_CONVERSATION_ID ? ROOT_TITLE : `Branch ${target.id}`),
+        title: branchTitle(target.id, doc),
         ...(doc?.role ? { role: doc.role } : {}),
         ...(doc?.archived ? { archived: true as const } : {}),
         parent: record?.parent ? { id: record.parent.conversationId, at: record.parent.at } : null,
@@ -834,6 +840,36 @@ async function openOwnedHost(config: Config, {
           }, context);
           if ("submissionId" in delivery) observeAdmission(delivery.submissionId, "peer");
           return delivery;
+        });
+      },
+      routeOperator(source, { destination, content, requestId, expectedTitle }) {
+        const key = `${source}:${requestId}`;
+        const digest = routeDigest(content, expectedTitle);
+        return deliverTo(source, destination, ctx, async (target, gate) => {
+          const { submissionId, fresh } = await harness.commit(async tx => {
+            const sender = await tx.conversation(source);
+            if (!sender || sender.owner) throw new HttpError(404, "No source conversation branch");
+            const receipt = await tx.doc(OperatorRouteDoc, key, null);
+            const prior = receipt.accepted;
+            if (prior) {
+              if (prior.destination !== destination || prior.digest !== digest) {
+                throw new HttpError(409, "That send request ID already belongs to a different branch or message. Check the source transcript.");
+              }
+              // A replay reads the original receipt even after archive or model changes. It cannot admit more work.
+              return { submissionId: prior.submissionId, fresh: false };
+            }
+            if ((await tx.doc(BranchDoc, source)).archived) throw new HttpError(409, `Source branch #${source} is archived`);
+            const failure = await peerRefusal(tx, source, destination, target, gate);
+            if (failure || !target) throw new HttpError(409, failure!);
+            if (expectedTitle !== undefined) await assertRouteTitle(tx, target.id, expectedTitle);
+            const submissionId = await target.admit(tx, operatorRouteDraft(operatorRoutePrefix + key, { sourceBranch: source, body: content }));
+            // Same commit as admission, with no model payload or source turn.
+            await tx.appendEntry(source, { kind: operatorRouteReceiptKind, data: { destination, text: content } });
+            receipt.accepted = { destination, submissionId, digest };
+            return { submissionId, fresh: true };
+          }, ctx);
+          if (fresh) observeAdmission(submissionId, "operator route");
+          return { destination, submissionId };
         });
       },
       delegate(parent, destination, message, { context = ctx, call, requestId } = {}) {
