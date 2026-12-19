@@ -12,7 +12,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { appIdSource } from "./apps/app.ts";
 import { pagePathPattern, pagesPath, pagesPreviewScript } from "./pages/shared.ts";
 import { brandStylePath } from "./web/brand.ts";
-import { branchRoleHelp, maxBranchRole } from "./web/shared.ts";
+import { branchRoleHelp, maxBranchRole, scheduleMaxCount } from "./web/shared.ts";
 
 const appRootPathPattern = new RegExp(`^/apps/${appIdSource}/?$`);
 const markdownScriptPath = "/markdown-it.js";
@@ -150,28 +150,52 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
       <form id="schedule-edit-form">
         <fieldset id="schedule-edit-fields" aria-labelledby="schedule-editor-heading">
           <label>Scheduled prompt <textarea id="schedule-edit-prompt" rows="4" required></textarea></label>
-          <label>Repeat
-            <select id="schedule-edit-pattern">
-              <option value="once">One time</option><option value="daily">Daily</option>
-              <option value="weekdays">Weekdays (Mon–Fri)</option><option value="weekly">Weekly</option>
-            </select>
-          </label>
-          <label id="schedule-edit-local-field">Date and time <input id="schedule-edit-local" type="datetime-local" required></label>
-          <div id="schedule-edit-recurrence" hidden>
-            <label id="schedule-edit-weekday-field">Day of week
-              <select id="schedule-edit-weekday" required>
-                <option value="">Choose a day</option>
+          <div id="schedule-edit-calendar">
+            <label>Repeat
+              <select id="schedule-edit-pattern">
+                <option value="once">One time</option><option value="daily">Daily</option>
+                <option value="weekdays">Weekdays (Mon–Fri)</option><option value="weekly">Weekly</option>
               </select>
             </label>
-            <label>Time <input id="schedule-edit-clock" type="time" required></label>
-            <label>Start date (optional) <input id="schedule-edit-start" type="date"></label>
-            <p class="schedule-help">A run that is missed or more than a minute late is skipped, not made up.</p>
+            <label id="schedule-edit-local-field">Date and time <input id="schedule-edit-local" type="datetime-local" required></label>
+            <div id="schedule-edit-recurrence" hidden>
+              <label id="schedule-edit-weekday-field">Day of week
+                <select id="schedule-edit-weekday" required>
+                  <option value="">Choose a day</option>
+                </select>
+              </label>
+              <label>Time <input id="schedule-edit-clock" type="time" required></label>
+              <label>Start date (optional) <input id="schedule-edit-start" type="date"></label>
+              <p class="schedule-help">A run that is missed or more than a minute late is skipped, not made up.</p>
+            </div>
+          </div>
+          <div id="schedule-edit-messages" hidden>
+            <label>Message trigger
+              <select id="schedule-edit-message-kind"><option value="after">Once, after</option><option value="every">Every</option></select>
+            </label>
+            <label>Message count
+              <input id="schedule-edit-message-count" type="number" min="1" max="${scheduleMaxCount}" step="1" inputmode="numeric" required aria-describedby="schedule-edit-count-help">
+              <small id="schedule-edit-count-help">Counts new saved user and assistant messages in this branch. Changing the count restarts counting from zero and drops any occurrence waiting to post.</small>
+            </label>
           </div>
           <label>Time zone
             <input id="schedule-edit-zone" type="text" aria-describedby="schedule-edit-zone-help" required spellcheck="false">
             <small id="schedule-edit-zone-help">Use a name like America/New_York, or UTC.</small>
           </label>
-          <p class="schedule-help">Changing only the prompt keeps the next run as shown, even if overdue. Prompts already queued or posted don’t change.</p>
+          <div id="schedule-edit-end" hidden>
+            <label>Deadline (optional)
+              <input id="schedule-edit-deadline" type="datetime-local" aria-describedby="schedule-edit-deadline-help schedule-edit-current-deadline">
+              <small id="schedule-edit-deadline-help">A new deadline uses the schedule’s time zone. An unchanged deadline keeps its original time zone.</small>
+            </label>
+            <p class="schedule-state" id="schedule-edit-current-deadline" hidden></p>
+            <button id="schedule-edit-clear-deadline" type="button">Clear deadline</button>
+            <label>Stop after total deliveries (optional)
+              <input id="schedule-edit-deliveries" type="number" min="1" max="${scheduleMaxCount}" step="1" inputmode="numeric" aria-describedby="schedule-edit-delivered">
+            </label>
+            <p class="schedule-state" id="schedule-edit-delivered" hidden></p>
+          </div>
+          <p id="schedule-edit-remove-end" class="schedule-help" hidden>Saving as a one-time schedule removes its end conditions.</p>
+          <p id="schedule-edit-prompt-help" class="schedule-help"></p>
         </fieldset>
         <p id="schedule-edit-status" role="status"></p>
         <div class="schedule-edit-actions">

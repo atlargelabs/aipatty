@@ -420,44 +420,56 @@ process to exit before starting another one on the same data directory. With a L
 
 ## Scheduled prompts
 
-Ask in the branch that should receive the prompt: “In 10 minutes, ask me to review the garden plan”, “Tomorrow at
-4 p.m. New York time, check the seed inventory”, or “Every weekday at 9 a.m., review the plan”. The assistant
-saves and arms the schedule in the same turn, without asking you to confirm, and replies with its ID and next run.
-It asks first only when the prompt, date or time is unclear.
+Ask in the branch that should receive the prompt: “In 10 minutes, ask me to review the garden plan”, “Every
+weekday at 9 a.m., review the plan”, “After 10 more messages, check the assumptions”, or “Every 50 messages,
+review the open questions”. The assistant arms the schedule in the same turn and returns its ID and either the
+next clock slot or the message progress. Scheduled inputs are text only (no attachments or slash commands) and
+are labelled **Scheduled prompt** in the browser, CLI and branch reads.
 
-- **Times** are local wall-clock times to the minute. Name an IANA zone such as `America/New_York`, or `UTC`;
-  without one the server's own zone is used. The first run must be in the future and within 366 days.
-- **Series** run daily, Monday to Friday (not holiday-aware), or weekly on one named day.
-- **A scheduled prompt runs as a normal turn**, labelled **Scheduled prompt** in the browser, the CLI and branch
-  reads. It queues behind a busy turn and never steers one. Like any turn it can use the tools, including scheduling
-  more prompts.
-- **Text only:** no attachments, and no `/upgrade`, `/connect` or `/disconnect`.
+**Clock schedules** start normal turns, not steering inputs. The first slot must be in the future within 366
+days. A one-shot waits for the server and branch model, however late. A series runs daily, on weekdays (no
+holiday calendar), or weekly on a named day. It never backfills slots that were missed by more than a minute,
+couldn't be taken, or already had a previous occurrence waiting. An unbounded clock prompt admitted during work
+queues normally. A clock series with an end condition holds at most one on-time slot outside the inbox while
+busy; it can start a turn once the branch is idle and the slot is still eligible. It keeps the text captured
+when it became due. Abort or cancellation discards that held slot. Neither cancellation nor edits withdraw a
+prompt already admitted to the ordinary inbox.
 
-To check or change a schedule, open **Schedules** in the branch sidebar (the branch drawer on a phone). It lists
-the branches with pending prompts, overdue first. The branch name opens that conversation; **Manage** opens its
-schedules without leaving the current chat, and **⋯ → Schedules** does the same for the current branch. Both work
-while a branch is busy. **Edit** changes the prompt, date and time, zone or repeat pattern under the same ID;
-changing only the prompt keeps the next run as it is, even if overdue. **Cancel** stops future runs. You can also
-ask in chat: “List my schedules” or “Cancel schedule #123”.
+**Message schedules only remind work that would proceed anyway.** They can add one waiting nudge at an actual
+model request boundary, including before the first request of a new turn or after tools if the work continues.
+They never open a turn or ask for a separate answer. An idle, blocked, or already-answered branch (even one
+still doing cleanup) keeps the reminder due until real work resumes. Partial count and the single waiting
+occurrence survive stop, natural completion, and restart. “Every N” uses fixed `N`, `2N`, `3N`, … message
+milestones from the counting start; extra milestones reached while waiting coalesce without a catch-up burst.
 
-The dialog also shows recent outcomes: queued, submitted, skipped, cancelled or failed. These describe the
-prompt reaching the chat, not the reply.
+- Counting starts at the saved history tail when the schedule is created or its interval changes. The request
+  and the Assistant entry that called the creating tool are already saved and don't count. A later saved
+  confirmation does count.
+- Each new committed User or Assistant message on that branch counts once, including a file-only input, a
+  placed sourced branch message, and an Assistant reply that calls one or several tools. The tool calls aren't
+  separate messages; tool results, failed or aborted partial replies, system entries, resets and compactions,
+  and the scheduled inputs themselves don't count. Rewinds don't subtract or recount saved messages. Forks
+  neither inherit schedules nor count inherited messages toward their own schedules.
 
-What is not handled, as decisions:
+**Recurring schedules** can end at a local **deadline**, **after N deliveries**, or at whichever comes first.
+They repeat indefinitely by default. Clock times and deadlines use an IANA zone (e.g. `America/New_York` or
+`UTC`), defaulting to the server zone when created. Spring gaps move forward by the gap; autumn repeats use the
+first pass. At the deadline even a waiting occurrence expires. The delivery limit counts durable placement in
+chat, whether or not the work answers. A missed, expired or withdrawn slot does not count. Ending a series
+never stops or undoes a placed prompt.
 
-- **A one-time prompt runs once, however late.** If the server was down or the branch's model unavailable, it
-  queues when that ends.
-- **A series never catches up.** A run more than a minute late, one the server cannot take, or one whose previous
-  run is still queued is skipped.
-- **Clock changes:** a local time skipped by a spring clock change runs an hour later that day. A time that
-  occurs twice in autumn runs once, on its first pass.
-- **Edits and cancellation affect future runs only.** A prompt already queued or in the transcript follows the
-  normal **Abort** rules.
-- **Manual Archive cancels pending schedules.** `archive_branches` in chat instead refuses branches with pending
-  schedules. Forks never inherit schedules.
-- **A failed schedule has no further runs.** The dialog names the task to look up in the server log; ask for the
-  schedule again in chat.
-- No OS wake, and no notifications outside the conversation.
+Open **Schedules** in the sidebar (or phone drawer). The branch name opens that conversation; **Manage** opens
+its schedules without leaving the current chat, and **⋯ → Schedules** opens the current branch's list. **Edit**
+keeps the same ID. Prompt and end changes keep the count progress, delivery total and unchanged deadline.
+Changing the message interval starts the count over and discards a waiting milestone; switching between a clock
+and message trigger requires a new schedule in chat. **Cancel** stops future occurrences. You can also ask in
+chat: “List my schedules” or “Cancel schedule #123”.
+
+Recent outcomes include **Disabled** (deadline or delivery limit reached, with the delivery total), separately
+from **Cancelled** and **Failed**. A disabled schedule has no re-enable action and doesn't count against pending
+limits or block archive. Manual **Archive** cancels pending schedules; `archive_branches` in chat refuses them.
+For **Failed**, look up the task ID from the dialog in the server log before creating a replacement. There is no
+OS wake or notification outside the conversation.
 
 ## Connected apps: Gym
 
@@ -607,17 +619,24 @@ loopback; access to the HTTPS URL is controlled by your tailnet policy. Do not u
   admission. Matching retries return the original receipt even after a restart; reusing the source's request ID for
   different content, title precondition, or destination is a conflict. No attachments, command dispatch, or sender
   fields are accepted.
-- `GET /api/schedules` returns `{ branches }`: for each non-archived branch with pending schedules its `id`,
-  `title`, `count`, earliest `dueAt` and `late`, sorted by `dueAt`. `GET /api/conversations/:id/schedules` returns
-  `{ jobs }`: pending schedules by next run, then up to 20 recent outcomes. Each has `id`, `branchId`, `content`,
-  `dueAt` (epoch milliseconds), `zone`, `status` and `late`. A series also has `recurrence`, its pattern in words
-  as `displayTime`, and its last slot as `last`. A pending one has `edit: { revision, local }`.
-- `PATCH /api/conversations/:id/schedules/:jobId` takes `{ revision, content?, time? }`, where `time` is
-  `{ kind: "local", local: "YYYY-MM-DDTHH:mm", zone? }` or `{ kind: "recurring", pattern, time, zone?, weekday?,
-  startDate? }`, and returns the updated schedule. An unchanged `time` keeps the due instant. `409` means the
-  revision is stale or the schedule is no longer pending. `DELETE` on the same URL cancels future runs. There is no
-  creation endpoint: schedules are made in chat, with prompts up to 8 KiB and at most 20 pending per branch and
-  100 in total.
+- `GET /api/schedules` returns `{ branches }`: each non-archived branch with pending schedules has `id`, `title`,
+  `count`, `late`, `messageCount` if any, and `dueAt` if it has a clock schedule. Branches sort by earliest clock
+  time, then message-only branches by ID. `GET /api/conversations/:id/schedules` returns `{ jobs }` with pending
+  schedules, then recent outcomes. Clock jobs retain `dueAt` (epoch milliseconds), `zone`, `status`, `late` and,
+  for series, `recurrence`, `displayTime` and `last`. A held clock slot has `waitingSince`. Message jobs omit
+  `dueAt` and have `messages: { kind, count, remaining, waiting }`. Recurring jobs can include `end` (resolved
+  `deadline: { at, local, zone, display }` and/or `deliveries`), `delivered`, and `disabled: { at, reason }`.
+  While editable, `edit` contains `revision` and, for clock jobs only, the current `local` time.
+- `PATCH /api/conversations/:id/schedules/:jobId` takes `{ revision, content?, time?, messages?, end? }`.
+  `time` is unchanged: `{ kind: "local", local: "YYYY-MM-DDTHH:mm", zone? }` or `{ kind: "recurring", pattern,
+  time, zone?, weekday?, startDate? }`. An unchanged `time` keeps the due instant. A message trigger is
+  `{ kind: "after" | "every", count, zone? }`. Use only the existing trigger type. A nonempty
+  `end: { deadline?: "YYYY-MM-DDTHH:mm", deliveries?: positiveInteger }` replaces end conditions on a series;
+  omitting `end` keeps them, and `end: null` clears them. An unchanged deadline retains its resolved instant and
+  zone, even if a different zone was set for future edits. `409` means the revision or state no longer permits
+  the edit. `DELETE` on the same URL cancels future runs. There is no creation endpoint: the chat tool
+  `schedule_prompt` accepts exactly one of `time` (also supports relative minutes) and `messages`, plus text
+  `content` and optional recurring `end`. Limits are 8 KiB of text, 20 pending per branch and 100 total.
 - `/api/conversations/:id/attachments` requires `X-Aipatty-Attachment: 1` and does not enable CORS.
   `POST` takes a raw `application/octet-stream` body and `X-Aipatty-Filename` (a percent-encoded UTF-8 label),
   returning `201 { id, name, size }`. `DELETE /attachments/:fileId` discards an unadmitted upload from this

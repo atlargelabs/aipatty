@@ -25,15 +25,17 @@ export const scheduleHorizonMs = 366 * 24 * 60 * 60 * 1000;
 // Persisted weekday numbers match ISO dayOfWeek: Monday = 1, Sunday = 7.
 export const scheduleWeekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 
+export const scheduleMaxCount = Number.MAX_SAFE_INTEGER;
+export type ScheduleMessages = { kind: "after" | "every"; count: number };
 export type Schedule = {
   id: number;
   branchId: number;
   content: string;
-  /** The next run, or the only one: epoch milliseconds on a whole minute. */
-  dueAt: number;
+  /** The next clock slot, or the only one. Message schedules have no wall-clock slot. */
+  dueAt?: number;
   /** The IANA zone its local times are in. */
   zone: string;
-  status: "pending" | "queued" | "submitted" | "not_posted" | "cancelled" | "failed";
+  status: "pending" | "queued" | "submitted" | "not_posted" | "cancelled" | "disabled" | "failed";
   late: boolean;
   admittedAt?: number;
   cancelledAt?: number;
@@ -41,20 +43,35 @@ export type Schedule = {
   entryId?: number;
   unanswered?: boolean;
   taskId?: number;
-  /** A series' pattern in words. */
+  /** A timed series' pattern in words. */
   displayTime?: string;
-  /** Present while editable: `local` is `dueAt` in `zone`, as `YYYY-MM-DDTHH:mm`. */
-  edit?: { revision: string; local: string };
+  /** Present while editable: `local`, for a timed schedule, is `dueAt` in `zone`. */
+  edit?: { revision: string; local?: string };
   recurrence?: { pattern: "daily" | "weekdays" | "weekly"; weekday?: number; time: string; zone: string; startDate?: string };
+  messages?: ScheduleMessages & { remaining: number; waiting: boolean };
+  end?: { deadline?: { at: number; local: string; zone: string; display: string }; deliveries?: number };
+  delivered?: number;
+  disabled?: { at: number; reason: "deadline" | "delivery_limit" };
+  /** Deadline-/limit-bound clock slot held outside Durable's input queue until it can be placed. */
+  waitingSince?: number;
   last?: {
-    dueAt: number;
+    dueAt?: number;
+    placedAt?: number;
+    entryId?: number;
     status: "queued" | "submitted" | "not_posted" | "skipped_late" | "skipped_unavailable" | "skipped_queued";
     admittedAt?: number;
     unanswered?: boolean;
   };
 };
 
-export type ScheduleSummary = { id: number; title: string; count: number; dueAt: number; late: boolean };
+export function isScheduleSeries(schedule: { messages?: ScheduleMessages; recurrence?: Schedule["recurrence"] }) {
+  return schedule.messages?.kind === "every" || schedule.recurrence !== undefined;
+}
+
+export type ScheduleSummary = { id: number; title: string; count: number; dueAt?: number; late: boolean; messageCount?: number };
+type ScheduleOrder = { id: number; waitingSince?: number; dueAt?: number };
+export const scheduleOrder = (a: ScheduleOrder, b: ScheduleOrder) =>
+  (a.waitingSince ?? a.dueAt ?? Infinity) - (b.waitingSince ?? b.dueAt ?? Infinity) || a.id - b.id;
 
 /** Undefined means invalid; the empty string explicitly clears the role. Allow joiners used in scripts and emoji. */
 export function validBranchRole(value: unknown): string | undefined {
