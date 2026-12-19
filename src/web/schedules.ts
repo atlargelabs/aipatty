@@ -356,7 +356,9 @@ export function scheduleControls({ api, current, followBranch }: {
     delivered.hidden = job.delivered === undefined;
     showTimingFields(job);
     prompt.value = job.content;
-    $("schedule-edit-prompt-help").textContent = `Changing only the prompt keeps ${job.messages ? "the current count progress" : "the next run as shown, even if overdue"}. Prompts already queued or posted don’t change.`;
+    $("schedule-edit-prompt-help").textContent = job.waitingSince !== undefined
+      ? "Changing the prompt applies to later slots. The waiting slot keeps its original prompt; cancelling the series discards it."
+      : `Changing only the prompt keeps ${job.messages ? "the current count progress" : "the next run as shown, even if overdue"}. Prompts already queued or posted don’t change.`;
     feedback.textContent = "";
     $("schedule-editor-heading").textContent = `Edit ${series(job) ? "series" : "schedule"} #${job.id}`;
     $("schedule-editor-branch").textContent = $("schedules-branch").textContent;

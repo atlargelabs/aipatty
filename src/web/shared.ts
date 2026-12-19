@@ -69,8 +69,9 @@ export function isScheduleSeries(schedule: { messages?: ScheduleMessages; recurr
 }
 
 export type ScheduleSummary = { id: number; title: string; count: number; dueAt?: number; late: boolean; messageCount?: number };
-export const scheduleOrder = (a: { dueAt?: number; id: number }, b: { dueAt?: number; id: number }) =>
-  (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || a.id - b.id;
+type ScheduleOrder = { id: number; waitingSince?: number; dueAt?: number };
+export const scheduleOrder = (a: ScheduleOrder, b: ScheduleOrder) =>
+  (a.waitingSince ?? a.dueAt ?? Infinity) - (b.waitingSince ?? b.dueAt ?? Infinity) || a.id - b.id;
 
 /** Undefined means invalid; the empty string explicitly clears the role. Allow joiners used in scripts and emoji. */
 export function validBranchRole(value: unknown): string | undefined {

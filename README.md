@@ -431,8 +431,9 @@ days. A one-shot waits for the server and branch model, however late. A series r
 holiday calendar), or weekly on a named day. It never backfills slots that were missed by more than a minute,
 couldn't be taken, or already had a previous occurrence waiting. An unbounded clock prompt admitted during work
 queues normally. A clock series with an end condition holds at most one on-time slot outside the inbox while
-busy; it can start a turn once the branch is idle and the slot is still eligible. Abort or cancellation discards
-that held slot. Neither cancellation nor edits withdraw a prompt already admitted to the ordinary inbox.
+busy; it can start a turn once the branch is idle and the slot is still eligible. It keeps the text captured
+when it became due. Abort or cancellation discards that held slot. Neither cancellation nor edits withdraw a
+prompt already admitted to the ordinary inbox.
 
 **Message schedules only remind work that would proceed anyway.** They can add one waiting nudge at an actual
 model request boundary, including before the first request of a new turn or after tools if the work continues.

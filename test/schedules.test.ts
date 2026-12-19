@@ -1653,13 +1653,17 @@ test("a held clock slot posts on idle without waiting for its retry timer and in
   await time.armed(dueAt);
   time.to(dueAt);
   const waiting = await until(() => readJob(host, root, id), job => job.waitingSince === dueAt);
+  const later = await schedule(root, "Later fixture", dueAt + 2 * minute);
+  assert.deepEqual((await host.listSchedules(root)).jobs.map(job => job.id), [id, later.id], "sort by the held slot, not tomorrow's time");
+  const edited = await host.editSchedule(root, id, { revision: waiting.edit!.revision, content: "Future slots only" });
   const placementTime = dueAt + 5_000;
   time.to(placementTime); // The retry timer has not fired and the next clock slot is tomorrow.
   held.release();
   const placed = await until(() => readJob(host, root, id), job => job.delivered === 1);
   assert.equal(placed.last?.admittedAt, placementTime);
   assert.equal(placed.waitingSince, undefined);
-  await assert.rejects(host.editSchedule(root, id, { revision: waiting.edit!.revision, end: { deliveries: 4 } }), /changed or ran/);
+  assert.equal(messageText((await scheduled(root))[0].model![0]), "Post when idle");
+  await assert.rejects(host.editSchedule(root, id, { revision: edited.edit!.revision, end: { deliveries: 4 } }), /changed or ran/);
   await root.waitForIdle(ctx);
   time.to(deadline);
   await host.harness.waitForTask(id, ctx);
