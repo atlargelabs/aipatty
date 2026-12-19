@@ -4,7 +4,7 @@
  */
 import type { ScheduleEditTime } from "../schedule-time.ts";
 import type { SchedulePatch } from "../schedule-triggers.ts";
-import { scheduleWeekdays, type Schedule, type ScheduleSummary } from "./shared.ts";
+import { isScheduleSeries as series, scheduleWeekdays, type Schedule, type ScheduleSummary } from "./shared.ts";
 
 type Api = <T>(path: string, options?: { method?: "DELETE" | "PATCH"; body?: SchedulePatch; signal?: AbortSignal }) => Promise<T>;
 type Draft = Omit<SchedulePatch, "revision">;
@@ -14,7 +14,6 @@ const schedulesPath = (id: number) => `/api/conversations/${id}/schedules`;
 const bounded = () => ({ signal: AbortSignal.timeout(8_000) });
 const pollMs = 5_000;
 
-const series = (job: Schedule) => !!job.recurrence || job.messages?.kind === "every";
 const messageCount = (count: number) => `${count} ${count === 1 ? "message" : "messages"}`;
 
 function time(at: number, zone?: string, display?: string): HTMLTimeElement {

@@ -10,9 +10,9 @@ import { BranchDoc, ROOT_TITLE, type BranchState } from "./branches.ts";
 import { HttpError } from "./http.ts";
 import { quoteNonPeerDraft } from "./peers.ts";
 import { displayInstant, displayPattern, localTime, nextOccurrence, resolveEditedTime, resolveScheduleTime, serverZone } from "./schedule-time.ts";
-import { createSchema, editSchema, isSeries, messageTrigger, resolveEnd, type End, type ScheduleArgs, type SchedulePatch } from "./schedule-triggers.ts";
+import { createSchema, editSchema, messageTrigger, resolveEnd, type End, type ScheduleArgs, type SchedulePatch } from "./schedule-triggers.ts";
 import { queued, strictArguments } from "./tools.ts";
-import { scheduledEntryKind, scheduledPromptBytes, scheduleOrder, type Schedule, type ScheduleMessages, type ScheduleSummary } from "./web/shared.ts";
+import { isScheduleSeries, scheduledEntryKind, scheduledPromptBytes, scheduleOrder, type Schedule, type ScheduleMessages, type ScheduleSummary } from "./web/shared.ts";
 
 export type { SchedulePatch } from "./schedule-triggers.ts";
 
@@ -157,7 +157,9 @@ async function wake(tx: Tx, job: Job, branch: Conversation, gate: DispatchGate, 
     if (now < next) return wait(next);
     if (gate !== "ready" || priorQueued) return wait(now + retryMs);
     settle(doc, job.id);
-    return { state: terminal(now), submitted: await admit(content, next) };
+    const submitted = await admit(content, next);
+    if (source.delivered !== undefined) source.uncredited = submitted; // A former series keeps its placement total.
+    return { state: terminal(now), submitted };
   }
   let dueAt = held?.dueAt ?? next;
   // After downtime, look forward from the on-time window, never through a backlog of old slots.
@@ -175,7 +177,7 @@ async function wake(tx: Tx, job: Job, branch: Conversation, gate: DispatchGate, 
     disable(source, doc, job.id, "delivery_limit", now);
     return { state: terminal() };
   }
-  if (!held && now < dueAt) return wait(dueAt);
+  if (now < dueAt) return wait(dueAt); // Also true of a held slot after a backward clock jump.
   if (held && (gate !== "ready" || !canPlace)) return wait(now + retryMs);
   source.nextDueAt = held && next > now ? next : nextOccurrence(rule, now);
   if (existing) {
@@ -222,7 +224,8 @@ async function firstHeldClockSlot(tx: Tx, branch: ConversationId, now: number) {
   let first: { job: Job; dueAt: number } | undefined;
   for await (const job of outstandingJobs(tx, doc)) {
     const source = await tx.doc(Source, job.input.key, null);
-    if (source.held && isPending(job, source) && !cutoffReached(job, source, now) && (!first || source.held.dueAt < first.dueAt)) {
+    if (source.held && source.held.dueAt <= now && isPending(job, source) && !cutoffReached(job, source, now)
+      && (!first || source.held.dueAt < first.dueAt)) {
       first = { job, dueAt: source.held.dueAt };
     }
   }
@@ -336,8 +339,8 @@ function describe(id: TaskId, branchId: ConversationId, { content, zone, recurre
   const deadline = end?.deadline;
   return { id, branchId, content, zone, ...(dueAt === undefined ? {} : { dueAt }),
     ...(recurrence ? { recurrence: { ...recurrence }, displayTime: displayPattern(recurrence) } : {}),
-    ...(messages ? { messages: { ...messages, remaining: source.progress?.due === undefined ? source.progress?.remaining ?? messages.count : 0,
-      waiting: source.progress?.due !== undefined } } : {}),
+    ...(messages ? { messages: { ...messages, remaining: source.completed || source.progress?.due !== undefined
+      ? 0 : source.progress?.remaining ?? messages.count, waiting: source.progress?.due !== undefined } } : {}),
     ...(end ? { end: { ...(end.deliveries === undefined ? {} : { deliveries: end.deliveries }), ...(deadline ? {
       deadline: { ...deadline, local: localTime(deadline.at, deadline.zone), display: displayInstant(deadline.at, deadline.zone) },
     } : {}) } } : {}),
@@ -352,7 +355,7 @@ export async function createScheduleTask(tx: Tx, task: ScheduleTask, branch: Con
   const source = await tx.doc(Source, input.key, null);
   await settleEnded(tx, doc);
   if (input.messages) source.progress = await armProgress(tx, branch, input.messages.count);
-  if (isSeries(input) || input.messages) source.delivered = 0;
+  if (isScheduleSeries(input) || input.messages) source.delivered = 0;
   const id = await tx.createTask(task, input, { ownership: { kind: "conversation" }, background: true });
   source.id = id;
   doc.outstandingSchedules = [...(doc.outstandingSchedules ?? []), id];
@@ -392,7 +395,7 @@ export function createSchedule(task: ScheduleTask, branch: Conversation, call: S
     validPrompt(args.content);
     if ((args.time === undefined) === (args.messages === undefined)) throw new HttpError(400, "Supply exactly one trigger: time or messages");
     const definition: Definition = { content: args.content, ...(args.messages ? messageTrigger(args.messages) : resolveScheduleTime(args.time!, now)) };
-    const end = resolveEnd(args.end, undefined, definition.zone, isSeries(definition), now);
+    const end = resolveEnd(args.end, undefined, definition.zone, isScheduleSeries(definition), now);
     if (end) definition.end = end;
     let total = 0;
     let local = 0;
@@ -663,7 +666,7 @@ export function editSchedule(task: ScheduleTask, branch: Conversation, id: numbe
     if (recurrence) definition.recurrence = { ...recurrence };
     const messages = messageEdit?.messages ?? old.messages;
     if (messages) definition.messages = { ...messages };
-    const end = resolveEnd(patch.end, old.end, definition.zone, isSeries(definition), now);
+    const end = resolveEnd(patch.end, old.end, definition.zone, isScheduleSeries(definition), now);
     if (end) definition.end = end;
     if (source.held && !recurrence) throw new HttpError(409, "This series has an occurrence waiting to post. Keep it recurring or cancel it.");
     if (end && !old.end && source.lastAdmitted !== undefined && (await tx.submission(source.lastAdmitted.id))?.status === "queued") {
@@ -671,10 +674,19 @@ export function editSchedule(task: ScheduleTask, branch: Conversation, id: numbe
     }
     const countChanged = messages?.count !== old.messages?.count;
     const triggerChanged = countChanged || messages?.kind !== old.messages?.kind || time !== undefined || definition.zone !== old.zone;
-    if (!triggerChanged && content === old.content && JSON.stringify(end) === JSON.stringify(old.end)) return { schedule: current };
+    if (!countChanged && messages) {
+      // The last answer can have committed since the editor read its revision, without changing that
+      // revision. A retained interval should return that progress immediately, without placing a nudge.
+      let upper: EntryId | undefined;
+      do { ({ more: upper } = await advanceMessages(tx, branch.id, doc, now, upper)); } while (upper !== undefined);
+    }
+    if (!triggerChanged && content === old.content && JSON.stringify(end) === JSON.stringify(old.end)) {
+      return { schedule: messages ? await view(tx, job, clock(), true) : current };
+    }
     if (countChanged && messages) source.progress = await armProgress(tx, branch.id, messages.count);
-    if (source.delivered === undefined && (end || isSeries(definition) && !isSeries(old))) {
-      source.delivered = await recoverTimedDeliveries(tx, branch.id, logicalId(job));
+    if (source.delivered === undefined && (end || isScheduleSeries(definition) && !isScheduleSeries(old))) {
+      // A pending clock one-shot with no recurring admission cannot have any placed occurrences.
+      source.delivered = source.lastAdmitted ? await recoverTimedDeliveries(tx, branch.id, logicalId(job)) : 0;
       if (source.lastAdmitted && (await tx.submission(source.lastAdmitted.id))?.status === "queued") source.uncredited = source.lastAdmitted.id;
     }
     const editedAt = clock();

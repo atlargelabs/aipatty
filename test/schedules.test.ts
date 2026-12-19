@@ -1018,7 +1018,7 @@ test("an edit can turn a one-shot into a series and back under the same ID, in a
   assert.ok(once.dueAt !== undefined);
   await time.armed(once.dueAt);
   time.to(once.dueAt);
-  await status(host, root, job.id, "submitted");
+  assert.equal((await status(host, root, job.id, "submitted")).delivered, 2, "the final placed one-shot counts after conversion");
   assert.deepEqual((await scheduled(root)).toReversed().map(entry => [entry.data, messageText(entry.model![0])]), [
     [{ scheduleId: job.id, dueAt: series.dueAt }, job.content], [{ scheduleId: job.id, dueAt: once.dueAt }, "One last check"],
   ]);
@@ -1201,7 +1201,8 @@ test("message tool creation starts after its committed call; a one-shot counts a
   const options = { ...time.options, models };
   const config = fauxConfig(await fixture(t));
   const content = "Review six new messages.";
-  faux.setResponses([fauxAssistantMessage("Before creation"), tool("schedule_prompt", { content, messages: { kind: "after", count: 6 } }),
+  faux.setResponses([fauxAssistantMessage("Before creation"), tool("schedule_prompt", { content: "Review the latest messages.",
+    messages: { kind: "after", count: 6 } }),
     fauxAssistantMessage("Confirmation"), fauxAssistantMessage("A completed turn"), held.response]);
   const first = await openHost(config, options);
   let id: number;
@@ -1214,9 +1215,11 @@ test("message tool creation starts after its committed call; a one-shot counts a
     assert.equal(receipt.messageProgress, "6 messages remaining");
     assert.equal(receipt.nextRun, undefined);
     assert.equal(receipt.zone, serverZone);
-    assert.equal((await readJob(first, root, id)).messages?.remaining, 5, "only the confirmation committed after creation");
+    const armed = await readJob(first, root, id);
+    assert.equal(armed.messages?.remaining, 5, "only the confirmation committed after creation");
     await say(first, root, "One new question");
-    assert.equal((await readJob(first, root, id)).messages?.remaining, 3);
+    const edited = await first.editSchedule(root, id, { revision: armed.edit!.revision, content });
+    assert.equal(edited.messages?.remaining, 3, "PATCH includes the final answer without resetting progress");
     const interrupted = await first.submit(root, { type: "input", content: "Stop this turn" });
     await held.entered;
     await first.abort(root);
@@ -1245,6 +1248,7 @@ test("message tool creation starts after its committed call; a one-shot counts a
     const job = await readJob(second, root, id);
     assert.equal(job.status, "submitted");
     assert.equal(job.delivered, 1);
+    assert.deepEqual(job.messages, { kind: "after", count: 6, waiting: false, remaining: 0 });
     assert.equal(job.entryId, (await scheduled(root))[0]?.id);
     assert.equal(faux.state.callCount, 7, "no extra generation for the reminder");
   } finally { await second.close(); }

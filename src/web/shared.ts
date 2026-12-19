@@ -64,6 +64,10 @@ export type Schedule = {
   };
 };
 
+export function isScheduleSeries(schedule: { messages?: ScheduleMessages; recurrence?: Schedule["recurrence"] }) {
+  return schedule.messages?.kind === "every" || schedule.recurrence !== undefined;
+}
+
 export type ScheduleSummary = { id: number; title: string; count: number; dueAt?: number; late: boolean; messageCount?: number };
 export const scheduleOrder = (a: { dueAt?: number; id: number }, b: { dueAt?: number; id: number }) =>
   (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || a.id - b.id;

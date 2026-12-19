@@ -1,7 +1,7 @@
 import { int, lit, obj, oneOf, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { HttpError } from "./http.ts";
 import { localTime, resolveDeadline, scheduleEditTimeSchema, scheduleTimeSchema, zoneName } from "./schedule-time.ts";
-import { scheduleMaxCount, scheduledPromptBytes, type Schedule, type ScheduleMessages } from "./web/shared.ts";
+import { scheduleMaxCount, scheduledPromptBytes, type ScheduleMessages } from "./web/shared.ts";
 
 const messages = obj({ kind: oneOf(["after", "every"], { description: "'after' once, 'every' recurring" }),
   count: int({ minimum: 1, maximum: scheduleMaxCount, description: "Number of new committed messages in this branch" }),
@@ -23,10 +23,6 @@ export type End = { deadline?: { at: number; zone: string }; deliveries?: number
 export function messageTrigger({ kind, count, zone }: NonNullable<ScheduleArgs["messages"]>, defaultZone?: string) {
   if (!Number.isSafeInteger(count) || count < 1) throw new HttpError(400, "Choose a positive whole message count");
   return { messages: { kind, count } satisfies ScheduleMessages, zone: zone === undefined && defaultZone ? defaultZone : zoneName(zone) };
-}
-
-export function isSeries(definition: { messages?: ScheduleMessages; recurrence?: Schedule["recurrence"] }) {
-  return definition.messages?.kind === "every" || definition.recurrence !== undefined;
 }
 
 /** Omitted keeps the old end, null explicitly clears it, an object replaces the conditions. */
