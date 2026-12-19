@@ -30,7 +30,7 @@ const birthFields = {
 const deliveryFields = { branch: branchId, submissionId: opt(submissionId), delegationId: opt(delegationIdSchema), status: opt(str()) };
 const birthResult = obj(deliveryFields);
 
-function strictArguments<S extends Schema>(schema: S) {
+export function strictArguments<S extends Schema>(schema: S) {
   const validator = compile(schema);
   return (args: unknown) => {
     if (!validator.check(args)) throw new Error("Expected the documented argument fields and types, without extra fields");

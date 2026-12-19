@@ -3,29 +3,44 @@
  * import types only, or the other modules in this directory.
  */
 import type { ScheduleEditTime } from "../schedule-time.ts";
+import type { SchedulePatch } from "../schedule-triggers.ts";
 import { scheduleWeekdays, type Schedule, type ScheduleSummary } from "./shared.ts";
 
-type Patch = { revision: string; content: string; time: ScheduleEditTime };
-type Api = <T>(path: string, options?: { method?: "DELETE" | "PATCH"; body?: Patch; signal?: AbortSignal }) => Promise<T>;
+type Api = <T>(path: string, options?: { method?: "DELETE" | "PATCH"; body?: SchedulePatch; signal?: AbortSignal }) => Promise<T>;
+type Draft = Omit<SchedulePatch, "revision">;
 type Branch = { id: number; title: string };
 type Editable = Schedule & { edit: NonNullable<Schedule["edit"]> };
 const schedulesPath = (id: number) => `/api/conversations/${id}/schedules`;
 const bounded = () => ({ signal: AbortSignal.timeout(8_000) });
 const pollMs = 5_000;
 
-function time(at: number, zone?: string): HTMLTimeElement {
+const series = (job: Schedule) => !!job.recurrence || job.messages?.kind === "every";
+const messageCount = (count: number) => `${count} ${count === 1 ? "message" : "messages"}`;
+
+function time(at: number, zone?: string, display?: string): HTMLTimeElement {
   const node = document.createElement("time");
   node.dateTime = new Date(at).toISOString();
-  node.textContent = new Intl.DateTimeFormat(undefined, {
+  node.textContent = display ?? new Intl.DateTimeFormat(undefined, {
     year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "shortOffset", timeZone: zone,
   }).format(at);
   return node;
 }
 
-function label({ status, late, unanswered }: {
+function nextRun(job: Schedule, current = false): (string | Node)[] {
+  if (job.messages) return [job.messages.waiting ? "Count reached · waiting for branch activity"
+    : `${messageCount(job.messages.remaining)} remaining`];
+  if (job.waitingSince !== undefined) {
+    return ["Due since ", time(job.waitingSince, job.zone), " · waiting for the branch to become idle"];
+  }
+  if (job.dueAt === undefined) return [];
+  return [current ? (job.late ? "Current run (overdue): " : "Current next run: ") : "Next: ", time(job.dueAt, job.zone)];
+}
+
+function label({ status, late, unanswered, disabled }: {
   status: Schedule["status"] | NonNullable<Schedule["last"]>["status"];
   late?: boolean;
   unanswered?: boolean;
+  disabled?: Schedule["disabled"];
 }): string {
   switch (status) {
     case "pending": return late ? "Overdue · pending" : "Pending";
@@ -33,6 +48,8 @@ function label({ status, late, unanswered }: {
     case "submitted": return unanswered ? "Submitted · no reply" : "Submitted to chat";
     case "not_posted": return "Not posted · withdrawn from queue";
     case "cancelled": return "Cancelled";
+    case "disabled": return disabled?.reason === "deadline" ? "Disabled · deadline reached"
+      : disabled?.reason === "delivery_limit" ? "Disabled · delivery limit reached" : "Disabled";
     case "failed": return "Failed · not posted";
     case "skipped_late": return "Skipped · too late";
     case "skipped_unavailable": return "Skipped · host unavailable";
@@ -75,6 +92,11 @@ export function scheduleControls({ api, current, followBranch }: {
   const weekday = $<HTMLSelectElement>("schedule-edit-weekday");
   const clock = $<HTMLInputElement>("schedule-edit-clock");
   const start = $<HTMLInputElement>("schedule-edit-start");
+  const kind = $<HTMLSelectElement>("schedule-edit-message-kind");
+  const count = $<HTMLInputElement>("schedule-edit-message-count");
+  const deadline = $<HTMLInputElement>("schedule-edit-deadline");
+  const clearDeadline = $<HTMLButtonElement>("schedule-edit-clear-deadline");
+  const deliveries = $<HTMLInputElement>("schedule-edit-deliveries");
   const feedback = $("schedule-edit-status");
   const branchesTab = $<HTMLButtonElement>("branches-tab");
   const schedulesTab = $<HTMLButtonElement>("schedules-tab");
@@ -85,7 +107,7 @@ export function scheduleControls({ api, current, followBranch }: {
 
   /** The branch the dialog was last opened for, and the schedule its editor is changing. */
   let branch: Branch | undefined;
-  let editing: { job: Editable; opened: string } | undefined;
+  let editing: { job: Editable; opened: Draft } | undefined;
   let busy = false;
   let reads = 0;
   const visible = () => document.visibilityState === "visible";
@@ -136,8 +158,10 @@ export function scheduleControls({ api, current, followBranch }: {
         link.addEventListener("click", event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey) followBranch(); });
         const manage = button("Manage", `Manage schedules for ${row.title}`, () => openBranch(row, manage));
         manage.dataset.key = `manage-${row.id}`;
-        return element("li", row.late ? "is-late" : "", link,
-          element("span", "", `${row.count} pending · ${row.late ? "Overdue since" : "Next"}: `, time(row.dueAt)), manage);
+        const summary = element("span", "", `${row.count} pending`);
+        if (row.messageCount) summary.append(` · ${row.messageCount} by message count`);
+        if (row.dueAt !== undefined) summary.append(` · ${row.late ? "Overdue since" : "Next"}: `, time(row.dueAt));
+        return element("li", row.late ? "is-late" : "", link, summary, manage);
       }, schedulesTab);
       text = branches.length ? "" : "No pending scheduled prompts.";
     } catch (problem) {
@@ -169,11 +193,13 @@ export function scheduleControls({ api, current, followBranch }: {
 
   function row(job: Schedule) {
     const item = element("li", "");
-    const heading = element("div", "schedule-row-heading",
-      job.recurrence ? element("strong", "", job.displayTime ?? "Recurring schedule") : time(job.dueAt, job.zone),
+    const title = job.messages ? element("strong", "", `${job.messages.kind === "after" ? "After" : "Every"} ${messageCount(job.messages.count)}`)
+      : job.recurrence ? element("strong", "", job.displayTime ?? "Recurring schedule")
+        : job.dueAt === undefined ? element("strong", "", "Scheduled prompt") : time(job.dueAt, job.zone);
+    const heading = element("div", "schedule-row-heading", title,
       element("span", "schedule-state", `${label(job)}${job.late && job.status !== "pending" ? " · queued late" : ""} · #${job.id}`));
     if (job.status === "pending") {
-      const what = job.recurrence ? "series" : "schedule";
+      const what = series(job) ? "series" : "schedule";
       const controls = element("div", "schedule-row-actions");
       const edit = job.edit;
       if (edit) {
@@ -181,18 +207,26 @@ export function scheduleControls({ api, current, followBranch }: {
         open.dataset.key = `edit-${job.id}`;
         controls.append(open);
       }
-      const stop = button(job.recurrence ? "Cancel series" : "Cancel", `Cancel ${what} #${job.id}`, () => { void cancel(job); });
+      const stop = button(series(job) ? "Cancel series" : "Cancel", `Cancel ${what} #${job.id}`, () => { void cancel(job); });
       stop.dataset.key = `cancel-${job.id}`;
       controls.append(stop);
       heading.append(controls);
     }
     item.append(heading);
     const note = (...parts: (string | Node)[]) => item.append(element("p", "schedule-state", ...parts));
-    if (job.recurrence && job.status === "pending") note("Next: ", time(job.dueAt, job.zone));
+    if ((job.recurrence || job.messages) && job.status === "pending") note(...nextRun(job));
     if (job.status === "failed") {
       note(`No future runs. Check the server log for task #${job.taskId ?? job.id}, then schedule it again in chat if needed.`);
     }
-    if (job.last) note("Last: ", time(job.last.dueAt, job.zone), ` · ${label(job.last)}`);
+    const cutoff = job.end?.deadline;
+    if (cutoff) note("Deadline: ", time(cutoff.at, cutoff.zone, cutoff.display));
+    if (series(job) && job.delivered !== undefined) {
+      note(`Delivered: ${job.delivered}${job.end?.deliveries === undefined ? "" : ` of ${job.end.deliveries}`}`);
+    }
+    if (job.last) {
+      const at = job.last.placedAt ?? job.last.dueAt;
+      note("Last: ", ...(at === undefined ? [] : [time(at, job.zone), " · "]), label(job.last));
+    }
     item.append(element("p", "schedule-text", job.content));
     return item;
   }
@@ -248,18 +282,38 @@ export function scheduleControls({ api, current, followBranch }: {
     await refresh(await change(job, "cancelled", { method: "DELETE" }) ?? `Schedule #${job.id} cancelled.`);
   }
 
-  function showTimingFields() {
-    const once = pattern.value === "once";
-    const weekly = pattern.value === "weekly";
-    $("schedule-edit-recurrence").hidden = once;
+  const canEnd = (job: Editable) => job.messages ? kind.value === "every" : pattern.value !== "once";
+  function showTimingFields(job: Editable) {
+    const byMessage = !!job.messages;
+    const once = !byMessage && pattern.value === "once";
+    const recurring = !byMessage && !once;
+    const weekly = recurring && pattern.value === "weekly";
+    $("schedule-edit-messages").hidden = !byMessage;
+    $("schedule-edit-calendar").hidden = byMessage;
+    $("schedule-edit-recurrence").hidden = !recurring;
     $("schedule-edit-local-field").hidden = !once;
     $("schedule-edit-weekday-field").hidden = !weekly;
+    const hasEndFields = canEnd(job);
+    $("schedule-edit-end").hidden = !hasEndFields;
+    $("schedule-edit-remove-end").hidden = hasEndFields || !job.end;
     // A disabled control is not validated, so a hidden one cannot block the save.
-    clock.disabled = start.disabled = once;
+    kind.disabled = count.disabled = !byMessage;
+    pattern.disabled = byMessage;
+    clock.disabled = start.disabled = !recurring;
     local.disabled = !once;
     weekday.disabled = !weekly;
+    deadline.disabled = deliveries.disabled = !hasEndFields;
+    clearDeadline.disabled = !hasEndFields || !deadline.value;
   }
-  pattern.addEventListener("change", showTimingFields);
+  for (const control of [pattern, kind]) control.addEventListener("change", () => {
+    if (editing) showTimingFields(editing.job);
+  });
+  deadline.addEventListener("input", () => { clearDeadline.disabled = !deadline.value; });
+  clearDeadline.addEventListener("click", () => {
+    deadline.value = "";
+    deadline.focus();
+    clearDeadline.disabled = true;
+  });
 
   function timing(): ScheduleEditTime {
     const name = zone.value.trim();
@@ -268,24 +322,47 @@ export function scheduleControls({ api, current, followBranch }: {
     return { kind: "recurring", pattern: cadence, time: clock.value, zone: name, startDate: start.value || undefined,
       weekday: cadence === "weekly" ? scheduleWeekdays.find(day => day === weekday.value) : undefined };
   }
-  const draft = () => JSON.stringify([prompt.value, timing()]);
+  function draft(job: Editable): Draft {
+    return {
+      content: prompt.value,
+      ...(job.messages ? { messages: { kind: kind.value === "every" ? "every" : "after", count: count.valueAsNumber, zone: zone.value.trim() } }
+        : { time: timing() }),
+      end: canEnd(job) && (deadline.value || deliveries.value) ? {
+        ...(deadline.value ? { deadline: deadline.value } : {}),
+        ...(deliveries.value ? { deliveries: deliveries.valueAsNumber } : {}),
+      } : null,
+    };
+  }
 
   function editJob(job: Editable, opener: HTMLButtonElement) {
     if (editor.open || busy) return;
     const rule = job.recurrence;
+    const nextLocal = job.edit.local ?? "";
     pattern.value = rule?.pattern ?? "once";
     weekday.value = scheduleWeekdays[(rule?.weekday ?? 0) - 1] ?? "";
-    showTimingFields();
-    clock.value = rule?.time ?? job.edit.local.slice(11);
-    start.value = rule ? (rule.startDate ?? "") : job.edit.local.slice(0, 10);
-    local.value = job.edit.local;
+    clock.value = rule?.time ?? nextLocal.slice(11);
+    start.value = rule ? (rule.startDate ?? "") : nextLocal.slice(0, 10);
+    local.value = nextLocal;
+    kind.value = job.messages?.kind ?? "after";
+    count.value = job.messages ? String(job.messages.count) : "";
     zone.value = job.zone;
+    const cutoff = job.end?.deadline;
+    deadline.value = cutoff?.local ?? "";
+    deliveries.value = job.end?.deliveries === undefined ? "" : String(job.end.deliveries);
+    const currentDeadline = $("schedule-edit-current-deadline");
+    currentDeadline.replaceChildren(...(cutoff ? ["Current deadline: ", time(cutoff.at, cutoff.zone, cutoff.display)] : []));
+    currentDeadline.hidden = !cutoff;
+    const delivered = $("schedule-edit-delivered");
+    delivered.textContent = job.delivered === undefined ? "" : `Already delivered: ${job.delivered}. The total does not reset when you edit.`;
+    delivered.hidden = job.delivered === undefined;
+    showTimingFields(job);
     prompt.value = job.content;
+    $("schedule-edit-prompt-help").textContent = `Changing only the prompt keeps ${job.messages ? "the current count progress" : "the next run as shown, even if overdue"}. Prompts already queued or posted don’t change.`;
     feedback.textContent = "";
-    $("schedule-editor-heading").textContent = `Edit ${rule ? "series" : "schedule"} #${job.id}`;
+    $("schedule-editor-heading").textContent = `Edit ${series(job) ? "series" : "schedule"} #${job.id}`;
     $("schedule-editor-branch").textContent = $("schedules-branch").textContent;
-    $("schedule-editor-next").replaceChildren(job.late ? "Current run (overdue): " : "Current next run: ", time(job.dueAt, job.zone));
-    editing = { job, opened: draft() };
+    $("schedule-editor-next").replaceChildren(...nextRun(job, true));
+    editing = { job, opened: draft(job) };
     opener.focus();
     editor.showModal();
     prompt.focus();
@@ -293,7 +370,7 @@ export function scheduleControls({ api, current, followBranch }: {
 
   function discardEdit() {
     if (!editing || busy) return;
-    if (draft() !== editing.opened && !confirm("Discard unsaved schedule changes?")) return;
+    if (JSON.stringify(draft(editing.job)) !== JSON.stringify(editing.opened) && !confirm("Discard unsaved schedule changes?")) return;
     editing = undefined;
     editor.close();
     void refresh(""); // Another tab may have changed it: reload its revision before the next edit.
@@ -303,15 +380,24 @@ export function scheduleControls({ api, current, followBranch }: {
 
   $<HTMLFormElement>("schedule-edit-form").addEventListener("submit", async event => {
     event.preventDefault();
-    if (!editing) return;
+    if (!editing || busy) return;
     const { job, opened } = editing;
-    if (draft() === opened) {
+    const next = draft(job);
+    const body: SchedulePatch = { revision: job.edit.revision };
+    if (next.content !== opened.content) body.content = next.content;
+    if (JSON.stringify(next.time) !== JSON.stringify(opened.time)) body.time = next.time;
+    if (next.messages && JSON.stringify(next.messages) !== JSON.stringify(opened.messages)) {
+      const { zone: newZone, ...trigger } = next.messages;
+      body.messages = newZone === opened.messages?.zone ? trigger : next.messages;
+    }
+    if (JSON.stringify(next.end) !== JSON.stringify(opened.end)) body.end = next.end;
+    if (Object.keys(body).length === 1) {
       feedback.textContent = "No changes to save.";
       return;
     }
+    if (body.end === null && !canEnd(job) && !confirm("Save as a one-time schedule and remove its end conditions?")) return;
     feedback.textContent = "Saving…";
-    // The server leaves the time alone when these are the values it sent.
-    const failure = await change(job, "saved", { method: "PATCH", body: { revision: job.edit.revision, content: prompt.value, time: timing() } });
+    const failure = await change(job, "saved", { method: "PATCH", body });
     if (failure) {
       feedback.textContent = `${failure} Your changes are still here: correct them and save again, or discard and reopen to load the latest schedule.`;
       return;

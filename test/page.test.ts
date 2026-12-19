@@ -3170,6 +3170,132 @@ test("schedule sidebar routes and manages other branches, with real saves and dr
   assert.deepEqual(browser.errors, []);
 });
 
+test("schedule UI shows message progress and edits triggers and ends on a phone", { skip: !chrome, timeout: 60_000 }, async t => {
+  const zone = "America/New_York";
+  const cutoff = Date.parse("2030-11-03T05:30:00Z"); // The first 1:30, before the fall clock change.
+  let now = Date.parse("2030-11-01T18:00:00Z");
+  const host = await openHost(fauxConfig(await fixture(t)), { now: () => now, scheduleClockCheckMs: 25 });
+  const editSchedule = host.editSchedule;
+  const patches: Parameters<AgentHost["editSchedule"]>[2][] = [];
+  const api = await startApi({ ...host, editSchedule(branch, id, patch) {
+    patches.push(patch);
+    return editSchedule(branch, id, patch);
+  } }, health, 0);
+  t.after(async () => { await api.close(); await host.close(); });
+  const root = (await host.conversation("root"))!;
+  const notes = await host.newBranch("Sample notes");
+  const other = (await host.conversation(String(notes.id)))!;
+  const task = scheduling(async () => { throw new Error("Only the fixture task shape is used"); }, () => { throw new Error(); }).task;
+  const countJob = await root.commit(tx => createScheduleTask(tx, task, root.id, {
+    key: "audit", content: "Review the sample ledger.", zone, messages: { kind: "every", count: 4 },
+    end: { deadline: { at: cutoff, zone }, deliveries: 3 },
+  }), ctx);
+  await root.commit(tx => createScheduleTask(tx, task, root.id, {
+    key: "agenda", content: "Review the calendar.", zone: "UTC", dueAt: Date.parse("2030-11-04T09:00:00Z"),
+  }), ctx);
+  const countOnly = await other.commit(tx => createScheduleTask(tx, task, other.id, {
+    key: "notes", content: "Review the sample notes.", zone, messages: { kind: "every", count: 10 }, end: { deadline: { at: cutoff, zone } },
+  }), ctx);
+
+  const browser = await openBrowser(t);
+  await browser.viewport(390, 660);
+  await browser.emulateTouch();
+  const $ = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`;
+  const text = (selector: string) => browser.evaluate<string>(`${$(selector)}?.innerText ?? ''`);
+  const focus = () => browser.evaluate<string>("document.activeElement.id");
+  const field = (id: string) => $("#schedule-edit-" + id);
+  const set = (name: string, value: string) => browser.evaluate(`${field(name)}.value = ${JSON.stringify(value)};
+    ${field(name)}.dispatchEvent(new Event('change'));`);
+  const manage = (id: number) => `[data-key="manage-${id}"]`;
+  const row = (id: number) => `#schedule-jobs li:has([data-key="edit-${id}"])`;
+  const jobs = () => host.listSchedules(root).then(({ jobs }) => jobs.find(job => job.id === countJob)!);
+  const save = async (expected: Omit<Parameters<AgentHost["editSchedule"]>[2], "revision">) => {
+    const revision = (await jobs()).edit!.revision;
+    const before = patches.length;
+    await touchButton(browser, "#schedule-edit-save");
+    await until(() => browser.evaluate<boolean>(`!${$("#schedule-editor")}.open`));
+    assert.deepEqual(patches.slice(before), [{ revision, ...expected }]);
+  };
+
+  await say(host, String(root.id), "Add one fictional line to the ledger.");
+  await browser.navigate(`http://127.0.0.1:${api.port}/#${root.id}`);
+  await waitFor(browser, "Main", state => state.current === "Main");
+  await touchButton(browser, "#menu");
+  await activate(browser, "#schedules-tab");
+  const summary = (id: number) => `#schedule-branches li:has(${manage(id)})`;
+  assert.match(await until(() => text(summary(root.id))), /2 pending · 1 by message count · Next:/);
+  assert.match(await text(summary(notes.id)), /1 pending · 1 by message count/);
+  assert.equal(await browser.evaluate(`${$(summary(notes.id) + " time")}`), null);
+  await touchButton(browser, manage(root.id));
+  assert.match(await until(() => text(row(countJob))), /Every 4 messages[\s\S]*2 messages remaining/);
+  assert.equal(await browser.evaluate(`${$(row(countJob) + " .schedule-row-heading time")}`), null);
+
+  await say(host, String(root.id), "Add a second fictional line."); // The fourth committed message completes the count.
+  await until(() => text(row(countJob)), value => value.includes("Count reached · waiting for branch activity"));
+  await say(host, String(root.id), "Add a third fictional line."); // A later model request places the waiting prompt.
+  await say(host, String(root.id), "Add a fourth fictional line."); // The next count is reached without placing it yet.
+  const waiting = await until(jobs, job => job.delivered === 1 && job.messages?.waiting === true);
+  assert.equal(waiting.last?.placedAt, now);
+  assert.match(await until(() => text(row(countJob)), value => value.includes("Delivered: 1 of 3")), /Last: .+ · Submitted to chat/);
+  const edit = `[data-key="edit-${countJob}"]`;
+  await touchButton(browser, edit);
+  assert.equal(await focus(), "schedule-edit-prompt");
+  assert.equal(await browser.evaluate(`${field("local")}.willValidate`), false);
+  assert.equal(await browser.evaluate(`${field("message-count")}.willValidate`), true);
+  assert.equal(await browser.evaluate(`${$("#schedule-editor")}.getBoundingClientRect().right <= innerWidth`), true);
+  assert.match(await text("#schedule-editor-next"), /waiting for branch activity/);
+  assert.match(await text("#schedule-edit-count-help"), /restarts counting from zero and drops any occurrence waiting to post/);
+  await set("prompt", "Review the fictional ledger again.");
+  await save({ content: "Review the fictional ledger again." });
+  await touchButton(browser, edit);
+  await set("zone", "UTC");
+  await save({ messages: { kind: "every", count: 4, zone: "UTC" } });
+  assert.deepEqual((await jobs()).messages, { kind: "every", count: 4, remaining: 0, waiting: true });
+  assert.equal((await jobs()).end?.deadline?.at, cutoff);
+
+  await touchButton(browser, edit);
+  await browser.key("Tab");
+  assert.equal(await focus(), "schedule-edit-message-kind");
+  await browser.key("Tab");
+  assert.equal(await focus(), "schedule-edit-message-count");
+  await browser.evaluate(`${field("message-count")}.select()`);
+  await browser.type("6");
+  await save({ messages: { kind: "every", count: 6 } });
+  assert.deepEqual((await jobs()).messages, { kind: "every", count: 6, remaining: 6, waiting: false });
+  await touchButton(browser, edit);
+  assert.match(await text("#schedule-edit-current-deadline"), /01:30 UTC-04:00 \(America\/New_York\)/);
+  await set("deliveries", "2");
+  await save({ end: { deadline: "2030-11-03T01:30", deliveries: 2 } });
+  assert.equal((await jobs()).end?.deadline?.at, cutoff, "editing only the limit preserves the resolved deadline");
+  assert.equal((await jobs()).delivered, 1);
+  await touchButton(browser, edit);
+  await touchButton(browser, "#schedule-edit-clear-deadline");
+  assert.equal(await focus(), "schedule-edit-deadline");
+  await save({ end: { deliveries: 2 } });
+  assert.equal((await jobs()).end?.deadline, undefined);
+
+  await touchButton(browser, edit);
+  await set("message-kind", "after");
+  assert.match(await text("#schedule-edit-remove-end"), /removes its end conditions/);
+  await browser.evaluate("window.confirm = () => false");
+  const before = patches.length;
+  await activate(browser, "#schedule-edit-save");
+  assert.equal(patches.length, before);
+  assert.equal(await browser.evaluate(`${$("#schedule-editor")}.open`), true);
+  await browser.evaluate("window.confirm = () => true");
+  await save({ messages: { kind: "after", count: 6 }, end: null });
+  assert.equal((await jobs()).end, undefined);
+  assert.match(await text(row(countJob)), /After 6 messages/);
+  await activate(browser, "#schedules-close");
+
+  await touchButton(browser, manage(notes.id));
+  await until(() => text(row(countOnly)), value => value.includes("10 messages remaining"));
+  now = cutoff;
+  assert.match(await until(() => text("#schedule-jobs"), value => value.includes("Disabled · deadline reached")), /Review the sample notes/);
+  assert.equal(await browser.evaluate(`${$(row(countOnly))}`), null, "a disabled schedule is not editable");
+  assert.deepEqual(browser.errors, []);
+});
+
 test("browser branch mentions: keyboard selection pins an ID and an unconfirmed send survives reload", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(fauxConfig(await fixture(t)));
   const attempts: OperatorRoute[] = [];

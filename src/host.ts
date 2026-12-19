@@ -32,8 +32,10 @@ import { branchIdentity, branchInput, branchRole, operatorRouteDraft, peerDraft,
 import { openPiRuns, type PiRuns } from "./pi-run.ts";
 import { piExtension } from "./pi-tool.ts";
 import { appEntryKind, connectCommand, disconnectCommand, failureText, promptAttribution, transcriptText, usageCost, type AppCommand } from "./protocol.ts";
-import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, hasPendingBranchSchedules, listSchedules, scheduleChatList, scheduleRequestPrefix,
-  scheduleSummary, scheduleTaskKind, scheduling, type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
+import { cancelBranchSchedules, cancelSchedule, createSchedule, editSchedule, expireScheduleDeadlines, hasHeldClockSlot, hasPendingBranchSchedules,
+  listSchedules, placeMessageReminder, releaseHeldClockSlot, scheduleChatList, scheduleRecovery, scheduleRequestPrefix, scheduleSummary,
+  scheduleTaskKind, scheduling, withdrawHeldSchedules,
+  type ScheduleDispatch, type SchedulePatch, type ScheduleTools,
 } from "./schedules.ts";
 import { operatorRouteReceiptKind, type Delegation, type DelegationReport, type OperatorRoute, type Schedule } from "./web/shared.ts";
 import { queued, treeExtension } from "./tools.ts";
@@ -640,7 +642,7 @@ async function openOwnedHost(config: Config, {
       });
     }
     async function cancelInBranch(target: Conversation, id: number, context = ctx) {
-      const { schedule, retired } = await cancelSchedule(target, id, now(), context);
+      const { schedule, retired } = await cancelSchedule(target, id, now, context);
       cleanRetired(retired);
       return schedule;
     }
@@ -653,6 +655,21 @@ async function openOwnedHost(config: Config, {
         return scheduleChatList((await listSchedules(target, at, context)).jobs, at);
       },
       cancelScheduleInChat: (id, schedule, context) => scheduleWrite(id, context, target => cancelInBranch(target, schedule, context)),
+      async beforeRequest(api, context) {
+        if (!schedulesReady || !(await api.snapshot(BranchDoc, api.conversationId, context))?.outstandingSchedules?.length) return [];
+        // Never wait on the branch's abort line from an invocation that abort itself may be joining.
+        let upper: EntryId | undefined;
+        for (;;) {
+          const placed = await queued(exclusive(() => {
+            if (harnessClosing || upgrading || blocked.size || aborting.has(api.conversationId)) return Promise.resolve(undefined);
+            return harness.commit(tx => placeMessageReminder(tx, api.conversationId, api.taskId, now, upper), context);
+          }, context), context);
+          if (!placed) return [];
+          if (placed.more !== undefined) { upper = placed.more; continue; }
+          if (placed.retired !== undefined) cleanRetired(placed.retired);
+          return [placed.message];
+        }
+      },
     };
     host = {
       harness,
@@ -743,6 +760,7 @@ async function openOwnedHost(config: Config, {
           if (recovering) {
             // The scheduler is paused. Withdraw queued submissions and mark all the branch's tasks before
             // configuring or resuming. Their abort handlers may run; interrupted turns are not replayed.
+            await harness.commit(tx => withdrawHeldSchedules(tx, target.id), ctx);
             for (const submission of pending) {
               if (submission.status === "queued") await harness.abortSubmission(submission.id, ctx);
             }
@@ -756,6 +774,7 @@ async function openOwnedHost(config: Config, {
           if (blocked.size) return;
           recoveryListeners.forEach(changed => changed());
           resumeStartupWork();
+          recoverSchedules();
           // An input admitted while the aborted tasks are still settling would never start.
           for (const done of recovered.splice(0)) await done.waitForIdle(ctx);
         }, context));
@@ -929,12 +948,13 @@ async function openOwnedHost(config: Config, {
         if (schedulesReady) return;
         schedulesReady = true;
         scheduleActivation.resolve();
+        recoverSchedules();
       },
       listSchedules: target => listSchedules(target, now()),
       scheduleSummary: () => harness.commit(tx => scheduleSummary(tx, now()), ctx),
       editSchedule: (target, id, patch) => exclusive(async () => {
         assertScheduleWrites();
-        const { schedule, retired } = await editSchedule(schedules.task, target, id, patch, now());
+        const { schedule, retired } = await editSchedule(schedules.task, target, id, patch, now);
         if (retired !== undefined) cleanRetired(retired);
         return schedule;
       }),
@@ -1006,6 +1026,7 @@ async function openOwnedHost(config: Config, {
         return onBranch(target, async () => {
           await exclusive(async () => {
             await assertRunning(target.id);
+            await harness.commit(tx => withdrawHeldSchedules(tx, target.id), ctx);
             aborting.add(target.id);
           });
           try {
@@ -1018,14 +1039,55 @@ async function openOwnedHost(config: Config, {
       },
       conversation,
     };
-    if (!blocked.size) resumeStartupWork();
-    // Durable owns the persisted deadlines and normal timers. A relative OS timer can lag a wall-clock jump or a
-    // sleeping machine; periodically ask Durable whether work is due. Never re-enable its deliberately paused
-    // recovery scheduler.
+    async function checkHeldSlot(id: ConversationId) {
+      if (!schedulesReady || upgrading || blocked.size || harnessClosing) return;
+      const doc = await harness.snapshot(BranchDoc, id, ctx);
+      if (!doc?.outstandingSchedules?.length || doc.archived) return;
+      if (!await harness.commit(tx => hasHeldClockSlot(tx, id, now()), ctx)) return;
+      await dispatch(id, ctx, async (branch, gate) => {
+        if (gate !== "ready") return;
+        const result = await branch.commit(tx => releaseHeldClockSlot(tx, branch, now), ctx);
+        if (result?.retired !== undefined) cleanRetired(result.retired);
+        return result?.submitted;
+      });
+    }
+    function recoverSchedules() {
+      if (!schedulesReady || blocked.size || harnessClosing) return;
+      void harness.commit(scheduleRecovery, ctx).then(async ({ retired, held }) => {
+        retired.forEach(cleanRetired);
+        await Promise.all([...held].map(checkHeldSlot));
+      }).catch(error => { if (!harnessClosing) console.error("Could not recover scheduled prompts:", error); });
+    }
+    harness.observeCommits({
+      advance({ changes }) {
+        for (const change of changes) {
+          if (change.type !== "document" || change.kind !== "change" || change.record.kind !== LiveDoc.definition.kind
+            || change.value.run !== undefined || change.conversationId === undefined) continue;
+          const id = change.conversationId;
+          // Just a wake hint. Don't call back into Durable on its publication line.
+          queueMicrotask(() => { void checkHeldSlot(id).catch(error => {
+            if (!harnessClosing) console.error(`Could not check held clock slots for branch ${id}:`, error);
+          }); });
+        }
+      },
+      end() {},
+    });
+    if (!blocked.size) {
+      resumeStartupWork();
+      recoverSchedules();
+    } else if (schedulesReady) await harness.commit(tx => expireScheduleDeadlines(tx, now()), ctx);
+    // A relative OS timer can lag a wall-clock jump. When recovery is paused we can retire expired schedules,
+    // but never resume work or place prompts just to process their deadlines.
+    const checkDeadlines = async () => {
+      if (!schedulesReady || harnessClosing) return;
+      if (blocked.size) {
+        await exclusive(async () => {
+          if (blocked.size && !upgrading && !harnessClosing) await harness.commit(tx => expireScheduleDeadlines(tx, now()), ctx);
+        });
+      } else if (harness.wake().active) harness.resume();
+    };
     const clockCheck = setInterval(() => {
-      if (!schedulesReady || blocked.size) return;
-      try { if (harness.wake().active) harness.resume(); }
-      catch (error) { if (!harnessClosing) console.error("Could not check scheduled deadlines:", error); }
+      void checkDeadlines().catch(error => { if (!harnessClosing) console.error("Could not check scheduled deadlines:", error); });
     }, scheduleClockCheckMs).unref();
     void harness.closed.then(() => {
       harnessClosing = true;

@@ -517,17 +517,22 @@ There is no setup and no separate process: schedules live in `aipatty.sqlite` an
 a Node build with `Temporal` (see [Prerequisites](#prerequisites-and-separate-provisioning)); the health check refuses to commit an upgrade
 on one without it.
 
-The scheduler looks at the clock when a timer fires and about every 30 seconds, so a prompt due while the machine
-slept runs shortly after it wakes. A one-time prompt that is overdue waits for the server and for its branch's
-model, then runs. A series skips what it missed.
+The scheduler checks the clock on timers and about every 30 seconds to catch clock jumps after sleep. An overdue
+clock one-shot waits for its branch model; a clock series skips missed slots. A clock slot with end conditions may
+wait for the branch to go idle, but expires rather than entering the normal queue past its cutoff. A message
+reminder never starts a turn: it counts new saved messages and can only post into a model request that would run
+anyway. See [Scheduled prompts](../README.md#scheduled-prompts) for what counts and how the limits work.
 
-If a schedule is marked **Failed**, it will not run again. Look up the task ID it shows in server stderr
-(`$ROOT/upgrade/server.log` for a supervisor-started server), then ask for the schedule again in chat.
+**Disabled** means a series reached its deadline or delivery limit. It is a recent outcome, not unfinished work.
+If a schedule is marked **Failed**, it won't run again. Look up the task ID from the dialog in server stderr
+(`$ROOT/upgrade/server.log` for a supervisor-started server) before asking for a replacement in chat.
 
-An upgrade candidate does not run or change schedules until the upgrade commits. A manual downgrade to a release
-without scheduling that keeps the current database cannot manage pending schedules, and may count them as busy
-and refuse `/upgrade`. Return to a scheduling-capable release by hand; overdue one-time prompts then run and
-series roll forward.
+An upgrade candidate does not consume clock slots or place scheduled prompts before activation. Existing
+version 1 timed tasks are readable. New task records use version 2 so an old dispatcher cannot mistake a
+message schedule for an overdue clock prompt or bypass a deadline. Do not use a release that predates
+message schedules to manage these records in a database kept after an upgrade; it cannot run the newer tasks.
+Fix forward or follow the backup/restore procedure for rollback, accounting for prompts that might fire again
+if they were pending in the restored backup.
 
 To regenerate the synthetic Chrome captures from the project checkout (no live data or provider login):
 

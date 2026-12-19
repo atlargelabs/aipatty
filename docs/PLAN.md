@@ -235,15 +235,19 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   the same Durable transaction as admission. Files promote to the globally unique entry ID on placement;
   download and the agent's local path lookup check the message's branch ancestry.
   See [retention and limits](INSTALL.md#chat-attachments).
-- **Scheduled prompts:** the `schedule_prompt` tool saves and arms a schedule in the turn that asks for it; there
-  is no confirmation step, and a scheduled turn may schedule more. The sidebar shows pending schedules across
-  branches, and the branch dialog lists, edits and cancels them without a model turn. A schedule is one background
-  Durable task that sleeps until its next run, plus a record of what it is now: prompt, time, zone and pattern. An
-  edit changes the record; only moving a run earlier than the task's wake creates a replacement task, under the
-  same schedule ID. A task that is cancelled or replaced never admits, even if its abort was lost, because it
-  checks the record when it wakes. An occurrence is admitted as a normal follow-up in the same commit that
-  advances the schedule, keyed by schedule and slot, so a restart neither loses nor repeats it. No browser
-  creation, backfill, fork inheritance, OS scheduling, attachments or external notifications.
+- **Scheduled prompts:** `schedule_prompt` arms a clock or message trigger in its own tool commit. The sidebar
+  shows pending schedules across branches; the branch dialog manages them without a model turn. Each schedule
+  has a background Durable task and a source record. Clock admission is keyed by schedule and slot. For a
+  bounded series Durable 1.10 cannot veto placement from its inbox, so the source holds the slot and admits it
+  only in a commit where it will place immediately. Idle-transition hints don't decide admission; the same
+  transaction rechecks the schedule, deadline, run and inbox. Unbounded clock admission is unchanged.
+  Message schedules advance a durable cursor in bounded pages over new raw entries in the owning branch. Only
+  `GenerationTask.beforeRequest` can place one of their waiting reminders. The placement and delivery credit
+  commit together; the hook projects the stored, quoted entry into that request because Durable has already
+  pinned its cutoff. Future requests read it from normal history. There is no inbox item, new generation,
+  or delivery guarantee at the provider: a placement still counts if the request aborts or fails. Background
+  tasks sleep for clock slots and deadlines, not to poll message history. No browser creation, backlog replay,
+  fork inheritance, OS scheduling, attachments or external notifications.
 - **CLI:** the same API from a terminal.
 - **Auth:** SSH or the tailnet's access policy. The server has no login of its own. HTTP and WebSocket requests
   must name the loopback listener or the single configured HTTPS origin, and any browser `Origin` must match,

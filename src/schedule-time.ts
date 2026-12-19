@@ -35,7 +35,7 @@ export type ScheduleEditTime = Static<typeof scheduleEditTimeSchema>;
 type Recurrence = NonNullable<Schedule["recurrence"]>;
 export type ResolvedTime = { dueAt: number; zone: string; recurrence?: Recurrence };
 
-function zoneName(value: string | undefined): string {
+export function zoneName(value: string | undefined): string {
   if (value === undefined) return serverZone;
   // Intl validates the name and normalizes case, using the same zone database as Temporal.
   if (value.toUpperCase() === "UTC" || /^[A-Za-z][\w+-]*(?:\/[\w+-]+)+$/.test(value)) {
@@ -103,15 +103,24 @@ function series(recurrence: Recurrence, now: number): ResolvedTime {
   return { dueAt: future(nextOccurrence(recurrence, now), now), zone: recurrence.zone, recurrence };
 }
 
-function local(time: Extract<ScheduleTime, { kind: "local" }>, now: number): ResolvedTime {
-  const zone = zoneName(time.zone);
+function resolveWallTime(value: string, zone: string) {
   try {
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(time.local)) throw new Error();
-    return { dueAt: future(temporal.PlainDateTime.from(time.local).toZonedDateTime(zone).epochMilliseconds, now), zone };
-  } catch (error) {
-    if (error instanceof HttpError) throw error;
+    if (!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) throw new Error();
+    return temporal.PlainDateTime.from(value).toZonedDateTime(zone).epochMilliseconds;
+  } catch {
     throw new HttpError(400, "Use a real local date and time, YYYY-MM-DDTHH:mm");
   }
+}
+
+function local(time: Extract<ScheduleTime, { kind: "local" }>, now: number): ResolvedTime {
+  const zone = zoneName(time.zone);
+  return { dueAt: future(resolveWallTime(time.local, zone), now), zone };
+}
+
+export function resolveDeadline(value: string, zone: string, now: number) {
+  const at = resolveWallTime(value, zone);
+  if (at <= now) throw new HttpError(400, "Choose a deadline in the future");
+  return { at, zone };
 }
 
 export function resolveScheduleTime(time: ScheduleTime, now: number): ResolvedTime {
@@ -130,6 +139,7 @@ export function resolveEditedTime(time: ScheduleEditTime, current: Pick<Schedule
       && old.weekday === rule.weekday && old.startDate === rule.startDate) return;
     return series(rule, now);
   }
-  if (!current.recurrence && zoneName(time.zone) === current.zone && time.local === localTime(current.dueAt, current.zone)) return;
+  if (current.dueAt !== undefined && !current.recurrence
+    && zoneName(time.zone) === current.zone && time.local === localTime(current.dueAt, current.zone)) return;
   return local(time, now);
 }
