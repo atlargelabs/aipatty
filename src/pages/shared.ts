@@ -11,8 +11,10 @@ export const pageIdPattern = new RegExp(`^${pageIdSource}$`);
 export const pagePathPattern = new RegExp(`^${pagesPath}/(${pageIdSource})/$`);
 
 export type PageDetails = { id: string; title: string; mode: "static" | "interactive" };
-// Legacy read envelope, kept for already-open chat tabs; there are no section operations.
-export type PagesLibrary = { sections: { pages: PageDetails[] }[] };
+// Only library records carry membership. A flat snapshot from an older server has no saved field.
+export type LibraryPage = PageDetails & { saved?: boolean };
+// Keep the legacy read envelope for already-open chat tabs; there are no section operations.
+export type PagesLibrary = { sections: { pages: LibraryPage[] }[] };
 
 export function pagePath(id: string): string {
   return `${pagesPath}/${id}/`;

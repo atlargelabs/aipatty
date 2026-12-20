@@ -23,7 +23,18 @@ export const libraryHtml = `<!doctype html>
 </header>
 <main>
   <p id="status" role="status" tabindex="-1">Loading library…</p>
-  <ul id="page-list" role="list" hidden></ul>
+  <div id="library" hidden>
+    <section id="saved" class="page-group" aria-labelledby="saved-heading">
+      <h2 id="saved-heading">Saved</h2>
+      <p class="empty">Nothing saved yet. Use the floppy-disk icon on a New page to move it here.</p>
+      <ul class="page-list" role="list" hidden></ul>
+    </section>
+    <section id="new" class="page-group" aria-labelledby="new-heading">
+      <h2 id="new-heading">New</h2>
+      <p class="empty">No new pages. Ask aipatty to publish one in chat.</p>
+      <ul class="page-list" role="list" hidden></ul>
+    </section>
+  </div>
   <noscript>The library needs JavaScript to show and organize links. It does not run any published pages.</noscript>
 </main>
 </body>
@@ -34,20 +45,23 @@ export const libraryCss = `
 :root { --content-width: 54rem; }
 main { max-width: var(--content-width); margin: 12px auto; padding-inline: 16px; }
 #status { margin: 0 0 6px; color: var(--muted); font-size: .8125rem; overflow-wrap: anywhere; }
-#page-list { margin: 0; padding: 0; list-style: none; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; }
-#page-list li {
+.page-group + .page-group { margin-top: 16px; }
+.page-group h2 { margin: 0 0 4px; font-size: .875rem; }
+.page-list, .empty { margin: 0; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; }
+.empty { padding: 8px 12px; color: var(--muted); font-size: .8125rem; }
+.page-list { padding: 0; list-style: none; }
+.page-list li {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template: "title mode actions" / minmax(0, 1fr) auto auto;
   align-items: center;
   column-gap: 12px;
   min-height: 39px;
   padding-inline: 12px 8px;
 }
-#page-list li + li { border-top: 1px solid var(--line); }
-.page-title { display: grid; align-self: stretch; align-content: center; padding-block: 4px; font-weight: 600; overflow-wrap: anywhere; }
-.page-mode { color: var(--muted); white-space: nowrap; }
-.mode-short { display: none; }
-.page-actions { display: flex; }
+.page-list li + li { border-top: 1px solid var(--line); }
+.page-title { grid-area: title; display: grid; align-self: stretch; align-content: center; padding-block: 4px; font-weight: 600; overflow-wrap: anywhere; }
+.page-mode { grid-area: mode; color: var(--muted); }
+.page-actions { grid-area: actions; display: flex; }
 .page-actions .icon-button { width: 32px; height: 32px; border-color: transparent; background: transparent; }
 .page-actions .icon-button:enabled:not([aria-disabled]):hover { background: var(--quiet); }
 .page-actions .danger:enabled:not([aria-disabled]):hover { background: var(--danger-fill); }
@@ -55,13 +69,15 @@ main { max-width: var(--content-width); margin: 12px auto; padding-inline: 16px;
 .page-actions .icon-button[aria-disabled] { opacity: .62; cursor: wait; }
 .page-actions .icon-button[aria-disabled]:hover { background: transparent; }
 .page-actions .icon-button:focus-visible { outline-offset: -2px; }
+.page-actions .icon-button[data-action="save"] { background: var(--quiet); }
+.page-actions .icon-button[data-action="save"]:not([aria-disabled]):is(:hover, :focus-visible) { background: var(--phosphor); }
 @media (max-width: 600px), (any-pointer: coarse) {
+  .page-title { min-height: 44px; }
   .page-actions .icon-button { width: 44px; height: 44px; }
 }
 @media (max-width: 480px) {
   main { padding-inline: 12px; }
-  #page-list li { padding-inline: 8px 4px; column-gap: 8px; }
-  .mode-full { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .mode-short { display: inline; }
+  .page-list li { grid-template: "title actions" "mode actions" / minmax(0, 1fr) auto; column-gap: 8px; padding: 0 4px 4px 8px; }
+  .page-mode { overflow-wrap: anywhere; }
 }
 `;

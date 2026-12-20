@@ -44,6 +44,7 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   const edit = (body: object, method = "POST", headers?: Record<string, string>) => request(pagesLibraryApi, {
     method, body: JSON.stringify(body), headers: { "Content-Type": "application/json", ...headers },
   });
+  const save = (id: string, headers?: Record<string, string>) => edit({ action: "save", id }, "POST", headers);
   const raw = (path: string, headers?: Record<string, string>) => new Promise<{ status?: number; csp?: string }>((resolve, reject) => {
     get({ host: "127.0.0.1", port: api.port, path, headers }, res => {
       res.resume();
@@ -153,12 +154,20 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   assert.equal((await edit({ id: first.page.id }, "DELETE", { Origin: "null" })).status, 403);
   assert.equal((await edit({ id: first.page.id }, "DELETE", { "Content-Type": "text/plain" })).status, 415);
   assert.equal((await request(pagesLibraryApi, { method: "OPTIONS" })).status, 405);
-  assert.deepEqual(await library(), [first.page, second.page]);
+  const inNew = (page: PageDetails) => ({ ...page, saved: false });
+  const inSaved = (page: PageDetails) => ({ ...page, saved: true });
+  assert.deepEqual(await library(), [inNew(first.page), inNew(second.page)]);
 
   assert.equal((await edit({ action: "create", name: "Reports" })).status, 400);
   assert.equal((await edit({ action: "move", id: first.page.id, section: 1 })).status, 400);
   assert.equal((await edit({ action: "step", id: second.page.id, direction: "up" }, "POST", { Origin: base() })).status, 200);
+  assert.deepEqual(await library(), [inNew(second.page), inNew(first.page)]);
   const pageId = first.page.id;
+  assert.equal((await save("invalid")).status, 400);
+  assert.equal((await save("0".repeat(32))).status, 404);
+  assert.equal((await save(pageId, { Origin: "null" })).status, 403);
+  for (const id of [pageId, second.page.id, pageId]) assert.equal((await save(id)).status, 200);
+  assert.deepEqual(await library(), [inSaved(first.page), inSaved(second.page)], "repeat Save keeps the previous position");
   const updated = await faux.publish(host, independent, { pageId, title: "Renamed", interactive: false });
   assert.deepEqual(updated.page, { ...first.page, title: "Renamed" });
   assert.equal(updated.text, `Updated Renamed (static): ${pagePath(pageId)}`);
@@ -181,14 +190,19 @@ test("Pages is available in every branch, with durable in-place edits and a sepa
   await rejectPublish({ pageId: null, title, html: contents[2] }, /\/pageId: expected string/);
   await rejectPublish({ pageId: "0".repeat(32), title, html: contents[2] }, /Page no longer available/);
   await restart();
-  assert.deepEqual(await library(), [second.page, updated.page]);
+  assert.deepEqual(await library(), [inSaved(updated.page), inSaved(second.page)]);
   await checkPage(updated.page, revisedHtml);
   await checkPage(second.page, revisedHtml);
   const third = await publish(independent, 2);
+  const mixed = [inSaved(updated.page), inSaved(second.page), inNew(third.page)];
+  for (const [id, direction] of [[second.page.id, "down"], [third.page.id, "up"]]) {
+    assert.equal((await edit({ action: "step", id, direction })).status, 200);
+    assert.deepEqual(await library(), mixed, "the API cannot step across group boundaries");
+  }
   assert.equal((await edit({ id: pageId }, "DELETE")).status, 200);
   await rejectPublish({ pageId, title, html: contents[0] }, /Page no longer available/);
   await restart();
-  assert.deepEqual(await library(), [second.page, third.page]);
+  assert.deepEqual(await library(), [inSaved(second.page), inNew(third.page)]);
   assert.equal((await request(pagePath(pageId))).status, 404);
   const { entries } = await (await request("/api/conversations/root?limit=100")).json() as ConversationPage;
   const original = entries.flatMap(entry => entry.model ?? []).find(message =>
@@ -227,7 +241,10 @@ test("opening the legacy Pages schema preserves every page in one durable librar
   const original = [first, boundary, next, tied, last];
   seedLegacyPages(path, [[last, 9, 0], [tied, 3, 3], [first, 1, 2], [next, 3, 3], [boundary, 1, 10]]);
 
-  const library = (store: Store) => store.library().map(page => ({ ...page }));
+  const library = (store: Store) => store.library().map(({ saved, ...page }) => {
+    assert.equal(saved, false, "every migrated page starts in New");
+    return page;
+  });
   withStore(path, store => {
     assert.deepEqual(library(store), original);
     for (const page of original) {
@@ -254,11 +271,19 @@ test("opening the legacy Pages schema preserves every page in one durable librar
     assert.deepEqual(Buffer.from(store.page(first.id)!.html), legacyHtml(first), "editing the title keeps the original bytes");
   });
 
-  using rollback = new DatabaseSync(path, { readOnly: true });
-  assert.deepEqual(rollback.prepare("SELECT name FROM sections ORDER BY id").all().map(row => row.name), ["Unsorted", "Zebra", "Empty", "Alpha"]);
-  const oldOrder = rollback.prepare("SELECT id, position FROM pages WHERE section = 1 ORDER BY position").all();
-  assert.deepEqual(oldOrder.map(row => row.id), final.map(page => page.id));
-  assert.deepEqual(oldOrder.map(row => row.position), [0, 1, 3, 4, 5], "reopening an already flat library doesn't renumber it");
+  withStore(path, store => store.saveToLibrary(edited.id));
+  const duringRollback: PageDetails = { id: "a".repeat(32), title: "Published on rollback", mode: "static" };
+  {
+    using rollback = new DatabaseSync(path);
+    assert.deepEqual(rollback.prepare("SELECT name FROM sections ORDER BY id").all().map(row => row.name), ["Unsorted", "Zebra", "Empty", "Alpha"]);
+    const oldOrder = rollback.prepare("SELECT id, position FROM pages WHERE section = 1 ORDER BY position").all();
+    assert.deepEqual(oldOrder.map(row => row.id), [next, tied, last, appended, edited].map(page => page.id));
+    assert.deepEqual(oldOrder.map(row => row.position), [1, 3, 4, 5, 6], "Save appends without renumbering the rest");
+    rollback.prepare(`INSERT INTO pages (id, title, mode, html, section, position)
+      SELECT ?, ?, ?, ?, 1, MAX(position) + 1 FROM pages`).run(duringRollback.id, duringRollback.title, duringRollback.mode, legacyHtml(duringRollback));
+  }
+  withStore(path, store => assert.deepEqual(store.library(), [next, tied, last, appended, edited, duringRollback]
+    .map(page => ({ ...page, saved: page.id === edited.id }))));
 });
 
 test("tied legacy page positions can be reordered even if all pages were in Unsorted", async t => {

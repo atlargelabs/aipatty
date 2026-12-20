@@ -512,13 +512,15 @@ rules. The Accounts database is not in the `/upgrade` backup.
 Ask aipatty in any branch to publish standalone HTML. No setup, app connection, new port, or restart is needed.
 Publishing with `title` and `html` makes a new `/pages/<id>/` link, even if the title is the same. To edit a page,
 ask aipatty to update it using that link: `publish_page` takes the ID as `pageId` and a new `title`, `html`, or both.
-This keeps the URL and library position. Edits cannot change whether JavaScript is allowed; publish a new page to
+This keeps the URL, library group and position. Edits cannot change whether JavaScript is allowed; publish a new page to
 change that. Old chat records stay as written, and already-open pages or previews can show the old content until
 refreshed or reopened. There is no revision history.
 
-The **Pages** link in chat opens a single ordered library. New pages appear at the end. Use the up and down
-arrows to reorder them; the trash button deletes a page immediately, without confirmation or undo. The library
-never runs page code. See the [installation notes](docs/INSTALL.md#pages) for backups and upgrade behavior.
+The **Pages** link in chat opens two lists: **Saved** above **New**. Published pages appear at the end of **New**.
+Click a page's floppy-disk icon to move it to the end of **Saved** without changing its link. The up and down
+arrows reorder pages within each list. The trash button deletes a page immediately, without confirmation or
+undo. The library never runs page code. See the [installation notes](docs/INSTALL.md#pages) for backups
+and upgrade behavior.
 
 Successful publishes and edits preview in chat whether aipatty calls `publish_page` directly or from a codemode
 script. A script's result keeps its output and shows a preview for each distinct page it successfully published

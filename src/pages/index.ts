@@ -136,6 +136,7 @@ function openPagesAt(path: string) {
           const body = await jsonBody(req);
           if (req.method === "DELETE") store.delete(body.id);
           else if (body.action === "step") store.step(body.id, body.direction);
+          else if (body.action === "save") store.saveToLibrary(body.id);
           else throw new HttpError(400, "Unknown library action.");
         }
         // Keep the read envelope so open chat tabs can check previews across upgrades and rollbacks.
