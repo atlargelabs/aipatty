@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { HttpError } from "../http.ts";
-import { maxPageTitle, pageIdPattern, validLabel, type PageDetails } from "./shared.ts";
+import { maxPageTitle, pageIdPattern, validLabel, type LibraryPage, type PageDetails } from "./shared.ts";
 
 export const maxHtmlBytes = 256 * 1024;
 const maxPages = 128;
@@ -45,8 +45,13 @@ export function openPagesStore(path: string) {
       ) STRICT;
     `);
 
-    // Keep the old schema for rollback. Flatten in one atomic statement, preserving legacy display
-    // order (ID breaks ties). Leave an already-flat library with unique positions alone.
+    // Add membership without changing the columns that the flat library reads and writes.
+    if (!db.prepare("PRAGMA table_info(pages)").all().some(column => column.name === "saved")) {
+      db.exec("ALTER TABLE pages ADD COLUMN saved INTEGER NOT NULL DEFAULT 0 CHECK (saved IN (0, 1))");
+    }
+
+    // Flatten in one atomic statement, preserving legacy display order (ID breaks ties).
+    // Leave an already-flat library with unique positions alone.
     const needsFlatten = db.prepare(`SELECT 1 FROM pages GROUP BY section, position
       HAVING section <> ? OR COUNT(*) > 1 LIMIT 1`);
     if (needsFlatten.get(librarySection)) {
@@ -66,8 +71,11 @@ export function openPagesStore(path: string) {
     const pageCount = db.prepare("SELECT COUNT(*) AS count FROM pages");
     const selectPage = db.prepare("SELECT mode, html FROM pages WHERE id = ?");
     const pageExists = db.prepare("SELECT 1 FROM pages WHERE id = ?");
-    const selectLinks = db.prepare("SELECT id, title, mode FROM pages ORDER BY position, id");
-    const selectOrder = db.prepare("SELECT id, position FROM pages ORDER BY position, id");
+    const selectLinks = db.prepare("SELECT id, title, mode, saved FROM pages ORDER BY position, id");
+    const selectOrder = db.prepare(`SELECT id, position FROM pages
+      WHERE saved = (SELECT saved FROM pages WHERE id = ?) ORDER BY position, id`);
+    const markSaved = db.prepare(`UPDATE pages SET saved = 1, position = (SELECT MAX(position) + 1 FROM pages)
+      WHERE id = ? AND saved = 0`);
     const swapPositions = db.prepare("UPDATE pages SET position = CASE id WHEN ? THEN ? ELSE ? END WHERE id IN (?, ?)");
     const deletePage = db.prepare("DELETE FROM pages WHERE id = ?");
 
@@ -98,13 +106,21 @@ export function openPagesStore(path: string) {
       page(id: string) {
         return selectPage.get(pageId(id)) as { mode: PageDetails["mode"]; html: Uint8Array } | undefined;
       },
-      library(): PageDetails[] {
-        return selectLinks.all() as PageDetails[];
+      library(): LibraryPage[] {
+        const rows = selectLinks.all() as (PageDetails & { saved: number })[];
+        return rows.map(({ saved, ...page }) => ({ ...page, saved: saved === 1 }));
+      },
+      saveToLibrary(input: unknown) {
+        const id = pageId(input);
+        // The first Save appends at a globally unique position. A retry leaves it where it is.
+        if (!markSaved.run(id).changes && !pageExists.get(id)) {
+          throw new HttpError(404, "Page no longer available. Reload the library.");
+        }
       },
       step(input: unknown, direction: unknown) {
         const id = pageId(input);
         if (direction !== "up" && direction !== "down") throw new HttpError(400, "Expected up or down.");
-        const order = selectOrder.all() as { id: string; position: number }[];
+        const order = selectOrder.all(id) as { id: string; position: number }[];
         const at = order.findIndex(page => page.id === id);
         if (at < 0) throw new HttpError(404, "Page no longer available. Reload the library.");
         const neighbor = order[at + (direction === "up" ? -1 : 1)];

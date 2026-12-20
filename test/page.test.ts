@@ -14,7 +14,7 @@ import { proposalIdSelect } from "../src/apps/accounts/proposal.ts";
 import { openAccountsStore } from "../src/apps/accounts/store.ts";
 import type { GymSet } from "../src/apps/gym/model.ts";
 import { openHost, type AgentHost } from "../src/host.ts";
-import { pagePath, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
+import { pagePath, pagePathPattern, pagesLibraryApi, pagesPath, publishedPagesField, publishPageTool, type PageDetails } from "../src/pages/shared.ts";
 import { runInspector } from "../src/pi-run-inspect.ts";
 import { forkPromptEntryKind, messageText, piRunApiPath, piRunInspectionHeader, upgradeEntryKind, type PiRunInspection } from "../src/protocol.ts";
 import { createScheduleTask, scheduling } from "../src/schedules.ts";
@@ -3696,7 +3696,7 @@ async function compose(browser: Awaited<ReturnType<typeof openBrowser>>, content
   await browser.evaluate(`document.querySelector('#input').value = ${JSON.stringify(content)}; document.querySelector('#composer').requestSubmit()`);
 }
 
-test("Pages previews and direct views are sandboxed; the library moves and deletes links without running them", { skip: !chrome, timeout: 60_000 }, async t => {
+test("Pages previews and direct views are sandboxed; the library saves, moves and deletes links without running them", { skip: !chrome, timeout: 60_000 }, async t => {
   const dir = await fixture(t);
   const web = join(dir, "formatter.ts");
   await writeFile(web, `export const steps = [{ name: 'format', card: () => ({ format: 'page-preview', style: 'format-probe' }) }];`);
@@ -3845,35 +3845,45 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   const longTitle = "W".repeat(100);
   const { page: longPage } = await faux.publish(host, String(safeBranch.id), { title: longTitle, html: "<p>Long title</p>" });
   const longPath = pagePath(longPage.id);
-  const pageRequests = () => requested.filter(url => [htmlPath, jsPath, longPath].some(path => url === base + path)).length;
+  const pageRequests = () => requested.filter(url => url.startsWith(base) && pagePathPattern.test(url.slice(base.length))).length;
   const beforeLibrary = pageRequests();
-  const row = (page: PageDetails) => `#page-list li[data-page="${page.id}"]`;
+  const row = (page: PageDetails) => `.page-list li[data-page="${page.id}"]`;
   const action = (page: PageDetails, which: string) => `${row(page)} button[data-action="${which}"]`;
   const status = "document.querySelector('#status[role=status]').textContent";
-  const order = (...paths: string[]) => until(() => browser.evaluate<string[]>(`Array.from(
-    document.querySelectorAll('#page-list a'), a => a.getAttribute('href'))`), links => links.join() === paths.join());
-  const checkBounds = async (first: PageDetails, last: PageDetails) => {
-    const disabled = await browser.evaluate(`Array.from(document.querySelectorAll('#page-list button:disabled'),
+  const focusedLink = "document.activeElement.getAttribute('href')";
+  const order = (saved: string[], fresh: string[]) => until(() => browser.evaluate<string[][]>(`Array.from(
+    document.querySelectorAll('main .page-list'), list => Array.from(list.querySelectorAll('a'), a => a.getAttribute('href')))`),
+  links => JSON.stringify(links) === JSON.stringify([saved, fresh]));
+  const checkBounds = async (...groups: PageDetails[][]) => {
+    const disabled = await browser.evaluate(`Array.from(document.querySelectorAll('.page-list button:disabled'),
       button => [button.closest('li').dataset.page, button.dataset.action])`);
-    assert.deepEqual(disabled, [[first.id, "up"], [last.id, "down"]]);
+    assert.deepEqual(disabled, groups.flatMap(group => [[group[0].id, "up"], [group.at(-1)!.id, "down"]]));
   };
 
   await browser.viewport(1040, 680);
+  // Exercise the flat metadata an already-open library can see after a rollback.
+  const stopLegacy = await browser.onNewDocument(`const get = window.fetch;
+    window.fetch = async (url, ...args) => url === '${pagesLibraryApi}'
+      ? Response.json({ sections: [{ id: 1, name: 'Unsorted', pages: ${JSON.stringify([staticPage, jsPage, longPage])} }] })
+      : get(url, ...args);`);
   await browser.navigate(base + pagesPath);
+  await stopLegacy();
   await assertBranding(browser, "Pages", "Pages · aipatty");
-  await order(htmlPath, jsPath, longPath);
+  await order([], [htmlPath, jsPath, longPath]);
   assert.deepEqual(await browser.evaluate(`[
     document.querySelector('header a[href="/"]').textContent,
+    Array.from(document.querySelectorAll('main section h2'), heading => heading.textContent),
     document.querySelectorAll('main ul').length,
-    document.querySelectorAll('main h2, main section, main form, main select, main em, iframe, #page-list a[target]').length,
-    [...document.querySelectorAll('#page-list a')].map(a => a.textContent),
+    document.querySelectorAll('main form, main select, iframe, .page-list a[target]').length,
+    [...document.querySelectorAll('.page-list a')].map(a => a.textContent),
     [...document.querySelectorAll('.page-mode')].map(mode => mode.innerText),
-  ]`), ["Back to chat", 1, 0, [title, "Interactive", longTitle], ["Static HTML", "JavaScript", "Static HTML"]]);
-  await assertIconButtons(browser, "#page-list button", [title, "Interactive", longTitle].flatMap(name => [
-    `Move ${name} up`, `Move ${name} down`, `Delete ${name}`,
+  ]`), ["Back to chat", ["Saved", "New"], 2, 0, [title, "Interactive", longTitle], ["Static HTML", "JavaScript", "Static HTML"]]);
+  assert.match(await browser.evaluate<string>("document.querySelector('#saved .empty:not([hidden])').textContent"), /floppy-disk/);
+  await assertIconButtons(browser, ".page-list button", [title, "Interactive", longTitle].flatMap(name => [
+    `Save ${name}`, `Move ${name} up`, `Move ${name} down`, `Delete ${name}`,
   ]));
-  await checkBounds(staticPage, longPage);
-  const compact = await browser.evaluate(`Array.from(document.querySelectorAll('#page-list li')).slice(0, 2).every(row => {
+  await checkBounds([staticPage, longPage]);
+  const compact = await browser.evaluate(`Array.from(document.querySelectorAll('.page-list li')).slice(0, 2).every(row => {
     const { height } = row.getBoundingClientRect();
     const title = row.querySelector('a'), link = title.getBoundingClientRect();
     const buttons = Array.from(row.querySelectorAll('button'), button => button.getBoundingClientRect());
@@ -3883,40 +3893,73 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   assert.equal(compact, true, "short desktop rows keep underlined titles and all actions on one line");
 
   const focusedUp = `document.activeElement === document.querySelector(${JSON.stringify(action(longPage, "up"))})`;
-  await browser.evaluate(`window.originalFetch = fetch;
-    window.fetch = (...args) => new Promise(resolve => { window.saveLibrary = () => resolve(originalFetch(...args)); });`);
+  // Reload with the real API, then reorder New without changing a page's URL.
+  await browser.navigate(base + pagesPath);
+  await order([], [htmlPath, jsPath, longPath]);
   await activate(browser, action(longPage, "up"));
-  await wait("typeof window.saveLibrary === 'function'");
-  assert.deepEqual(await browser.evaluate(`[${focusedUp}, ${status},
-    [...document.querySelectorAll('#page-list button:enabled')].every(button => button.ariaDisabled === 'true')]`),
-  [true, "Saving…", true], "pending actions are marked unavailable without taking focus");
-  await browser.evaluate("window.fetch = originalFetch; window.saveLibrary(); undefined");
-  await order(htmlPath, longPath, jsPath);
-  await checkBounds(staticPage, jsPage);
+  await order([], [htmlPath, longPath, jsPath]);
+  await checkBounds([staticPage, jsPage]);
   assert.equal(await browser.evaluate(status), "Moved page up.");
   assert.equal(await browser.evaluate(focusedUp), true);
   await activate(browser, action(staticPage, "down"));
-  await order(longPath, htmlPath, jsPath);
+  await order([], [longPath, htmlPath, jsPath]);
   await activate(browser, action(jsPage, "up"));
-  await order(longPath, jsPath, htmlPath);
+  await order([], [longPath, jsPath, htmlPath]);
 
   await browser.viewport(320, 650);
   await browser.emulateTouch();
   await browser.navigate(`${base + pagesPath}/`);
-  await order(longPath, jsPath, htmlPath);
-  await checkBounds(longPage, staticPage);
-  assert.equal(await browser.evaluate(`document.fonts.ready.then(() => {
-    const title = document.querySelector('#page-list a');
-    const range = document.createRange();
-    range.selectNodeContents(title);
-    return document.documentElement.scrollWidth === innerWidth && range.getClientRects().length > 1
-      && Array.from(document.querySelectorAll('#page-list :is(a, button)'), el => el.getBoundingClientRect())
-        .every(({ width, height, left, right }) => width >= 44 && height >= 44 && left >= 0 && right <= innerWidth);
-  })`), true, "narrow touch layout wraps a long unbroken title, fits controls, and has no horizontal scroll");
-  assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('.mode-short[aria-hidden="true"]')].map(mode => mode.innerText)`), ["HTML", "JS", "HTML"]);
+  await order([], [longPath, jsPath, htmlPath]);
+  await checkBounds([longPage, staticPage]);
+  const narrow = await browser.evaluate<{ clientWidth: number; scrollWidth: number; lines: number; smallOrClipped: string[] }>(
+    `document.fonts.ready.then(() => {
+      const { clientWidth, scrollWidth } = document.documentElement;
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector('.page-list a'));
+      const smallOrClipped = Array.from(document.querySelectorAll('.page-list :is(a, button)')).filter(el => {
+        const { width, height, left, right } = el.getBoundingClientRect();
+        return width < 44 || height < 44 || left < 0 || right > clientWidth;
+      }).map(el => el.ariaLabel ?? el.textContent);
+      return { clientWidth, scrollWidth, lines: range.getClientRects().length, smallOrClipped };
+    })`);
+  // clientWidth excludes a classic vertical scrollbar (unlike innerWidth).
+  assert.equal(narrow.scrollWidth, narrow.clientWidth, "no horizontal scroll at 320px");
+  assert.ok(narrow.lines > 1, "the long unbroken title wraps");
+  assert.deepEqual(narrow.smallOrClipped, [], "the title link and all four controls fit with 44px touch targets");
+
+  const save = action(staticPage, "save");
+  await browser.evaluate(`window.originalFetch = fetch;
+    window.fetch = (...args) => new Promise(resolve => { window.sendSave = ok => resolve(ok
+      ? originalFetch(...args) : Response.json({ error: 'Could not save page.' }, { status: 503 })); });`);
+  await activate(browser, save);
+  await wait("typeof window.sendSave === 'function'");
+  assert.deepEqual(await browser.evaluate(`[document.activeElement === document.querySelector(${JSON.stringify(save)}), ${status},
+    [...document.querySelectorAll('.page-list button:enabled')].every(button => button.ariaDisabled === 'true')]`),
+  [true, "Saving…", true], "pending actions keep focus without accepting another click");
+  await browser.evaluate("window.sendSave(false)");
+  await wait(`${status} === 'Could not save page.'`);
+  await order([], [longPath, jsPath, htmlPath]);
+  await browser.evaluate("window.fetch = originalFetch");
+  await activate(browser, save);
+  await order([htmlPath], [longPath, jsPath]);
+  assert.equal(await browser.evaluate(status), "Page moved to Saved.");
+  assert.equal(await browser.evaluate(focusedLink), htmlPath, "Save focuses the moved page's title");
+  await checkBounds([staticPage], [longPage, jsPage]);
+
+  const { page: arrival } = await faux.publish(host, String(safeBranch.id), { title: "New arrival", html: "<p>New</p>" });
+  const arrivalPath = pagePath(arrival.id);
+  await browser.navigate(base + pagesPath);
+  await order([htmlPath], [longPath, jsPath, arrivalPath]);
+  await touchButton(browser, action(longPage, "save"));
+  await order([htmlPath, longPath], [jsPath, arrivalPath]);
+  await checkBounds([staticPage, longPage], [jsPage, arrival]);
+  assert.equal(await browser.evaluate("document.querySelectorAll('#saved [data-action=save]').length"), 0);
 
   await browser.viewport(1040, 680);
   await browser.emulateTouch(false);
+  await activate(browser, action(longPage, "up"));
+  await order([longPath, htmlPath], [jsPath, arrivalPath]);
+  await checkBounds([longPage, staticPage], [jsPage, arrival]);
   const [x, y] = await browser.evaluate<[number, number]>(`(() => {
     window.confirm = () => { throw new Error('Pages deletion must not ask for confirmation'); };
     window.deleteRequests = 0;
@@ -3933,21 +3976,24 @@ test("Pages previews and direct views are sandboxed; the library moves and delet
   })()`);
   await browser.mouse("mousePressed", x, y);
   await browser.mouse("mouseReleased", x, y);
-  await order(longPath, htmlPath);
+  await order([longPath, htmlPath], [arrivalPath]);
   assert.match(await browser.evaluate<string>(status), /Page deleted/);
-  assert.equal(await browser.evaluate(`document.activeElement.getAttribute('href')`), htmlPath, "focus moves to a nearby title after deletion");
+  assert.equal(await browser.evaluate(focusedLink), arrivalPath, "focus moves to a nearby title in New after deletion");
   await browser.mouse("mousePressed", x, y, 2);
   await browser.mouse("mouseReleased", x, y, 2);
-  assert.deepEqual(await browser.evaluate("[window.repeatTarget, window.deleteRequests]"), [staticPage.id, 1],
+  assert.deepEqual(await browser.evaluate("[window.repeatTarget, window.deleteRequests]"), [arrival.id, 1],
     "the second click of the same gesture must not delete the row that moved under the pointer");
-  await checkBounds(longPage, staticPage);
   assert.equal((await fetch(base + jsPath)).status, 404);
   await browser.navigate(base + pagesPath);
-  await order(longPath, htmlPath);
+  await order([longPath, htmlPath], [arrivalPath]);
+  await activate(browser, action(longPage, "trash"));
+  await order([htmlPath], [arrivalPath]);
+  assert.equal(await browser.evaluate(focusedLink), htmlPath, "focus moves to a nearby title in Saved after deletion");
+  assert.equal((await fetch(base + longPath)).status, 404);
   assert.equal(pageRequests(), beforeLibrary, "the trusted library requests no published HTML");
 
   await browser.navigate(base);
-  await wait(`document.querySelector('#entries').textContent.includes('Page no longer available.')`);
+  await wait(`document.querySelector('#entries').textContent.includes('Page no longer available.') && !!document.querySelector('${staticFrame}')`);
   assert.equal(await browser.evaluate(`document.querySelector('${jsFrame}') === null && !document.querySelector('${preview} button')`), true);
   assert.equal(fixtureSite.reports.length, 2);
   await intact();
