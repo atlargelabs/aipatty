@@ -89,6 +89,7 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
           <div id="branch-more-actions" hidden>
             <button id="schedules" type="button" aria-haspopup="dialog" aria-controls="schedules-dialog">Schedules</button>
             <button id="edit-role" type="button" aria-haspopup="dialog" aria-controls="branch-editor">Edit role</button>
+            <button id="show-delegations" type="button" aria-haspopup="dialog" aria-controls="delegations-dialog">Delegated tasks</button>
           </div>
         </div>
       </div>
@@ -96,10 +97,6 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
     <div id="notice" role="status" hidden></div>
     <div id="card-notice" role="status" hidden></div>
     <div id="card-header" hidden></div>
-    <details id="delegations" open hidden>
-      <summary id="delegation-heading">Delegated tasks</summary>
-      <ul id="delegation-tasks" aria-label="Delegated tasks" aria-live="polite"></ul>
-    </details>
     <section id="transcript" aria-live="polite">
       <button id="older" type="button" hidden>Load older</button>
       <div id="entries"></div>
@@ -135,6 +132,13 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
           <button id="branch-editor-save" class="primary" type="submit">Create</button>
         </div>
       </form>
+    </dialog>
+    <dialog id="delegations-dialog" class="branch-dialog" aria-labelledby="delegation-heading" aria-describedby="delegation-branch">
+      <div class="dialog-heading"><h2 id="delegation-heading">Delegated tasks</h2><button id="delegations-close" type="button" autofocus>Close</button></div>
+      <p id="delegation-branch"></p>
+      <p id="delegation-count" role="status">No delegated tasks in this branch.</p>
+      <p id="delegation-error" role="status"></p>
+      <ul id="delegation-tasks" aria-label="Delegated tasks" aria-live="polite"></ul>
     </dialog>
     <dialog id="schedules-dialog" class="schedule-dialog" aria-labelledby="schedules-heading" aria-describedby="schedules-branch">
       <div class="schedule-row-heading"><h2 id="schedules-heading">Schedules</h2><button id="schedules-close" type="button" autofocus>Close</button></div>
@@ -764,8 +768,21 @@ function newTranscript() {
   $("older").disabled = false;
 }
 
+const delegationsDialog = $("delegations-dialog");
+$("show-delegations").addEventListener("click", () => {
+  const branch = current();
+  if (!branch || delegationsDialog.open) return;
+  $("delegation-branch").textContent = "Branch #" + branch.id + " · " + branch.title;
+  $("delegation-error").textContent = "";
+  $("branch-more").focus({ preventScroll: true }); // Like Edit role, restore focus to the visible opener on close.
+  delegationsDialog.showModal();
+});
+$("delegations-close").addEventListener("click", () => delegationsDialog.close());
+
 function drawDelegations(tasks) {
   const list = $("delegation-tasks");
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusedCard = focused?.closest("#delegation-tasks > li");
   const previous = new Map(Array.from(list.children, node => [node.dataset.id, node]));
   let cursor = list.firstChild;
   for (const task of tasks) {
@@ -781,7 +798,12 @@ function drawDelegations(tasks) {
       id.textContent = " · " + task.id;
       const prompt = document.createElement("p");
       prompt.textContent = task.prompt;
-      card.replaceChildren(heading, sourceBranchLink(task.delegate, "Branch #" + task.delegate), id, prompt);
+      const destination = sourceBranchLink(task.delegate, "Branch #" + task.delegate);
+      destination.addEventListener("click", event => {
+        // Let normal fragment navigation (and modified clicks) work as on the transcript.
+        if (!event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) delegationsDialog.close();
+      });
+      card.replaceChildren(heading, destination, id, prompt);
       if (task.summary || task.reason) {
         const detail = document.createElement("p");
         detail.textContent = task.summary || task.reason;
@@ -816,9 +838,15 @@ function drawDelegations(tasks) {
           const warning = task.submissionId === undefined ? "This prevents delivery only if the message has not already been admitted."
             : "This does not stop work in the delegate branch.";
           if (!confirm("Cancel tracking this task? " + warning)) return;
+          $("delegation-error").textContent = "";
+          if (document.activeElement === cancel) destination.focus({ preventScroll: true });
           cancel.disabled = true;
           try { await api("/api/conversations/" + parent + "/delegations/" + task.id, { method: "DELETE" }); }
-          catch (error) { if (app.branch === parent) notice(error.message); }
+          catch (error) {
+            if (app.branch !== parent) return;
+            if (delegationsDialog.open) $("delegation-error").textContent = error.message;
+            else notice(error.message);
+          }
           finally { cancel.disabled = false; }
         });
         card.append(cancel);
@@ -829,8 +857,15 @@ function drawDelegations(tasks) {
   }
   for (const card of previous.values()) card.remove();
   const active = tasks.filter(canCancelDelegation).length;
-  $("delegation-heading").textContent = "Delegated tasks · " + active + " active · " + (tasks.length - active) + " recent outcomes";
-  $("delegations").hidden = !tasks.length;
+  setText($("delegation-count"), tasks.length ? active + " active · " + (tasks.length - active) + " recent outcomes"
+    : "No delegated tasks in this branch.");
+  if (focused && focused !== document.activeElement) {
+    // Only restore focus if the update displaced it. A finished task may have lost its cancel button.
+    const next = focused.isConnected ? focused : focusedCard?.isConnected
+      ? (focused.matches("button") && focusedCard.querySelector("button")) || focusedCard.querySelector(".source-branch")
+      : null;
+    (next ?? $("delegations-close")).focus({ preventScroll: true });
+  }
 }
 
 // Once the selected branch has supplied a frame, a list response must not replace its running state.
@@ -845,7 +880,7 @@ function connect(id) {
     if (app.socket !== socket) return;
     const frame = JSON.parse(event.data);
     if (frame.type === "delegations") {
-      keepAtBottom(() => drawDelegations(frame.tasks));
+      drawDelegations(frame.tasks);
       return;
     }
     let received;
@@ -925,6 +960,7 @@ async function refreshBranches() {
 }
 
 async function selectBranch(id) {
+  if (delegationsDialog.open) delegationsDialog.close();
   pendingBranchLink = null;
   notice("");
   // Reset even if the next branch has the same app list: its stream supplies the authoritative selection.
@@ -938,7 +974,7 @@ async function selectBranch(id) {
   app.entries = [];
   app.before = null;
   app.live = {};
-  drawDelegations([]);
+  drawDelegations([]); // Clear on branch changes, not while retrying the same branch's stream.
   app.pane = app.opener = undefined;
   history.replaceState(null, "", "#" + id);
   newTranscript();
@@ -1172,7 +1208,8 @@ document.addEventListener("focusin", event => {
   if (menu.ariaExpanded === "true" && event.target !== menu && !branches.contains(event.target) && !scheduler.isOpen()) showBranches(false);
 });
 document.addEventListener("keydown", event => {
-  if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length || runInspector.isOpen() || scheduler.isOpen()) return;
+  if (event.key !== "Escape" || menu.ariaExpanded !== "true" || !menu.getClientRects().length
+    || runInspector.isOpen() || scheduler.isOpen() || delegationsDialog.open) return;
   showBranches(false);
   menu.focus();
 });

@@ -286,8 +286,9 @@ succeeded; check the destination's transcript or running state for that.
 
 ## Branch delegation results
 
-No setup is required. A delegation belongs to the branch that requested it, not the fork's history source. The
-record, input receipt and result survive in `aipatty.sqlite`. **Pending** means a newly created branch is waiting
+No setup is required. A delegation belongs to the branch that requested it, not the fork's history source.
+In the parent branch, open **⋯ → Delegated tasks** to view active tasks and recent outcomes. The record,
+input receipt and result survive in `aipatty.sqlite`. **Pending** means a newly created branch is waiting
 for admission or placed work is paused for startup recovery; **Queued** means admitted but not yet placed in a turn;
 **Running** means placed in a turn, not that progress has been made. The delegate must use `report_delegation` for
 **Completed**, **Blocked** (include what is needed), or **Failed**. A turn that ends without a report also shows
