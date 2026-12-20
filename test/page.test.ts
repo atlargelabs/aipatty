@@ -3911,14 +3911,21 @@ test("Pages previews and direct views are sandboxed; the library saves, moves an
   await browser.navigate(`${base + pagesPath}/`);
   await order([], [longPath, jsPath, htmlPath]);
   await checkBounds([longPage, staticPage]);
-  assert.equal(await browser.evaluate(`document.fonts.ready.then(() => {
-    const title = document.querySelector('.page-list a');
-    const range = document.createRange();
-    range.selectNodeContents(title);
-    return document.documentElement.scrollWidth === innerWidth && range.getClientRects().length > 1
-      && Array.from(document.querySelectorAll('.page-list :is(a, button)'), el => el.getBoundingClientRect())
-        .every(({ width, height, left, right }) => width >= 44 && height >= 44 && left >= 0 && right <= innerWidth);
-  })`), true, "narrow touch layout wraps a long unbroken title, fits all four controls, and has no horizontal scroll");
+  const narrow = await browser.evaluate<{ clientWidth: number; scrollWidth: number; lines: number; smallOrClipped: string[] }>(
+    `document.fonts.ready.then(() => {
+      const { clientWidth, scrollWidth } = document.documentElement;
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector('.page-list a'));
+      const smallOrClipped = Array.from(document.querySelectorAll('.page-list :is(a, button)')).filter(el => {
+        const { width, height, left, right } = el.getBoundingClientRect();
+        return width < 44 || height < 44 || left < 0 || right > clientWidth;
+      }).map(el => el.ariaLabel ?? el.textContent);
+      return { clientWidth, scrollWidth, lines: range.getClientRects().length, smallOrClipped };
+    })`);
+  // clientWidth excludes a classic vertical scrollbar (unlike innerWidth).
+  assert.equal(narrow.scrollWidth, narrow.clientWidth, "no horizontal scroll at 320px");
+  assert.ok(narrow.lines > 1, "the long unbroken title wraps");
+  assert.deepEqual(narrow.smallOrClipped, [], "the title link and all four controls fit with 44px touch targets");
 
   const save = action(staticPage, "save");
   await browser.evaluate(`window.originalFetch = fetch;
