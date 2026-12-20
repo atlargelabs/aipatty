@@ -71,9 +71,10 @@ See the synthetic [picker](docs/screenshots/branch-mention-picker.png) and [sele
 
 Ask the assistant to delegate with a result. It sets `returnResult: true` on `send_to_branch`, or on `new_branch`
 / `fork_branch` with a first `message`. The calling branch is the parent, regardless of where fork history comes
-from. Its **Delegated tasks** panel shows one card per ID, including pending/queued admission and running work.
-The delegate uses `report_delegation` to give a short summary with optional artifact links and unresolved issues,
-or to state why it is blocked or failed. The card updates without another parent turn or a peer reply.
+from. In the parent branch, open **⋯ → Delegated tasks** to see one card per ID, including pending or queued
+admission and running work. The delegate uses `report_delegation` to give a short summary with optional artifact
+links and unresolved issues, or to state why it is blocked or failed. The card updates without another parent
+turn or a peer reply.
 
 An answered turn without an explicit result is not a completed delegation. Results are final; retrying the same
 report doesn't add a card or run anything again. **Cancel tracking** prevents sending work that hasn't been admitted,

@@ -137,14 +137,9 @@ main {
   box-shadow: 0 4px 12px #16251d30;
 }
 #branch-more-actions button { border-color: transparent; }
+#show-delegations { white-space: nowrap; }
 #notice, #card-notice { padding: 8px var(--chat-gutter); background: var(--danger-fill); color: var(--danger); white-space: pre-line; overflow-wrap: anywhere; }
 #notice.copy-draft { max-height: min(24dvh, 10rem); overflow: auto; white-space: pre-wrap; }
-#delegations { padding: 6px var(--chat-gutter); border-block-end: 1px solid var(--line); }
-#delegations summary { cursor: pointer; font-weight: 600; }
-#delegation-tasks { margin: 6px 0 0; padding: 0; max-height: min(26dvh, 16rem); overflow: auto; list-style: none; }
-#delegation-tasks > li { padding: 6px 10px; margin-block-end: 4px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
-#delegation-tasks p { margin: 4px 0; white-space: pre-wrap; }
-#delegation-tasks > li > a[target] { display: block; }
 #transcript { flex: 1; overflow: auto; padding: 16px var(--chat-gutter); }
 #older { margin-block-end: 12px; }
 .entry {
@@ -270,14 +265,20 @@ main {
 .branch-dialog label:not([hidden]) { display: grid; gap: 2px; margin-block: 8px; font-weight: 600; }
 .branch-dialog input { min-width: 0; width: 100%; min-height: 36px; font-size: 1rem; font-weight: 400; }
 #branch-editor-role-help { color: var(--muted); font-size: .8125rem; }
-#branch-editor-status { color: var(--danger); }
-#branch-editor-status:empty { margin: 0; }
+#branch-editor-status, #delegation-error { color: var(--danger); }
+#branch-editor-status:empty, #delegation-error:empty { margin: 0; }
 .branch-editor-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.schedule-branch { font-weight: 600; }
+#delegations-dialog { overflow: auto; overscroll-behavior: contain; }
+#delegation-tasks { margin: 0; padding: 0; list-style: none; }
+#delegation-tasks > li { padding: 6px 10px; margin-block-end: 4px; border: 1px solid var(--line); border-radius: 8px; }
+#delegation-tasks p { margin: 4px 0; white-space: pre-wrap; }
+#delegation-tasks a { display: inline-block; max-width: 100%; align-content: center; }
+#delegation-tasks a[target] { display: block; }
+.schedule-branch, #delegation-branch { font-weight: 600; }
 .schedule-help, .schedule-state { color: var(--muted); font-size: .8125rem; }
 .schedule-text { max-height: 9rem; padding: 6px 8px; overflow: auto; white-space: pre-wrap; background: var(--quiet); border-radius: 4px; }
-.schedule-row-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
-.schedule-row-heading > button, .schedule-row-actions { margin-inline-start: auto; }
+.schedule-row-heading, .dialog-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.schedule-row-heading > button, .dialog-heading > button, .schedule-row-actions { margin-inline-start: auto; }
 .schedule-row-actions, .schedule-edit-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 :is(.schedule-dialog, .branch-dialog) button { min-height: 36px; }
 #schedules-status:empty, #schedule-edit-status:empty { margin: 0; }
@@ -411,7 +412,7 @@ main {
   #menu:hover, #menu[aria-expanded="true"] { background: var(--phosphor); color: var(--pine); }
   #branches { position: absolute; inset: 0 auto 0 0; z-index: 2; width: min(18rem, calc(100% - 32px)); display: none; box-shadow: 8px 0 20px #16251d30; }
   #branches.open { display: block; }
-  #sidebar-tabs button, #schedule-branches button, .schedule-dialog button, .branch-dialog :is(button, input) { min-height: 44px; }
+  #sidebar-tabs button, #schedule-branches button, .schedule-dialog button, .branch-dialog :is(button, input), #delegation-tasks a { min-height: 44px; }
   main { --chat-gutter: 12px; }
   .picker-group { display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; }
   #controls select { padding-inline: 5px; }
@@ -447,7 +448,7 @@ main {
   .branch-actions > button { padding-inline: 6px; }
 }
 @media (pointer: coarse) {
-  #controls :is(select, button), .branch-item, .schedule-dialog button, .branch-dialog :is(button, input) { min-height: 44px; }
+  #controls :is(select, button), .branch-item, .schedule-dialog button, .branch-dialog :is(button, input), #delegation-tasks a { min-height: 44px; }
   #branch-more { width: 44px; }
   .card-head .icon-button { width: 44px; height: 44px; }
   .card-label .source-branch { min-height: 44px; }

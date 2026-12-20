@@ -964,7 +964,7 @@ test("phone branch roles are literal snapshots and peer links navigate by exact 
   t.diagnostic(`Checked ${finalIds.length} peer cards, ${found.length} search links, one User card, one inherited peer card, and archived-source guidance.`);
 });
 
-test("the parent page updates one delegation card in place without polling or starting a turn", { skip: !chrome, timeout: 60_000 }, async t => {
+test("delegated tasks update in an on-demand branch dialog without polling or starting a parent turn", { skip: !chrome, timeout: 60_000 }, async t => {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -974,8 +974,18 @@ test("the parent page updates one delegation card in place without polling or st
   const base = `http://127.0.0.1:${api.port}`;
   const browser = await openBrowser(t);
   const requested = await browser.watchRequests();
+  await browser.viewport(360, 520);
+  await browser.emulateTouch();
+  await browser.onNewDocument(`window.chatStreams = [];
+    window.WebSocket = class extends WebSocket {
+      constructor(...args) { super(...args); window.chatStreams.push(this); }
+    };`);
+  const parent = (await host.conversation("root"))!;
+  const history = Array.from({ length: 60 }, (_, i) => `Sample note ${i + 1}`).join("\n");
+  await parent.commit(tx => tx.appendEntry(parent.id, { kind: "test", model: [fauxAssistantMessage(history)] }), ctx);
   const delegate = await host.newBranch("Research desk");
   const release = Promise.withResolvers<void>();
+  const assignment = "Read sample notes";
   let turns = 0;
   const research: FauxResponseFactory = async ({ messages }, options) => {
     turns++;
@@ -984,33 +994,118 @@ test("the parent page updates one delegation card in place without polling or st
     await awaitWithContext(release.promise, { ...ctx, abortSignal: options?.signal });
     const id = JSON.parse(messageText(last).split("\n")[1]).delegationId;
     return fauxAssistantMessage(fauxToolCall("report_delegation", { id, result: { status: "completed",
-      summary: "Literal <b>result</b>", links: ["https://example.invalid/artifact", "https://assistant.invalid/api/pi-runs", `/pages/${"a".repeat(32)}/`],
+      summary: "Literal <b>result</b>\n" + history, links: ["https://example.invalid/artifact", "https://assistant.invalid/api/pi-runs", `/pages/${"a".repeat(32)}/`],
       remaining: ["One open question"] } }), { stopReason: "toolUse" });
   };
   faux.setResponses([research, research]);
   await browser.navigate(base);
-  await until(() => browser.evaluate("Boolean(location.hash) && document.querySelector('#delegations').hidden"));
+  const initial = await waitFor(browser, "the scrollable parent transcript", state => state.messages.length === 1);
+  const dialog = "document.querySelector('#delegations-dialog')";
+  const selector = "#delegation-tasks > li";
+  const destination = `${selector} a.source-branch`;
+  const count = () => browser.evaluate<string>("document.querySelector('#delegation-count').textContent");
+  const focus = () => browser.evaluate<string>("document.activeElement.id");
+  const assertClosed = async () => assert.deepEqual(await browser.evaluate(`[${dialog}.open,
+    document.querySelector('#branch-more-actions').hidden]`), [false, true]);
+  const openTasks = async () => {
+    await touchButton(browser, "#branch-more");
+    await touchButton(browser, "#show-delegations");
+    assert.deepEqual(await browser.evaluate(`[${dialog}.matches(':modal'),
+      document.getElementById(${dialog}.getAttribute('aria-labelledby')).textContent,
+      document.querySelector('#branch-more-actions').hidden, document.activeElement.id]`),
+    [true, "Delegated tasks", true, "delegations-close"]);
+  };
+  await assertClosed();
+  assert.equal(await browser.evaluate("document.querySelector('#delegations') === null"), true);
+  await activate(browser, "#branch-more"); // Keyboard opening reaches the new action via the existing menu.
+  await browser.key("Tab");
+  await browser.key("Tab");
+  assert.equal(await focus(), "show-delegations");
+  assert.ok(await browser.evaluate("document.activeElement.getBoundingClientRect().height >= 44"));
+  await browser.key("Enter");
+  assert.equal(await browser.evaluate(`${dialog}.matches(':modal')`), true);
+  assert.equal(await count(), "No delegated tasks in this branch.");
+  await browser.key("Escape");
+  await assertClosed();
+  assert.equal(await focus(), "branch-more");
+
+  const chatPlace = () => browser.evaluate<number[]>(`(() => {
+    const box = document.querySelector('#transcript');
+    return [box.getBoundingClientRect().top - document.querySelector('#controls').getBoundingClientRect().bottom,
+      box.clientHeight, box.scrollHeight, box.scrollTop];
+  })()`);
+  await browser.evaluate(`document.querySelector('#input').focus({ preventScroll: true });
+    document.querySelector('#transcript').scrollTop = 100;`);
+  const before = await chatPlace();
+  assert.equal(before[0], 0, "the transcript starts just below the controls");
+  assert.equal(before[3], 100, "the parent is reading above the bottom");
+  assert.ok(before[2] - before[1] > before[3]);
   const post = async () => {
     const response = await fetch(base + "/api/conversations/root/delegations", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ branch: delegate.id, message: "Read sample notes", requestId: "00000000-0000-4000-8000-000000000001" }) });
+      body: JSON.stringify({ branch: delegate.id, message: assignment, requestId: "00000000-0000-4000-8000-000000000001" }) });
     assert.equal(response.status, 201);
     return response.json() as Promise<Delegation>;
   };
   const first = await post();
   assert.equal(first.status, "running");
-  const selector = "#delegation-tasks > li";
-  await until(() => browser.evaluate<string>(`document.querySelector('${selector}')?.textContent`), text => text?.includes("Running"));
-  await browser.evaluate(`window.runningCard = document.querySelector('${selector}');`);
+  await until(count, text => text === "1 active · 0 recent outcomes");
+  await assertClosed();
+  assert.deepEqual(await chatPlace(), before, "receiving tasks with the dialog closed does not resize or scroll chat");
+  assert.equal(await focus(), "input");
+
+  await openTasks();
+  assert.equal(await browser.evaluate(`document.querySelector('#delegation-branch').textContent`), `Branch ${initial.hash} · ${initial.title}`);
+  assert.ok(await browser.evaluate(`['#delegations-close', '${destination}', '${selector} button'].every(s =>
+    document.querySelector(s).getBoundingClientRect().height >= 44)`), "the phone dialog has full-size controls");
+  assert.equal(await browser.evaluate(`document.querySelector('${selector} p').textContent`), assignment);
+  assert.equal(await browser.evaluate(`document.querySelector('${selector} strong').textContent`), "Running · ");
+  await browser.evaluate("window.confirm = text => { window.cancelWarning = text; return false; };");
+  await touchButton(browser, `${selector} button`);
+  assert.equal(await browser.evaluate("window.cancelWarning"), "Cancel tracking this task? This does not stop work in the delegate branch.");
+  await browser.evaluate(`window.runningCard = document.querySelector('${selector}');
+    document.querySelector('${destination}').focus({ preventScroll: true });
+    window.chatStreams[0].close();`);
+  await until(() => browser.evaluate("window.chatStreams[1]?.readyState === WebSocket.OPEN"));
+  assert.equal(await count(), "1 active · 0 recent outcomes", "a same-branch reconnect retains the last-known tasks");
   release.resolve();
   const finished = await until(() => browser.evaluate<string>(`document.querySelector('${selector}')?.textContent`), text => text?.includes("Completed"));
-  assert.match(finished, /Literal <b>result<\/b>.*One open question/);
+  assert.match(finished, /Literal <b>result<\/b>.*One open question/s);
+  assert.ok(await browser.evaluate(`${dialog}.getBoundingClientRect().height <= innerHeight - 24
+    && ${dialog}.scrollHeight > ${dialog}.clientHeight`), "long results scroll inside the bounded dialog");
   assert.equal(await browser.evaluate(`window.runningCard === document.querySelector('${selector}')`), true);
+  assert.equal(await browser.evaluate(`document.activeElement === document.querySelector('${destination}')`), true);
+  assert.equal(await count(), "0 active · 1 recent outcomes");
   assert.deepEqual(await browser.evaluate(`Array.from(document.querySelectorAll('${selector} a[target]'), link => link.href)`),
     ["https://example.invalid/artifact", `${base}/pages/${"a".repeat(32)}/`]);
-  assert.equal(await browser.evaluate(`document.querySelector('${selector} a.source-branch').getAttribute('href')`), `#${delegate.id}`);
-  assert.equal(await browser.evaluate(`document.querySelectorAll('#entries > *, ${selector} b').length`), 0);
+  assert.equal(await browser.evaluate(`document.querySelector('${destination}').getAttribute('href')`), `#${delegate.id}`);
+  assert.equal(await browser.evaluate(`document.querySelectorAll('${selector} b, ${selector} button').length`), 0);
+  assert.deepEqual(await browser.evaluate(shown), initial, "the parent transcript did not gain a result or turn");
   assert.equal((await post()).id, first.id, "retrying the API admission does not start another turn");
   assert.equal(await browser.evaluate(`document.querySelectorAll('${selector}').length`), 1);
+  await touchButton(browser, "#delegations-close");
+  await assertClosed();
+  assert.equal(await focus(), "branch-more");
+  assert.deepEqual(await chatPlace(), before);
+
+  await openTasks();
+  await touchButton(browser, destination);
+  const destHash = `#${delegate.id}`;
+  await waitFor(browser, "the delegate transcript", state => state.hash === destHash && state.messages.at(-1) === "Research ended.");
+  await assertClosed();
+  const late = JSON.stringify({ type: "delegations", tasks: [first] });
+  await browser.evaluate(`window.chatStreams[1].dispatchEvent(new MessageEvent('message', { data: ${JSON.stringify(late)} }));`);
+  assert.equal(await count(), "No delegated tasks in this branch.", "an old parent frame cannot populate the delegate's dialog");
+  assert.equal(await browser.evaluate(`document.querySelectorAll('${selector}').length`), 0);
+  assert.deepEqual(await browser.tabs(), [`${base}/${destHash}`]);
+  await browser.evaluate("history.back()");
+  await waitFor(browser, "the parent after Back", state => state.hash === initial.hash && state.title === initial.title);
+  await until(count, text => text === "0 active · 1 recent outcomes");
+  await assertClosed();
+  await openTasks();
+  await browser.evaluate(`location.hash = '${destHash}'`); // A route change, not a click inside the dialog.
+  await waitFor(browser, "the delegate after a fragment change", state => state.hash === destHash && state.title === "Research desk");
+  await assertClosed();
+  assert.equal(await count(), "No delegated tasks in this branch.");
   assert.ok(!requested.some(url => url.includes("/delegations") || url.includes(`/api/conversations/${delegate.id}?`)), "the page receives status over its own stream");
   assert.equal(turns, 2);
   assert.deepEqual(browser.errors, []);
