@@ -241,11 +241,13 @@ or `$$...$$` for display math. For multiline display, put the delimiters on thei
 block from surrounding prose with blank lines. To show literal delimiters, use a code span or escape each
 `$` or `\`. Dollar math gives Markdown links and code spans precedence; if a formula is ambiguous, prefer
 `\(...\)`. Single newlines in prose are preserved, and wide equations, tables, and code blocks scroll
-horizontally. Links open in a new tab. Use ordinary Markdown links for external HTTP(S) URLs, managed Pages
-and app entry points (for example, `[Accounts](/apps/accounts/)`); don't wrap clickable links in backticks.
-Internal links must use the exact path: `/pages/<id>/` with 32 lowercase hex characters, or `/apps/<id>` with
-lowercase ASCII letters and digits and an optional trailing slash. No query or fragment is allowed. Absolute
-internal URLs also work if their browser origin (scheme, hostname and port) matches chat's.
+horizontally. Links open in a new tab. External HTTP(S) links show the browser's normalized destination in
+parentheses next to the clickable label. Managed Pages and app entry links (for example,
+`[Accounts](/apps/accounts/)`) show just the label; other routes on the chat service and its aliases aren't
+clickable. Don't wrap clickable links in backticks. Internal links must use the exact path: `/pages/<id>/`
+with 32 lowercase hex characters, or `/apps/<id>` with lowercase ASCII letters and digits and an optional
+trailing slash. No query or fragment is allowed. Absolute internal URLs also work if their browser origin
+(scheme, hostname and port) matches chat's.
 Raw HTML is shown as text, and images are not loaded. Live previews (including partial tool arguments), ordinary
 tool output, system messages, notices, and the Pi run pane stay plain text. A [connected app](docs/CONNECTED-APPS.md)
 can have its own tools' results rendered as Markdown, as Gym does.

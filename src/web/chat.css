@@ -189,6 +189,7 @@ main {
 .card-body[data-format="markdown"] :is(h3, h4, h5, h6) { font-size: 1rem; }
 .card-body[data-format="markdown"] :is(ul, ol) { padding-inline-start: 1.5rem; }
 .card-body[data-format="markdown"] blockquote { border-inline-start: 3px solid var(--control-line); padding-inline-start: 12px; }
+.markdown-destination { overflow-wrap: anywhere; }
 .card-body[data-format="markdown"] code { font: .9em var(--font); background: var(--quiet); border-radius: 4px; padding: .1em .25em; }
 .card-body[data-format="markdown"] pre { overflow-x: auto; white-space: pre; overflow-wrap: normal; background: var(--quiet); border-radius: 4px; padding: 8px; }
 .card-body[data-format="markdown"] pre code { padding: 0; background: none; }

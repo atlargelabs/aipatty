@@ -234,7 +234,9 @@ export const pageHtml = (pagesAvailable: boolean) => `<!doctype html>
 </html>
 `;
 
-export const pageJs = (appHostnames: readonly string[], pagesAvailable: boolean) => `import markdownit from ${JSON.stringify(markdownScriptPath)};
+export const pageJs = ({ appHostnames, chatOrigins, pagesAvailable }: {
+  appHostnames: readonly string[]; chatOrigins: readonly string[]; pagesAvailable: boolean;
+}) => `import markdownit from ${JSON.stringify(markdownScriptPath)};
 import katex from ${JSON.stringify(katexScriptPath)};
 import { attachmentComposer, downloadAttachment, fileSize, requestId } from "/web/attachments.ts";
 import { createBranchTree } from "/web/branch-tree.ts";
@@ -419,9 +421,10 @@ function renderBranchControls() {
  * touched, for the same reason as the branch list above.
  */
 
-// Saved messages are untrusted; raw HTML is never allowed.
-const markdown = markdownit({ html: false, breaks: true });
 const appHostnames = ${JSON.stringify(appHostnames.map(host => host.replace(/\.$/, "")))};
+const hostname = url => url.hostname.replace(/\\.$/, "");
+const originKey = url => url.protocol + "//" + hostname(url) + (url.port ? ":" + url.port : "");
+const chatOrigins = new Set([...${JSON.stringify(chatOrigins)}, location.origin].map(origin => originKey(new URL(origin))));
 // Inline the route patterns so chat startup doesn't depend on Pages or app assets being served.
 const pagePathPattern = ${pagePathPattern};
 const appRootPathPattern = ${appRootPathPattern};
@@ -434,44 +437,66 @@ function sameOriginInternalPath(href) {
   try { if (new URL(href).origin === location.origin) return raw[1]; }
   catch { /* Not an absolute URL. */ }
 }
-const parseLinkDestination = markdown.helpers.parseLinkDestination;
-markdown.helpers = { ...markdown.helpers, parseLinkDestination(source, start, max) {
-  const parsed = parseLinkDestination(source, start, max);
-  // Inline links and references unescape Markdown before normalizeLink. Require literal app paths
-  // and, as before, literal same-origin absolute destinations for the internal exception.
-  if (parsed.ok && (appRootPathPattern.test(parsed.str) || sameOriginInternalPath(parsed.str))) {
-    const raw = source.slice(start, parsed.pos);
-    if ((raw.startsWith("<") ? raw.slice(1, -1) : raw) !== parsed.str) return { ...parsed, ok: false };
-  }
-  return parsed;
-} };
-const normalizeLink = markdown.normalizeLink.bind(markdown);
-markdown.normalizeLink = href => {
-  const path = sameOriginInternalPath(href);
-  if (path) return path;
-  const normalized = normalizeLink(href);
-  // Don't let normalization (e.g. trimming spaces) turn a noncanonical destination into an internal link.
-  return isInternalLinkPath(normalized) ? href : normalized;
-};
-markdown.validateLink = href => {
-  if (isInternalLinkPath(href)) return true;
-  if (!/^https?:\\/\\//i.test(href)) return false;
+function httpLink(href) {
+  if (!/^https?:\\/\\//i.test(href)) return;
   try {
     const url = new URL(href);
-    return !url.username && !url.password && !appHostnames.includes(url.hostname.replace(/\\.$/, ""));
-  } catch { return false; }
-};
-markdown.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
-  const token = tokens[index];
-  // The parser can emit an empty href for [label](); don't navigate back to the app.
-  if (!markdown.validateLink(token.attrGet("href") || "")) return "<a>";
-  token.attrSet("target", "_blank");
-  token.attrSet("rel", "noopener noreferrer");
-  return renderer.renderToken(tokens, index, options);
-};
-markdown.renderer.rules.image = () => "[image]";
-markdown.renderer.rules.table_open = () => '<div class="markdown-table"><table>\\n';
-markdown.renderer.rules.table_close = () => "</table></div>\\n";
+    if (!url.username && !url.password) return url;
+  } catch { /* Not an HTTP(S) URL. */ }
+}
+
+// Keep the older hostname-wide filter for tool Markdown, web evidence and delegation links.
+function allowCardLink(href) {
+  if (isInternalLinkPath(href)) return true;
+  const url = httpLink(href);
+  return !!url && !appHostnames.includes(hostname(url));
+}
+function allowChatLink(href) {
+  if (isInternalLinkPath(href)) return true;
+  const url = httpLink(href);
+  return !!url && !chatOrigins.has(originKey(url));
+}
+
+function makeMarkdown(allowLink, exactDestinations = false) {
+  const markdown = markdownit({ html: false, breaks: true });
+  const parseLinkDestination = markdown.helpers.parseLinkDestination;
+  const isLiteralPath = exactDestinations ? isInternalLinkPath : href => appRootPathPattern.test(href);
+  markdown.helpers = { ...markdown.helpers, parseLinkDestination(source, start, max) {
+    const parsed = parseLinkDestination(source, start, max);
+    // Inline links and references unescape Markdown before normalizeLink. Check literal paths
+    // before granting the internal exception, including relative Pages paths in chat prose.
+    if (parsed.ok && (isLiteralPath(parsed.str) || sameOriginInternalPath(parsed.str))) {
+      const raw = source.slice(start, parsed.pos);
+      if ((raw.startsWith("<") ? raw.slice(1, -1) : raw) !== parsed.str) return { ...parsed, ok: false };
+    }
+    return parsed;
+  } };
+  const normalizeLink = markdown.normalizeLink.bind(markdown);
+  markdown.normalizeLink = href => {
+    const path = sameOriginInternalPath(href);
+    if (path) return path;
+    // Normalization can drop an empty userinfo marker. Reject it before it disappears.
+    if (exactDestinations && /^https?:[/\\\\]+[^/\\\\?#]*@/i.test(href.trim())) return "";
+    const normalized = normalizeLink(href);
+    // Don't let normalization (e.g. trimming spaces) turn a noncanonical destination into an internal link.
+    return isInternalLinkPath(normalized) ? href : normalized;
+  };
+  markdown.validateLink = allowLink;
+  markdown.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
+    const token = tokens[index];
+    // The parser can emit an empty href for [label](); don't navigate back to the app.
+    if (!allowLink(token.attrGet("href") || "")) return "<a>";
+    token.attrSet("target", "_blank");
+    token.attrSet("rel", "noopener noreferrer");
+    return renderer.renderToken(tokens, index, options);
+  };
+  markdown.renderer.rules.image = () => "[image]";
+  markdown.renderer.rules.table_open = () => '<div class="markdown-table"><table>\\n';
+  markdown.renderer.rules.table_close = () => "</table></div>\\n";
+  markdown.renderer.rules.th_open = renderTableCell;
+  markdown.renderer.rules.td_open = renderTableCell;
+  return mathMarkdown(markdown, katex);
+}
 
 function renderTableCell(tokens, index, options, _env, renderer) {
   const token = tokens[index];
@@ -486,8 +511,8 @@ function renderTableCell(tokens, index, options, _env, renderer) {
   }
   return renderer.renderToken(tokens, index, options);
 }
-markdown.renderer.rules.th_open = renderTableCell;
-markdown.renderer.rules.td_open = renderTableCell;
+const renderToolMarkdown = makeMarkdown(allowCardLink);
+const renderChatMarkdown = makeMarkdown(allowChatLink, true);
 
 // Only draw a body when its inputs change, so nested nodes survive stream updates.
 const bodyText = new WeakMap();
@@ -499,7 +524,19 @@ function webEvidenceLabel(card) {
 }
 const formats = {
   text(body, text) { body.textContent = text; },
-  markdown: mathMarkdown(markdown, katex),
+  markdown(body, text, card) {
+    if (card.kind !== "prose") return renderToolMarkdown(body, text);
+    renderChatMarkdown(body, text);
+    for (const link of body.querySelectorAll("a[href]")) {
+      if (isInternalLinkPath(link.getAttribute("href"))) continue;
+      const destination = document.createElement("bdi");
+      destination.className = "markdown-destination";
+      destination.dir = "ltr";
+      // Use the browser-resolved href, not the label or the source Markdown spelling.
+      destination.textContent = "(" + link.href + ")";
+      link.after(" ", destination);
+    }
+  },
   "web-evidence"(body, text, card) {
     const details = document.createElement("details");
     details.open = body.querySelector("details")?.open === true;
@@ -509,7 +546,7 @@ const formats = {
     evidence.textContent = text;
     const links = document.createElement("ul");
     for (const source of card.links) {
-      if (!markdown.validateLink(source.href)) continue;
+      if (!allowCardLink(source.href)) continue;
       const item = document.createElement("li");
       item.append(linkNode(source));
       links.append(item);
@@ -586,7 +623,7 @@ function drawCard(node, precard) {
   setText(role, precard.label);
   inherited.hidden = !precard.inherited;
   const headerLinks = precard.format === "web-evidence" ? [] : precard.message?.toolName === codemodeTool
-    ? precard.links.filter(source => markdown.validateLink(source.href)) : precard.links;
+    ? precard.links.filter(source => allowCardLink(source.href)) : precard.links;
   const controls = JSON.stringify([headerLinks, precard.buttons]);
   if (node.dataset.controls !== controls) {
     node.dataset.controls = controls;
@@ -812,7 +849,7 @@ function drawDelegations(tasks) {
       for (const url of task.links || []) {
         const path = sameOriginInternalPath(url);
         const href = path && pagePathPattern.test(path) ? path : url;
-        if (!markdown.validateLink(href)) continue;
+        if (!allowCardLink(href)) continue;
         const link = document.createElement("a");
         link.href = href;
         link.textContent = url;

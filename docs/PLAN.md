@@ -221,7 +221,8 @@ Deferred until needed: managed checkouts of repos other than aipatty.
   A built-in step renders saved user and assistant prose as Markdown with locally served KaTeX for math.
   Markdown can link to external HTTP(S) URLs, canonical `/pages/<id>/` paths, and `/apps/<id>` entry points
   (with or without the trailing slash) without embedding them. Absolute internal URLs with those exact paths
-  on the browser's current origin render as the same relative links.
+  on the browser's current origin render as the same relative links. Saved prose shows the browser's destination
+  beside external links; unapproved routes on chat service origins remain non-clickable.
   Live text, tool output and notices stay plain text, except when a connected app's step asks for Markdown
   on its own tool cards. Successful `publish_page` results use a dedicated sandboxed preview. For codemode,
   the host saves validated receipts from successful direct child calls on the settled outer result, even if the

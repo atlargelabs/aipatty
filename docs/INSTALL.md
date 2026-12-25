@@ -379,7 +379,10 @@ phone or laptop. No Caddy or change to the listener is needed. The CLI still use
    means the startup URL is missing or doesn't match the browser's URL. Saved messages render Markdown and
    math using locally served Markdown-it and KaTeX assets; this needs no CDN or extra browser setup. Share
    app entry points as relative Markdown links, such as `[Accounts](/apps/accounts/)`, so they work from
-   both chat URLs.
+   both chat URLs. Links to a separate HTTPS service on the same Tailnet name and a different port show
+   their full destination beside the label. Chat reserves HTTP on the loopback names at the listener port,
+   HTTP and HTTPS on the configured Tailnet name at that port, and HTTPS on the configured and default
+   Serve ports on that name.
 
 To remove the default HTTPS route, run `tailscale serve --https=443 off` on the mini. Drop
 `--tailscale-origin` the next time you start aipatty. The SSH forward is unaffected.

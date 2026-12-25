@@ -44,6 +44,18 @@ function errorResponse(error: unknown): { status: number; message: string } {
 /** The names a client can use for the loopback listener, on this machine or at the near end of an SSH port forward. */
 const loopbackNames = [LOOPBACK, "localhost"];
 
+/** Chat Markdown must not link arbitrary routes on the service or its known aliases. */
+function chatServiceOrigins(port: number, tailscale?: URL): string[] {
+  const origins = loopbackNames.map(name => `http://${name}:${port}`);
+  if (tailscale) {
+    const { hostname, origin } = tailscale;
+    // Reserve the backend listener port and the usual HTTPS Serve port on this name too.
+    // A different HTTPS port can host a separate app, unless it is the configured Serve origin.
+    origins.push(`http://${hostname}:${port}`, `https://${hostname}:${port}`, `https://${hostname}`, origin);
+  }
+  return origins;
+}
+
 /**
  * The request target and validated browser-facing origin. Serve preserves Host when proxying to a TCP port;
  * no forwarded headers are trusted. Only HTTP GETs for packaged brand fonts may have an opaque Origin.
@@ -238,8 +250,11 @@ async function handleHttp(
     res.end(asset.body);
     return;
   }
-  const script = pathname === "/app.js" ? pageJs(tailscale ? [...loopbackNames, tailscale.hostname] : loopbackNames, !!agent.pages)
-    : Object.hasOwn(pageModules, pathname) ? pageModules[pathname] : undefined;
+  const script = pathname === "/app.js" ? pageJs({
+    appHostnames: tailscale ? [...loopbackNames, tailscale.hostname] : loopbackNames,
+    chatOrigins: chatServiceOrigins(req.socket.localPort!, tailscale),
+    pagesAvailable: !!agent.pages,
+  }) : Object.hasOwn(pageModules, pathname) ? pageModules[pathname] : undefined;
   if (script !== undefined) {
     requireMethod(req, res, "GET");
     res.writeHead(200, {
