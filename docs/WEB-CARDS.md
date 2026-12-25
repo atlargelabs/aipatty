@@ -172,10 +172,12 @@ Every branch runs these, in this order:
   while it runs. The button from a live card names the call, not the run, so an open pane keeps following when
   the run starts and when the result's card replaces the live one.
 - **`markdown`** sets the format on saved user and assistant prose. Tables scroll horizontally when too wide,
-  and column alignment uses CSS classes rather than inline styles. The renderer turns off raw HTML and images
-  and allows only absolute HTTP(S) links outside aipatty's hosts. Math is parsed outside code and rendered by
-  local KaTeX with trust disabled. KaTeX's DOM renderer applies layout via CSSOM without relaxing the chat CSP;
-  rejected formulas show as text. All other cards stay plain text.
+  and column alignment uses CSS classes rather than inline styles. Raw HTML and images aren't rendered.
+  Canonical Pages and app entry points show just the link label; other routes on chat service origins are
+  non-clickable. Other HTTP(S) links show their browser destination next to the label. Tool cards that opt into
+  Markdown keep the hostname-wide filter for external links and don't show these destinations. Math is parsed
+  outside code and rendered by local KaTeX with trust disabled. KaTeX's DOM renderer applies layout via CSSOM
+  without relaxing the chat CSP; rejected formulas show as text. Other cards stay plain text by default.
 
 ## Connected app steps
 
