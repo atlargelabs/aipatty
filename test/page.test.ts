@@ -994,7 +994,8 @@ test("delegated tasks update in an on-demand branch dialog without polling or st
     await awaitWithContext(release.promise, { ...ctx, abortSignal: options?.signal });
     const id = JSON.parse(messageText(last).split("\n")[1]).delegationId;
     return fauxAssistantMessage(fauxToolCall("report_delegation", { id, result: { status: "completed",
-      summary: "Literal <b>result</b>\n" + history, links: ["https://example.invalid/artifact", "https://assistant.invalid/api/pi-runs", `/pages/${"a".repeat(32)}/`],
+      summary: "Literal <b>result</b>\n" + history, links: ["https://example.invalid/artifact", "https://assistant.invalid/api/pi-runs",
+        "https://assistant.invalid:8443/other-app/", `/pages/${"a".repeat(32)}/`],
       remaining: ["One open question"] } }), { stopReason: "toolUse" });
   };
   faux.setResponses([research, research]);
@@ -1204,10 +1205,14 @@ test("phone controls fit with long model and cost labels and leave room for chat
 test("saved prose renders Markdown on narrow screens and survives live updates", { skip: !chrome, timeout: 60_000 }, async t => {
   const faux = fauxPages();
   const host = await openHost(fauxConfig(await fixture(t)), { models: faux.models });
-  const serve = "https://operator.example.invalid";
+  const serveName = "operator.example.ts.net";
+  const serve = `https://${serveName}`;
+  const orangutan = `${serve}:8443/orangutan/`;
   const api = await startApi(host, health, 0, { tailscaleOrigin: serve });
   t.after(async () => { await api.close(); await host.close(); });
   const base = `http://127.0.0.1:${api.port}`;
+  const external = `HTTPS://EXAMPLE.ORG:443/docs/../path?literal=%3Cem%3E&more=${"x".repeat(160)}`;
+  const normalizedExternal = `https://example.org/path?literal=%3Cem%3E&more=${"x".repeat(160)}`;
   const code = "const value = " + "x".repeat(200);
   const longCell = "x".repeat(80);
   const raw = '<img src="/markdown-image-probe" onerror="window.bad = true">';
@@ -1225,12 +1230,14 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
   const source = [
     "## Heading", "", "A **strong** and *emphasized* `word`.", "Next line.", "",
     "> quoted", "", "- one", "- two", "", "1. first", "2. second", "", "```js", code, "```", "",
-    '[site](https://example.org/path "&quot; onclick=&quot;literal") <http://example.com/>', "",
+    `[**site** &lt;em&gt;](${external} "&quot; onclick=&quot;literal") <http://example.com/> [Orangutan][other-service]`, "",
+    `[other-service]: ${orangutan}`, "",
     raw, "", "![remote](https://example.org/image.png) ![local](/markdown-image-probe)", "",
     "[script](java&#x73;cript&colon;alert%281%29) [data](data:text/html,hello)",
     "[empty]() [relative](/api/shutdown) [fragment](#1) [protocol relative](//example.org)",
-    `[internal](${base}/api/shutdown) [alias](http://localhost:${api.port}/api/shutdown) [serve](${serve}/api/shutdown)`,
-    "[credentials](https://someone@example.org/)", "",
+    `[internal](${base}/api/shutdown) [alias](http://localhost.:${api.port}/api/shutdown) [serve](${serve}:443/api/shutdown)`,
+    `[named listener](http://${serveName}:${api.port}/api/status) [named HTTPS listener](${serve}:${api.port}/api/status)`,
+    "[credentials](https://someone@example.org/) [empty userinfo](https://@example.org/) <https://writer@example.org/>", "",
     `[Open the interactive Gym Analytics mockup](${managed}) [Not published](${missing})`, "",
     `[absolute](${absolute}) [angle](<${absolute}>) <${absolute}> [reference][managed] [external page](https://example.org${managed})`, "",
     `[managed]: ${absolute} "Page title"`, "",
@@ -1245,7 +1252,8 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
     `[encoded Markdown entity](${absolute.replace(":", "&#58;")}) [absolute space](<${absolute} >)`,
     `[no slash](${managed.slice(0, -1)}) [uppercase](${pagePath(missingId.toUpperCase())}) [short](/pages/abc/)`,
     `[percent](/pages/%30${missingId.slice(1)}/) [backslash](/pages\\${page.id}/) [traversal](/pages/../pages/${page.id}/)`,
-    `[other authority](//operator.example.invalid${managed}) [space](<${managed} >)`,
+    `[relative page entity](/pages/&#x61;${missingId.slice(1)}/)`,
+    `[other authority](//${serveName}${managed}) [space](<${managed} >)`,
     "[library](/pages) [library slash](/pages/) [asset](/pages/preview.js)", "",
     "[Accounts](/apps/accounts/)",
     `[app root](${app}) [app slash](${app}/) [absolute app](${base}${app}) [absolute app slash](${base}${app}/)`,
@@ -1304,6 +1312,12 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
         table: [...table.rows].map(row => [...row.cells].map(cell =>
           [cell.tagName, cell.textContent, getComputedStyle(cell).textAlign])),
         links: [...body.querySelectorAll('a[href]')].map(a => [a.textContent, a.getAttribute('href'), a.target, a.rel]),
+        destinations: [...body.querySelectorAll('.markdown-destination')].map(destination => {
+          const space = destination.previousSibling;
+          const link = space.previousSibling;
+          return [link.textContent, link.href, destination.innerText, space.nodeValue,
+            destination.childElementCount, destination.getClientRects().length > 0];
+        }),
         unsafe: !!body.querySelector('iframe, img, script, [onerror], [onclick], [style]'),
         raw: body.textContent.includes(${JSON.stringify(raw)}),
         imagePlaceholder: body.textContent.includes('[image]'),
@@ -1317,16 +1331,24 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
         [["TH", "Default", "left"], ["TH", "Left", "left"], ["TH", "Middle", "center"], ["TH", "Right", "right"]],
         [["TD", longCell, "left"], ["TD", "Name", "left"], ["TD", "ready", "center"], ["TD", "42", "right"]],
       ],
-      links: [["site", "https://example.org/path", "_blank", "noopener noreferrer"],
+      links: [["site <em>", external, "_blank", "noopener noreferrer"],
         ["http://example.com/", "http://example.com/", "_blank", "noopener noreferrer"],
+        ["Orangutan", orangutan, "_blank", "noopener noreferrer"],
         ["Open the interactive Gym Analytics mockup", managed, "_blank", "noopener noreferrer"],
         ["Not published", missing, "_blank", "noopener noreferrer"],
         ...["absolute", "angle", absolute, "reference"].map(label => [label, managed, "_blank", "noopener noreferrer"]),
         ["external page", `https://example.org${managed}`, "_blank", "noopener noreferrer"],
+        ["wrong scheme", absolute.replace("http:", "https:"), "_blank", "noopener noreferrer"],
+        ["wrong port", `http://127.0.0.1${managed}`, "_blank", "noopener noreferrer"],
         ["Accounts", "/apps/accounts/", "_blank", "noopener noreferrer"],
         ["app root", app, "_blank", "noopener noreferrer"], ["app slash", `${app}/`, "_blank", "noopener noreferrer"],
         ["absolute app", app, "_blank", "noopener noreferrer"], ["absolute app slash", `${app}/`, "_blank", "noopener noreferrer"],
         ["external app", `https://example.org${app}/api/status`, "_blank", "noopener noreferrer"]],
+      destinations: [["site <em>", normalizedExternal], ["http://example.com/", "http://example.com/"],
+        ["Orangutan", orangutan], ["external page", `https://example.org${managed}`],
+        ["wrong scheme", absolute.replace("http:", "https:")], ["wrong port", `http://127.0.0.1${managed}`],
+        ["external app", `https://example.org${app}/api/status`],
+      ].map(([label, url]) => [label, url, `(${url})`, " ", 0, true]),
       unsafe: false, raw: true, imagePlaceholder: true,
     });
   }
@@ -1340,9 +1362,9 @@ test("saved prose renders Markdown on narrow screens and survives live updates",
   })()`), ['→ bash {"command":"echo **literal**"}', 0, "After the call", "**literal result**", 0]);
 
   assert.ok(!requested.some(url => {
-    const { pathname } = new URL(url);
-    return [managed, missing, pagesLibraryApi].includes(pathname) || pathname.startsWith("/apps/");
-  }), "Markdown links do not load pages or apps, or query the Pages library");
+    const { pathname, origin } = new URL(url);
+    return origin !== base || [managed, missing, pagesLibraryApi, "/markdown-image-probe"].includes(pathname) || pathname.startsWith("/apps/");
+  }), "Markdown does not fetch linked destinations, images, or the Pages library");
   assert.equal((await fetch(base + managed)).status, 200);
   assert.equal((await fetch(base + missing)).status, 404);
 
@@ -1493,7 +1515,9 @@ $$${wide}$$`;
 
 test("web evidence opens in ordinary tool cards with literal content and safe source links", { skip: !chrome, timeout: 60_000 }, async t => {
   const host = await openHost(fauxConfig(await fixture(t)));
-  const api = await startApi(host, health, 0);
+  const serve = "https://chat.example.ts.net";
+  const otherService = `${serve}:8443/other-app/`;
+  const api = await startApi(host, health, 0, { tailscaleOrigin: `${serve}:9443` });
   t.after(async () => { await api.close(); await host.close(); });
   const root = (await host.conversation("root"))!;
   const call = fauxToolCall("web_search", { query: "fixture moon timetable" });
@@ -1507,14 +1531,18 @@ test("web evidence opens in ordinary tool cards with literal content and safe so
         { url: "javascript:alert(1)", title: "unsafe scheme" },
         { url: "https://user:pass@sources.invalid/", title: "credentialed" },
         { url: "http://127.0.0.1:8790/", title: "local address" },
+        { url: otherService, title: "Same hostname but another service" },
       ] },
     }] });
     await tx.appendEntry(root.id, { kind: "test", model: [{
       role: "toolResult", toolName: "codemode", toolCallId: "fixture-batch", isError: false, timestamp: 0,
       content: [{ type: "text", text: "Fetched from codemode" }],
-      details: { webSources: [{ url: "https://sources.invalid/batch", title: "Batch source" }] },
+      details: { webSources: [{ url: "https://sources.invalid/batch", title: "Batch source" }, { url: otherService, title: "Other service" }] },
     }] });
-    await tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage("See the [fixture source](https://sources.invalid/timetable).")] });
+    await tx.appendEntry(root.id, { kind: "test", model: [fauxAssistantMessage(
+      `See the [fixture source](https://sources.invalid/timetable) or [other service](${otherService}). `
+      + `[default Serve](${serve}/api/status) [configured Serve](${serve}:9443/api/status)`,
+    )] });
   }, ctx);
   const browser = await openBrowser(t);
   await browser.navigate(`http://127.0.0.1:${api.port}/`);
@@ -1532,7 +1560,9 @@ test("web evidence opens in ordinary tool cards with literal content and safe so
   assert.deepEqual(await browser.evaluate(`[...document.querySelectorAll('.toolResult .card-head a')].map(a => [a.href, a.textContent])`), [
     ["https://sources.invalid/batch", "Batch source"],
   ]);
-  assert.equal(await browser.evaluate("document.querySelector('.prose.assistant a').href"), "https://sources.invalid/timetable");
+  assert.deepEqual(await browser.evaluate("[...document.querySelectorAll('.prose.assistant a[href]')].map(a => a.href)"),
+    ["https://sources.invalid/timetable", otherService]);
+  assert.equal(await browser.evaluate("document.querySelector('.toolResult .markdown-destination')"), null);
   assert.deepEqual(browser.errors, []);
 });
 
